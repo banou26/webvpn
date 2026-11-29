@@ -258,6 +258,23 @@ fn a_connect_with_no_answer_times_out_at_its_limit() {
     assert_eq!(net.client.tcp_error(client), Some(ErrorCode::TIMED_OUT));
 }
 
+// a relay node tracks an opening that got no answer until a reset from the opener ends it, so the reset must leave
+#[test]
+fn a_connect_that_times_out_sends_a_reset() {
+    use std::{cell::Cell, rc::Rc};
+    let resets = Rc::new(Cell::new(0));
+    let link_resets = resets.clone();
+    let mut net = Net::with_link(move |toward, packet| {
+        if toward == Toward::Site && packet.get(33).is_some_and(|flags| flags & 0x04 != 0) {
+            link_resets.set(link_resets.get() + 1);
+        }
+        Fate::Drop
+    });
+    let client = net.client.tcp_connect(SocketAddr::new(SITE.into(), 80), BUFFERS).unwrap();
+    assert!(net.until(10_010, |net| net.client.tcp_state(client) == Some(State::Closed)));
+    assert_eq!((net.client.tcp_error(client), resets.get()), (Some(ErrorCode::TIMED_OUT), 1));
+}
+
 #[test]
 fn a_connect_after_an_idle_spell_counts_its_limit_from_then() {
     let mut net = Net::new();
