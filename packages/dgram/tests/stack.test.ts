@@ -60,6 +60,23 @@ describe('dgram on a stack over a tunnel', () => {
     socket.close()
   })
 
+  it('fails a send to a family the tunnel has not with ENETUNREACH, and sends to IPv4 in its IPv6 form', async () => {
+    const { client, site } = await internet({ ipv6: false })
+    const from = await echo(site)
+    const socket = createDgram(client).createSocket('udp6')
+    await new Promise<void>((resolve) => socket.bind(0, resolve))
+    const send = (address: string) => new Promise<Error | number | undefined>((resolve) => {
+      socket.send('ping', 7, address, (error, bytes) => resolve(error ?? bytes))
+    })
+    const unreachable = { code: 'ENETUNREACH', errno: -101, syscall: 'send', address: '2001:db8::1', port: 7 }
+    expect(await send('2001:db8::1')).toMatchObject(unreachable)
+    const echoed = message(socket)
+    expect(await send(`::ffff:${SITE}`)).toBe(4)
+    expect((await echoed)[1]).toMatchObject({ address: SITE, port: 7 })
+    expect(from).toHaveLength(1)
+    socket.close()
+  })
+
   it('takes the buffer size, broadcast and multicast TTL and loopback options, and joins no group', async () => {
     const { client } = await internet()
     const socket = createDgram(client).createSocket('udp4')

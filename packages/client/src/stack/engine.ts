@@ -24,6 +24,15 @@ const MESSAGES: Record<number, string> = {
 /** The `WebVpnError` a session would give for `code`. */
 export const stackError = (code: number, message = MESSAGES[code] ?? 'the stack refused') => new WebVpnError(code, message)
 
+/**
+ * `address` with an IPv4 address written in its IPv6 form, `::ffff:a.b.c.d`, as the IPv4 address it is, which a
+ * socket of both families on Linux reaches over IPv4.
+ */
+export const unmapped = ({ ip, port }: Address): Address =>
+  ip.byteLength === 16 && ip.subarray(0, 10).every((byte) => byte === 0) && ip[10] === 0xff && ip[11] === 0xff
+    ? { ip: ip.slice(12), port }
+    : { ip, port }
+
 /** The TCP states as the crate numbers them, the ones the glue tells apart. */
 export const TcpState = { CLOSED: 0, ESTABLISHED: 4 } as const
 
@@ -72,8 +81,11 @@ export type Engine = {
   watch: (id: number, wake: () => void) => () => void,
   /** The error of whatever the stack's end made fail, once it ended: the tunnel closed, or the stack failed. */
   ended: () => WebVpnError | undefined,
-  /** The longest UDP payload one packet carries to `remote`: the tunnel's MTU less the IP and UDP headers. */
-  maxPayload: (remote: Address) => number,
+  /**
+   * The longest UDP payload one packet carries to `remote`: the tunnel's MTU less the IP and UDP headers, `undefined`
+   * for a family the tunnel does not carry. `remote` is taken as `unmapped` gives it.
+   */
+  maxPayload: (remote: Address) => number | undefined,
 }
 
 /** Promises the next change of a socket, to every waiter at once. */
@@ -201,6 +213,9 @@ export const startEngine = async (tunnel: IpTunnel, connectTimeoutMs: number): P
       }
     },
     ended: () => ended,
-    maxPayload: ({ ip }) => tunnel.mtu - (ip.byteLength === 4 ? 28 : 48),
+    maxPayload: (remote) => {
+      const v4 = unmapped(remote).ip.byteLength === 4
+      return (v4 ? tunnel.ipv4 : tunnel.ipv6) ? tunnel.mtu - (v4 ? 28 : 48) : undefined
+    },
   }
 }

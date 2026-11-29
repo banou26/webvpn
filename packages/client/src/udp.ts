@@ -48,10 +48,12 @@ export type UdpSocket = {
   local: Address,
   /**
    * On a socket of a stack from `openStack` alone: the longest payload a datagram to `remote` carries, the tunnel's MTU
-   * less the IP and UDP headers (28 bytes over IPv4, 48 over IPv6), as the stack does not fragment. A longer datagram
-   * is dropped: its write resolves, and the socket goes on sending.
+   * less the IP and UDP headers (28 bytes over IPv4, 48 over IPv6), as the stack does not fragment, or `undefined` when
+   * the tunnel does not carry `remote`'s family. An IPv4 address in its IPv6 form (`::ffff:a.b.c.d`) is IPv4. A longer
+   * datagram, or one to a family the tunnel does not carry, is dropped: its write resolves, and the socket goes on
+   * sending.
    */
-  maxPayload?: (remote: Address) => number,
+  maxPayload?: (remote: Address) => number | undefined,
   readable: ReadableStream<UdpDatagram>,
   writable: WritableStream<{ remote?: Address, data: Uint8Array }>,
   /** Fixes the peer: datagrams then go to it, and only its datagrams arrive. */

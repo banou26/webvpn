@@ -6,7 +6,7 @@ import type { Buffers } from './tcp'
 
 import { noop, WebVpnError } from '../context'
 import { ErrorCode } from '../protocol'
-import { changes, stackError } from './engine'
+import { changes, stackError, unmapped } from './engine'
 
 const same = (one: Address, other: Address) =>
   one.port === other.port && one.ip.byteLength === other.ip.byteLength && one.ip.every((byte, at) => byte === other.ip[at])
@@ -20,8 +20,8 @@ const WITHOUT_EFFECT = new Set<string>([
 /**
  * Binds a UDP socket on `port` of the stack, or on a free private port for 0, and gives it as a session's `UdpSocket`
  * whose local address is `ip` with the port it got. Datagrams wait for the reader in the stack's receive buffer,
- * and one that finds it full is dropped; a send never waits, and one that finds the send buffer full, or is longer
- * than `maxPayload` gives, is dropped.
+ * and one that finds it full is dropped; a send never waits, and one that finds the send buffer full, or that
+ * `maxPayload` refuses, is dropped. An IPv4 address in its IPv6 form is taken as IPv4, to send to and to connect to.
  */
 export const stackUdpBind = (engine: Engine, port: number, ip: Uint8Array, buffers: Buffers): UdpSocket => {
   const { calls, kick } = engine
@@ -80,8 +80,9 @@ export const stackUdpBind = (engine: Engine, port: number, ip: Uint8Array, buffe
     // a failed write would error the stream and so fail every later send, which one datagram must not do
     write: ({ remote = peer, data }) => {
       if (done) throw engine.ended() ?? new WebVpnError(ErrorCode.OTHER, 'the socket is closed')
-      if (!remote || data.byteLength > engine.maxPayload(remote)) return
-      engine.buffer().set(data, engine.putAddress(remote))
+      const max = remote && engine.maxPayload(remote)
+      if (!remote || max === undefined || data.byteLength > max) return
+      engine.buffer().set(data, engine.putAddress(unmapped(remote)))
       calls.udp_send(id, data.byteLength)
       kick()
     },
@@ -93,7 +94,7 @@ export const stackUdpBind = (engine: Engine, port: number, ip: Uint8Array, buffe
     maxPayload: engine.maxPayload,
     readable,
     writable,
-    connect: async (remote) => { peer = remote },
+    connect: async (remote) => { peer = unmapped(remote) },
     disconnect: async () => { peer = undefined },
     setOption: async (option) => {
       if (done) throw engine.ended() ?? stackError(ErrorCode.UNKNOWN_SOCKET)

@@ -156,6 +156,14 @@ describe('TCP over a tunnel', () => {
     expect(types).toEqual([28])
   })
 
+  it('connects to an IPv4 address in its IPv6 form over IPv4', async () => {
+    const { client, site } = await internet({ ipv6: false })
+    const listener = await site.tcpListen(at('0.0.0.0', 80))
+    const socket = await client.tcpConnect(at(`::ffff:${SITE}`, 80))
+    expect(named(socket.remote)).toBe(`${SITE}:80`)
+    expect(named((await accept(listener)).remote)).toBe(`${CLIENT_PUBLIC}:${socket.local.port}`)
+  })
+
   it('rejects a name with no A record with NAME_NOT_FOUND', async () => {
     const { client, site } = await internet()
     await resolver(site, (query) => dnsAnswer(query, []))
@@ -510,6 +518,21 @@ describe('UDP over a tunnel', () => {
     const { remote, data } = await next(socket)
     expect([named(remote), text(data)]).toEqual([`${SITE_V6}:7`, 'ping'])
     expect(seen).toEqual([`${CLIENT_V6}:${socket.local.port}`])
+  })
+
+  it('drops a datagram to a family the tunnel has not, and sends to IPv4 in its IPv6 form over IPv4', async () => {
+    const { client, site } = await internet({ ipv6: false })
+    const seen = await echo(site)
+    const socket = await client.udpBind(ANY)
+    const mapped = at(`::ffff:${SITE}`, 7)
+    expect([socket.maxPayload?.(at(SITE_V6, 7)), socket.maxPayload?.(mapped)]).toEqual([undefined, 1472])
+    await socket.connect(mapped)
+    const writer = socket.writable.getWriter()
+    await writer.write({ remote: at(SITE_V6, 7), data: bytes('nowhere') })
+    await writer.write({ data: bytes('mapped') })
+    const { remote, data } = await next(socket)
+    expect([named(remote), text(data)]).toEqual([`${SITE}:7`, 'mapped'])
+    expect(seen).toEqual([`${CLIENT_PUBLIC}:${socket.local.port}`])
   })
 
   it('binds a private port once every public one is taken, and says so in its address', async () => {

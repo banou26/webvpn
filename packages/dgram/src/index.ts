@@ -28,10 +28,10 @@ export type Dgram = {
    * `message`, `connect`, `error` and `close` events. A `send` or `connect` before `bind` binds to a free port on
    * every address first, and the sends made meanwhile go out in order once it is bound. A datagram over 65507 bytes to
    * IPv4, or 65527 to IPv6, fails with EMSGSIZE as on Linux, and so does one over the `maxPayload` of a stack's
-   * socket. Unlike Node: an option set before `bind` emits an `error`, and so does one the relay refuses; the relay
-   * closing the socket, or the session ending, emits an `error` when there is a listener for it, then `close`; `close`
-   * is emitted once the relay closed the socket; the send queue getters answer 0, and the buffer size getters the last
-   * value set.
+   * socket; one to a family the stack's tunnel does not carry fails with ENETUNREACH. Unlike Node: an option set before
+   * `bind` emits an `error`, and so does one the relay refuses; the relay closing the socket, or the session ending,
+   * emits an `error` when there is a listener for it, then `close`; `close` is emitted once the relay closed the
+   * socket; the send queue getters answer 0, and the buffer size getters the last value set.
    */
   Socket: typeof NodeDgram.Socket,
   /** Node's `dgram.createSocket`, from a type or an options object, with an optional `message` listener. */

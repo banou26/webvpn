@@ -4,7 +4,7 @@ import type { WebVpnError } from '../context'
 import type { Engine } from './engine'
 
 import { ErrorCode } from '../protocol'
-import { changes, stackError, TcpState } from './engine'
+import { changes, stackError, TcpState, unmapped } from './engine'
 
 const CHUNK_BYTES = 64 * 1024
 
@@ -143,14 +143,15 @@ export const stackTcpSocket = (engine: Engine, id: number, local: Address, remot
 }
 
 /**
- * Connects to `remote` and resolves once the connection is established, or rejects as a session's connect would:
- * `CONNECTION_REFUSED`, `TIMED_OUT`, `HOST_UNREACHABLE`, `NETWORK_UNREACHABLE`, or the tunnel's end.
+ * Connects to `remote`, over IPv4 for an IPv4 address in its IPv6 form, and resolves once the connection is
+ * established, or rejects as a session's connect would: `CONNECTION_REFUSED`, `TIMED_OUT`, `HOST_UNREACHABLE`,
+ * `NETWORK_UNREACHABLE`, or the tunnel's end.
  */
 export const stackConnect = async (engine: Engine, remote: Address, buffers: Buffers): Promise<TcpSocket> => {
   const { calls, kick } = engine
   const error = engine.ended()
   if (error) throw error
-  engine.putAddress(remote)
+  engine.putAddress(unmapped(remote))
   const id = calls.tcp_connect(buffers.receive, buffers.send)
   if (id < 0) throw stackError(-id)
   kick()

@@ -185,14 +185,14 @@ class Socket extends EventEmitter {
         }
       }
       const v4 = remote ? remote.ip.byteLength === 4 : this._remote?.family === 'IPv4'
-      // a stack's socket tells the longest datagram its tunnel carries, which is less than Linux takes
+      // a stack's socket tells the longest datagram its tunnel carries, which is less than Linux takes, and none to a
+      // family the tunnel does not carry
       const peer = remote ?? (this._remote && { ip: parseIp(this._remote.address)!, port: this._remote.port })
       const max = peer && ready.socket.maxPayload ? ready.socket.maxPayload(peer)
         : v4 ? MAX_IPV4_PAYLOAD : MAX_IPV6_PAYLOAD
-      if (data.byteLength > max) {
-        // a send that fails with no callback is dropped silently, as in Node
-        return callback?.(systemError('send', 'EMSGSIZE', remote && formatIp(remote.ip), remote?.port))
-      }
+      const failed = max === undefined ? 'ENETUNREACH' : data.byteLength > max ? 'EMSGSIZE' : undefined
+      // a send that fails with no callback is dropped silently, as in Node
+      if (failed) return callback?.(systemError('send', failed, remote && formatIp(remote.ip), remote?.port))
       try {
         await ready.writer.write({ remote, data })
       } catch (error) {

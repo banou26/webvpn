@@ -118,15 +118,23 @@ export type Pipe = {
   counts: { site: number, client: number, refused: number },
 }
 
-type Setup = { client?: StackOptions, site?: StackOptions, ports?: number, mtu?: number, carrier?: IpTunnel['carrier'] }
+type Setup = {
+  client?: StackOptions,
+  site?: StackOptions,
+  ports?: number,
+  mtu?: number,
+  carrier?: IpTunnel['carrier'],
+  ipv6?: boolean,
+}
 
 /**
  * The client's stack on a tunnel, and a second stack that plays the internet as `SITE` and `SITE_V6` on a tunnel of
  * its own, joined by a pipe that translates the client's IPv4 address to its public one both ways, as a relay does,
- * and carries IPv6 as it is. The site may listen and bind on any port below the private ones.
+ * and carries IPv6 as it is. The client's tunnel carries IPv6 too unless `ipv6` is false. The site may listen and bind
+ * on any port below the private ones.
  */
 export const internet = async (setup: Setup = {}) => {
-  const { client: clientOptions, site: siteOptions, ports = 8, mtu = 1500, carrier } = setup
+  const { client: clientOptions, site: siteOptions, ports = 8, mtu = 1500, carrier, ipv6 = true } = setup
   const pipe: Pipe = {
     drop: () => false,
     answer: () => undefined,
@@ -135,6 +143,7 @@ export const internet = async (setup: Setup = {}) => {
     counts: { site: 0, client: 0, refused: 0 },
   }
   const [own, open] = [parseIp(CLIENT)!, parseIp(CLIENT_PUBLIC)!]
+  const clientV6 = ipv6 ? CLIENT_V6 : undefined
   const carry = (toward: Toward, packet: Uint8Array) => {
     if (pipe.drop(toward, packet)) return
     pipe.counts[toward]++
@@ -144,7 +153,7 @@ export const internet = async (setup: Setup = {}) => {
     else target.deliver(moved)
   }
   const client = fakeTunnel(
-    { id: 1, ipv4: CLIENT, ipv6: CLIENT_V6, mtu, publicIpv4: CLIENT_PUBLIC, firstPort: FIRST_PORT, ports, carrier },
+    { id: 1, ipv4: CLIENT, ipv6: clientV6, mtu, publicIpv4: CLIENT_PUBLIC, firstPort: FIRST_PORT, ports, carrier },
     (packet) => {
       if (pipe.refuse(packet)) {
         pipe.counts.refused++

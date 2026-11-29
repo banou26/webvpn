@@ -1,7 +1,7 @@
 import { ErrorCode } from '@webvpn/client'
 
 // errno as Node gives it on Linux
-const ERRNOS = { EACCES: -13, EMSGSIZE: -90, EADDRINUSE: -98, EADDRNOTAVAIL: -99 } as const
+const ERRNOS = { EACCES: -13, EMSGSIZE: -90, EADDRINUSE: -98, EADDRNOTAVAIL: -99, ENETUNREACH: -101 } as const
 
 const CODES: Partial<Record<number, keyof typeof ERRNOS>> = {
   [ErrorCode.REFUSED]: 'EACCES',
@@ -12,7 +12,8 @@ const CODES: Partial<Record<number, keyof typeof ERRNOS>> = {
 /**
  * What a bind, a connect or a send fails with, as Node 26.12.1 gives it on Linux (measured 2026-11-27): an address in
  * use, a port the system keeps for itself or a peer it refuses, an address that is not the host's, a datagram too
- * big. A send on a connected socket names no address.
+ * big. A send on a connected socket names no address. A send to a family the host has no route for fails with
+ * ENETUNREACH (Node 24.22.3 on a Linux host with IPv4 alone, measured 2026-11-29).
  */
 export const systemError = (syscall: 'bind' | 'connect' | 'send', code: keyof typeof ERRNOS, address?: string, port?: number) =>
   Object.assign(
