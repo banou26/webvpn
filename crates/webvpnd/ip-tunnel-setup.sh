@@ -65,6 +65,7 @@ set -eu
 device=${WEBVPN_IP_DEVICE:-webvpn0}
 table=webvpn_$(printf %s "$device" | tr -c 'A-Za-z0-9_' '_')
 private_ports=49152-65535
+group=1597
 
 fail() {
 	echo "ip-tunnel-setup: $*" >&2
@@ -93,7 +94,9 @@ up() {
 	address=${network%.*}.$((last + 1))
 	# every address of the network but its own, the device's and the broadcast one
 	addresses=$(((1 << (32 - prefix)) - 3))
+	own_addresses
 	public_ports
+	reach_rules
 
 	# without connection tracking timeout policies the kernel refuses the whole table, and nft would not say why. The
 	# probe loads connection tracking too, whose size is read next.
@@ -121,7 +124,7 @@ a lower ceiling or no public ports, or raise nf_conntrack_max"
 	# 500 lost the bursts servers send toward a busy tunnel: 124 to 1587 packets in each 16 s of downloads (measured
 	# 2026-11-28), which the relay never sees to count. Full, the queue takes about 8.5 MB of kernel memory at 1500
 	# bytes a packet, which no container's memory limit counts.
-	ip link set dev "$device" mtu "$mtu" txqueuelen 4096 up
+	ip link set dev "$device" mtu "$mtu" txqueuelen 4096 group "$device_group" up
 	# only when it is off: where it is on already, the step then needs no more than the right to change the network
 	[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || echo 1 >/proc/sys/net/ipv4/ip_forward
 
@@ -168,10 +171,10 @@ a lower ceiling or no public ports, or raise nf_conntrack_max"
 $public_map
 	chain forward {
 		type filter hook forward priority filter; policy accept;
-		iifname "$device" oifname "$device" drop
+$device_to_device
 		# until tunnels have IPv6 addresses. The relay sends no IPv6 packet until then, so no test reaches this rule
 		iifname "$device" meta nfproto ipv6 drop
-		iifname "$device" ip daddr @reserved drop
+$reserved_drop
 		# only the packet that makes a connection: one sent again before an answer still has the state new, and right
 		# after a refused attempt the address's count stands over its ceiling for a moment
 		iifname "$device" ct state new ct status & confirmed == 0 add @flows { ip saddr ct count over $flows } \
@@ -185,6 +188,7 @@ $public_map
 		# nft's 10 s for a closed connection staying under its time for every other state, 30 s and more: a SYN sent
 		# again on an answered opening after a lost answer meets its 60 s and passes.
 		iifname "$device" ct state established ct expiration <= 10s tcp flags & (syn | ack) == syn drop
+$public_count
 		# the kernel takes a connection's timeout policy from its first packet only
 		iifname "$device" ct timeout set "tunnel" accept
 		oifname "$device" ct state established ct expiration <= 10s tcp flags & (syn | ack) == syn drop
@@ -195,12 +199,15 @@ $public_forward
 
 	chain input {
 		type filter hook input priority filter; policy accept;
+$reach_input
 		iifname "$device" drop
 	}
 
 $public_prerouting
+$reach_output
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
+$reach_postrouting
 $public_postrouting
 		ip saddr $pool oifname != "$device" masquerade
 	}
@@ -221,10 +228,10 @@ $rules
 EOF
 }
 
-# Sets public_map, public_forward, public_prerouting and public_postrouting to the rules of WEBVPN_IP_PORTS, empty when
-# it is unset, and holders to the tunnel addresses that hold ports.
+# Sets public_map, public_count, public_forward, public_prerouting and public_postrouting to the rules of
+# WEBVPN_IP_PORTS, empty when it is unset, and holders to the tunnel addresses that hold ports.
 public_ports() {
-	public_map= public_forward= public_prerouting= public_postrouting= holders=0
+	public_map= public_count= public_forward= public_prerouting= public_postrouting= holders=0
 	range=${WEBVPN_IP_PORTS:-}
 	[ -n "$range" ] || return 0
 	size=${WEBVPN_IP_PORTS_PER_TUNNEL:-8}
@@ -293,10 +300,9 @@ pool smaller or the range larger, so that every address holds a block"
 	}
 "
 	# a count of their own: anyone can open these, and in the tunnel's count they would stop its own connections
-	public_forward="
-		oifname \"$device\" ct status dnat ct state new ct status & confirmed == 0 \\
-			add @inbound { ip daddr ct count over $flows } counter name inbound_over_ceiling drop
-		oifname \"$device\" ct status dnat ct state new ct timeout set \"tunnel\" accept"
+	public_count="		oifname \"$device\" ct status dnat ct state new ct status & confirmed == 0 \\
+			add @inbound { ip daddr ct count over $flows } counter name inbound_over_ceiling drop"
+	public_forward="		oifname \"$device\" ct status dnat ct state new ct timeout set \"tunnel\" accept"
 	public_prerouting="	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
 		iifname != \"$device\" fib daddr type local ip protocol { tcp, udp } dnat ip to th dport map @public
@@ -304,6 +310,55 @@ pool smaller or the range larger, so that every address holds a block"
 "
 	public_postrouting="		ip saddr $pool oifname != \"$device\" meta l4proto { tcp, udp } \\
 			ip saddr . th sport != @blocks masquerade to :$private_ports"
+}
+
+# Sets own to the IPv4 addresses of WEBVPN_OWN_ADDRESSES, the relay's own setting, as a list nft takes.
+own_addresses() {
+	own=
+	for item in $(printf %s "${WEBVPN_OWN_ADDRESSES:-}" | tr ',' ' '); do
+		case $item in
+		*[!0-9.]*) ;;
+		*.*.*.*) own="$own${own:+, }$item" ;;
+		esac
+	done
+}
+
+# Sets device_group and the rules that differ when the setup has public ports and an own IPv4 address.
+reach_rules() {
+	device_group=0
+	device_to_device="		iifname \"$device\" oifname \"$device\" drop"
+	reserved_drop="		iifname \"$device\" ip daddr @reserved drop"
+	reach_input= reach_output= reach_postrouting=
+	[ -n "$public_map" ] && [ -n "$own" ] || return 0
+	device_group=$group
+	device_to_device="		iifname \"$device\" oifname \"$device\" ct status & dnat == 0 drop"
+	reserved_drop="		iifname \"$device\" ct state untracked drop
+		iifname \"$device\" ct direction original ct original ip daddr @reserved drop
+		iifname \"$device\" ct direction reply ct reply ip daddr @reserved drop
+		iifname \"$device\" ct direction original ct status dnat oifgroup != $group drop"
+	public_prerouting="	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifgroup != $group fib daddr type local ip protocol { tcp, udp } dnat ip to th dport map @public
+		iifgroup $group ip daddr { $own } ip protocol { tcp, udp } dnat ip to th dport map @public
+	}
+"
+	reach_input="		iifname \"$device\" ct direction reply ct status dnat tcp flags & (syn | ack) != syn accept"
+	reach_output="	chain output_nat {
+		type nat hook output priority dstnat; policy accept;
+		ip daddr { $own } dnat ip to tcp dport map @public
+	}
+
+	chain output {
+		type filter hook output priority filter; policy accept;
+		ip daddr $pool ct status dnat ct state new ct status & confirmed == 0 \\
+			add @inbound { ip daddr ct count over $flows } counter name inbound_over_ceiling drop
+		ip daddr $pool ct status dnat ct state established ct expiration <= 10s tcp flags & (syn | ack) == syn drop
+		ip daddr $pool ct status dnat ct state new ct timeout set \"tunnel\"
+	}
+"
+	reach_postrouting="		ip saddr $pool ct status dnat meta l4proto { tcp, udp } ip saddr . th sport != @blocks \\
+			snat ip to ct original ip daddr : $private_ports
+		ip saddr $pool ct status dnat snat ip to ct original ip daddr"
 }
 
 # Forwarding stays on: other things on the host may need it.

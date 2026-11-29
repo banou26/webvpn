@@ -179,8 +179,21 @@ WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=$((max /
 sh "$setup" down
 echo "ok: the same pool and ceiling with no public ports are taken"
 
+# The lines of the rules that let a tunnel reach another tunnel's public port, and a TCP connection of the host reach
+# one, at the host's own addresses. The device joins an interface group with them.
+reach_rules() {
+	nft list table inet webvpn_webvpn0 |
+		grep -cE 'iifgroup|oifgroup|chain output|snat ip to ct original|ct direction reply' || true
+}
+in_group() {
+	! ip link show dev webvpn0 | grep -q ' group default '
+}
+
 # An up with another pool first: the next up takes its address away, so the relay below reads the test's pool.
-WEBVPN_IP_POOL=13.0.0.0/28 WEBVPN_IP_USER=1 sh "$setup" up
+WEBVPN_IP_POOL=13.0.0.0/28 WEBVPN_IP_USER=1 WEBVPN_OWN_ADDRESSES=11.0.0.1 sh "$setup" up
+[ "$(reach_rules)" = 0 ] && ! in_group ||
+	{ nft list table inet webvpn_webvpn0 >&2; echo "an up with no public ports loaded the reach rules" >&2; exit 1; }
+echo "ok: an up with an own address and no public ports leaves the reach rules out"
 
 # The pool is a public network, outside the setup's reserved destinations, so that only the rule that drops packets
 # from the device to the device keeps one tunnel from another (check 7). Each of the five tunnel addresses holds 8
@@ -188,14 +201,25 @@ WEBVPN_IP_POOL=13.0.0.0/28 WEBVPN_IP_USER=1 sh "$setup" up
 # check 11 counts to 8.
 WEBVPN_IP_DEVICE=webvpn0 WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=7 \
 	WEBVPN_IP_PORTS=30000-30039 sh "$setup" up
+[ "$(reach_rules)" = 0 ] && ! in_group ||
+	{ nft list table inet webvpn_webvpn0 >&2; echo "an up with no own address loaded the reach rules" >&2; exit 1; }
+loaded=$(nft -a list table inet webvpn_webvpn0 | head -1)
+WEBVPN_IP_DEVICE=webvpn0 WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=7 \
+	WEBVPN_IP_PORTS=30000-30039 WEBVPN_OWN_ADDRESSES=2001:db8::1 sh "$setup" up
+[ "$(nft -a list table inet webvpn_webvpn0 | head -1)" = "$loaded" ] && ! in_group ||
+	{ echo "an own address list with no IPv4 address changed the table" >&2; exit 1; }
+echo "ok: an up with public ports and no own IPv4 address leaves the reach rules out"
 WEBVPN_IP_DEVICE=webvpn0 WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=8 \
-	WEBVPN_IP_PORTS=30000-30039 sh "$setup" up
+	WEBVPN_IP_PORTS=30000-30039 WEBVPN_OWN_ADDRESSES=11.0.0.1 sh "$setup" up
+[ "$(reach_rules)" -gt 0 ] && in_group ||
+	{ nft list table inet webvpn_webvpn0 >&2; echo "an up with an own address left the reach rules out" >&2; exit 1; }
+echo "ok: an up with public ports and an own address loads the reach rules"
 
 # Running up again with the same values keeps the table, and with it what the ceilings count and the timeout policy of
 # the connections the kernel tracks. A table loaded again has another handle.
 loaded=$(nft -a list table inet webvpn_webvpn0 | head -1)
 WEBVPN_IP_DEVICE=webvpn0 WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=8 \
-	WEBVPN_IP_PORTS=30000-30039 sh "$setup" up
+	WEBVPN_IP_PORTS=30000-30039 WEBVPN_OWN_ADDRESSES=11.0.0.1 sh "$setup" up
 [ "$(nft -a list table inet webvpn_webvpn0 | head -1)" = "$loaded" ] ||
 	{ echo "running up again with the same values loaded the table again" >&2; exit 1; }
 echo "ok: running up again with the same values keeps the table"
