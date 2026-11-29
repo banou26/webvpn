@@ -35,6 +35,14 @@ pub trait Forwarder: Send + Sync + 'static {
 
     /// One whole packet from a tunnel toward its destination. It is called on the async runtime and must return at
     /// once, never waiting: a forwarder that cannot take the packet now drops it, as a link does.
+    ///
+    /// With an IPv4 address in [`Config::own_addresses`](crate::Config::own_addresses), the packet may be to that
+    /// address: a tunnel's TCP or UDP packet to a port of [`public_ports`](Self::public_ports) or of
+    /// [`Config::other_public_ports`](crate::Config::other_public_ports), or its answer to what reached it from that
+    /// address through one of its own public ports. The forwarder's network turns each around, into the tunnel that
+    /// holds the port, arriving from that address and never from the sender's tunnel address, or back toward the
+    /// connection of the host that it answers. It hands none of them to another socket of the host, and a forwarder
+    /// whose network cannot do so drops them.
     fn send(&self, packet: &[u8]);
 
     /// The ports the forwarder's network sends to tunnels, from the first to the last, when it gives tunnels public
@@ -42,6 +50,11 @@ pub trait Forwarder: Send + Sync + 'static {
     /// with public ports sends IPv4 TCP and UDP from none of them but its own: the relay drops its packet from another.
     /// So the range ends under 49152: a client's stack takes the ports of its own connections from 49152 to 65535, and
     /// is told only its own public ports.
+    ///
+    /// The relay reads it once, in [`Relay::new`](crate::Relay::new), so a later change is not seen. With an IPv4
+    /// address in [`Config::own_addresses`](crate::Config::own_addresses), the relay opens a client's TCP connection
+    /// to that address on one of these ports from the host, which the forwarder's network takes to the tunnel that
+    /// holds the port, as it does a tunnel's packet there (see [`send`](Self::send)).
     fn public_ports(&self) -> Option<RangeInclusive<u16>> {
         None
     }
@@ -287,7 +300,10 @@ async fn run<T: Transport, S: Session>(
             // The relay's own addresses are never asked about (see `Session::check_egress`). A tunnel reaches no socket
             // bound on them: only a TCP or UDP packet to an own IPv4 address on one of the host's public ports goes to
             // the host, which sends it on to the tunnel that holds the port, and one that answers what reached this
-            // tunnel that way. A fragment after the first holds no port, so it does not go.
+            // tunnel that way. A fragment after the first holds no port, so it does not go. An answer is judged against
+            // this tunnel's own flows, which the tunnel can seed itself by writing to its own public port at the own
+            // address: so for a port that is not public, it is the host's input chain, which takes nothing new from a
+            // device, that keeps a tunnel from the host's programs.
             let refused = foreign_port(proto, &header)
                 || if hairpin.is_own(target.ip()) {
                     !(target.is_ipv4()
