@@ -83,17 +83,18 @@ jobs:
         id: auth
         if: steps.decide.outputs.crates != ''
 
-      # `cargo publish` builds each crate from its package before it uploads, and waits for the index to list it, so
-      # the next crate finds the one it depends on.
+      # One `cargo publish` for all of them: it builds every crate from its package before the first upload, so a crate
+      # that does not build stops the publish with none of it out. It uploads in dependency order and waits for the
+      # index to list each one, so the next crate finds the one it depends on.
       - name: Publish
         if: steps.decide.outputs.crates != ''
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           CRATES: ${{ steps.decide.outputs.crates }}
         run: |
-          for crate in $CRATES; do
-            cargo publish --locked -p "$crate"
-          done
+          packages=""
+          for crate in $CRATES; do packages="$packages -p $crate"; done
+          cargo publish --locked $packages
 
   npm:
     runs-on: ubuntu-latest
