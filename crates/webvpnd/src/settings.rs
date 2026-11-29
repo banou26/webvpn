@@ -119,22 +119,28 @@ impl Settings {
             ip_tunnel: vars.ip_tunnel(&config)?,
             config,
         };
-        // The node sends each new TCP and UDP packet on a public port to a tunnel, whatever listens there.
+        // The node sends each new TCP and UDP packet on a public port to a tunnel, whatever listens there, and the
+        // relay dials a client's TCP connection to its own IPv4 address on any of them from the node.
         #[cfg(target_os = "linux")]
-        if let Some(blocks) = settings.ip_tunnel.as_ref().and_then(|tunnel| tunnel.ports) {
+        {
             let own = [
                 ("WEBVPN_WEBTRANSPORT_PORT", settings.webtransport_port),
                 ("WEBVPN_WEBSOCKET_PORT", settings.websocket_port),
                 ("WEBVPN_HTTP_PORT", settings.http_port),
             ];
-            if let Some((name, _)) = own.iter().find(|&&(_, port)| (blocks.first..=blocks.last).contains(&port)) {
-                bail!("WEBVPN_IP_PORTS holds {name}, which the node sends to a tunnel: move the range clear of it");
-            }
-            if blocks.first < settings.policy.min_bind_port {
-                bail!("WEBVPN_IP_PORTS starts under WEBVPN_MIN_BIND_PORT, where no tunnel is given a port");
+            let blocks = settings.ip_tunnel.as_ref().and_then(|tunnel| tunnel.ports);
+            let ranges = blocks.map(|blocks| (IP_TUNNEL_VARIABLES[4], blocks.first..=blocks.last));
+            let others = settings.config.other_public_ports.iter().map(|range| (IP_TUNNEL_VARIABLES[6], range.clone()));
+            for (ports, range) in ranges.into_iter().chain(others) {
+                if let Some((name, _)) = own.iter().find(|&&(_, port)| range.contains(&port)) {
+                    bail!("{ports} holds {name}, which the node sends to a tunnel: move the range clear of it");
+                }
+                if *range.start() < settings.policy.min_bind_port {
+                    bail!("{ports} starts under WEBVPN_MIN_BIND_PORT, where no tunnel is given a port");
+                }
             }
             // the relay drops a tunnel's packet from a public port not its own, and a client is told only its own
-            if blocks.last >= 49152 {
+            if blocks.is_some_and(|blocks| blocks.last >= 49152) {
                 bail!(
                     "WEBVPN_IP_PORTS reaches 49152, where a client's stack takes the ports of its own connections: \
                      end the range under 49152"
@@ -541,6 +547,31 @@ mod tests {
         for reaching in ["40000-49152", "1024-2000,60000-60001"] {
             let said = refused(reaching, &[]);
             assert!(said.starts_with("WEBVPN_IP_OTHER_PORTS reaches 49152"), "{reaching}: {said}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_public_ports_of_the_host_s_other_relays_stay_clear_of_the_relay_s_own_ports_and_the_lowest_bind_port() {
+        let lowest = [("WEBVPN_MIN_BIND_PORT", "2000")];
+        let http = [("WEBVPN_HTTP_PORT", "9000")];
+        let own = [&TUNNELS[..], &[("WEBVPN_IP_PORTS", "30000-30999")]].concat();
+        for (value, name, more) in [
+            ("4000-4999", "WEBVPN_WEBTRANSPORT_PORT", &[][..]),
+            ("31000-31039,8440-8450", "WEBVPN_WEBSOCKET_PORT", &[]),
+            ("8080-8087", "WEBVPN_HTTP_PORT", &[]),
+            ("8070-8090", "WEBVPN_HTTP_PORT", &own),
+            ("9000-9000", "WEBVPN_HTTP_PORT", &http),
+            ("1000-1999", "WEBVPN_MIN_BIND_PORT", &[]),
+            ("31000-31039,1500-1600", "WEBVPN_MIN_BIND_PORT", &lowest),
+        ] {
+            let said = refusal(&[more, &[("WEBVPN_IP_OTHER_PORTS", value)]].concat());
+            assert!(said.starts_with("WEBVPN_IP_OTHER_PORTS") && said.contains(name), "{value}: {said}");
+            assert!(!said.contains(value), "{said:?} repeats the value");
+        }
+        for (value, more) in [("1024-1099", &[][..]), ("2000-2099", &lowest), ("8080-8080", &http)] {
+            let settings = parse(&[more, &[("WEBVPN_IP_OTHER_PORTS", value)]].concat());
+            assert!(settings.is_ok(), "{value} with {more:?}");
         }
     }
 

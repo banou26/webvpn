@@ -58,8 +58,10 @@ pub struct Config {
     /// The public ports of the other relays on the same host, such as the one a rollout replaces: the ranges of ports
     /// the host sends to the IP tunnels of another relay process. The relay treats them as its forwarder's
     /// [`public_ports`](Forwarder::public_ports): it binds no UDP socket or listener of a client there, and drops a
-    /// tunnel's packet from one of them as from another tunnel's port. Each range ends under 49152, as a forwarder's
-    /// does. Empty by default.
+    /// tunnel's packet from one of them as from another tunnel's port. It also dials every listed port from the host
+    /// for a client's TCP connection to its own IPv4 address, with or without a forwarder, so list only ports that a
+    /// setup of the host maps to a tunnel: a port that none maps leads to whatever program of the host listens on it.
+    /// Each range ends under 49152, as a forwarder's does. Empty by default.
     pub other_public_ports: Vec<RangeInclusive<u16>>,
     /// IP tunnels one session may hold at once, each also one of its sockets. A forwarder has few addresses and
     /// public ports to give, and this keeps one session from taking them all.
