@@ -10,12 +10,13 @@
 #   ip-tunnel-setup.sh down    removes them
 #
 # Both are safe to run again. up again with the same values keeps the table, what it counts and the timeouts of the
-# connections the kernel tracks. With another pool, public ports, block size or ceiling it loads the table again, which
-# counts from nothing and puts the connections open at that moment back on the node's timeouts. A new MTU is set on the
-# device and keeps the table. A new user takes effect only after down, since up keeps a device that exists, with its
-# owner. A new device name makes a second device and table beside the first. To change a setting, run down, then up,
-# with the relay stopped. Run down only with the relay stopped: a relay whose device went away refuses every new tunnel
-# until it restarts, even once up made the device again. Set with variables:
+# connections the kernel tracks. With another pool, public ports, block size or ceiling, or a version of this script
+# with other rules, it loads the table again, which counts from nothing and puts the connections open at that moment
+# back on the node's timeouts. A new MTU is set on the device and keeps the table. A new user takes effect only after
+# down, since up keeps a device that exists, with its owner. A new device name makes a second device and table beside
+# the first. To change a setting, run down, then up, with the relay stopped. Run down only with the relay stopped: a
+# relay whose device went away refuses every new tunnel until it restarts, even once up made the device again. Set
+# with variables:
 #
 #   WEBVPN_IP_DEVICE   the TUN device's name, as the relay is given it. Default: webvpn0
 #   WEBVPN_IP_POOL     the device's IPv4 network, as the relay is given it, such as 198.18.0.0/28. Required for up.
@@ -137,14 +138,23 @@ a lower ceiling or no public ports, or raise nf_conntrack_max"
 		flags dynamic
 	}
 
-	# as long as the relay keeps a quiet open TCP flow (TCP_OPEN_LIFE in crates/webvpn-server/src/flow.rs), where the
-	# node's default is 5 days: a closed tunnel's connections count toward the ceilings of the next tunnel at its
-	# address. The other states keep the node's timeouts, time_wait above all: the masquerade picks a port only clear
-	# of the tracked connections, so a shorter one lets it reuse a 4-tuple that a server still holds in TIME_WAIT.
+	# established: as long as the relay keeps a quiet open TCP flow (TCP_OPEN_LIFE in crates/webvpn-server/src/flow.rs),
+	# where the node's default is 5 days: a closed tunnel's connections count toward the ceilings of the next tunnel at
+	# its address. syn_sent, the time of a connection whose SYN got no answer yet, starts over at each SYN sent again.
+	# The client's stack (crates/webvpn-stack, on smoltcp) sends its SYN again after 1 s, then twice as long each time
+	# up to 60 s: at 1, 3 and 7 s when it gives up at 10 s, its default, and at 15, 31 and 63 s, then every 60 s, when
+	# an app sets a longer wait. So with 60 s, whatever wait the app sets, an answer to any of them passes when it comes
+	# within a minute of it, and a SYN sent after the time ran out is tracked anew. nft's own 120 s only holds a place
+	# under the ceiling a minute longer for a client that went quiet, such as a tunnel that ended. When the stack gives
+	# up, its RST takes the connection out at once. The other states take nft's own values, not the node's: time_wait
+	# above all, since the masquerade picks a port only clear of the tracked connections, so a shorter one lets it reuse
+	# a 4-tuple that a server still holds in TIME_WAIT. syn_recv, an answered SYN, and the states of a closing
+	# connection end at a packet a live end sends within a round trip, or start over at each packet of a half closed
+	# one: a shorter time would cut slow ends off and free little.
 	ct timeout tunnel {
 		protocol tcp
 		l3proto ip
-		policy = { established: 7440 }
+		policy = { established: 7440, syn_sent: 60 }
 	}
 
 $public_map

@@ -118,6 +118,9 @@ on_peer ip address add 10.0.0.2/32 dev lo
 on_peer nft add table ip peer
 on_peer nft add chain ip peer from_pool '{ type filter hook prerouting priority filter; }'
 on_peer nft add rule ip peer from_pool ip saddr 13.0.0.0/29 counter
+# so that a TCP opening to port 7005 gets no answer
+on_peer nft add chain ip peer silent '{ type filter hook input priority filter; }'
+on_peer nft add rule ip peer silent tcp dport 7005 drop
 
 : >"$work/sink"
 on_peer socat -u UDP-RECV:7002 OPEN:"$work/sink",append 2>/dev/null &

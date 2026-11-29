@@ -4,11 +4,11 @@
 //! The network: the relay's host routes the pool 13.0.0.0/29 to its TUN device, under `ip-tunnel-setup.sh`, and
 //! reaches "the internet" at 11.0.0.0/24 by a veth pair, its default route, and at 12.0.0.0/24 by a second one. The
 //! peer, at 11.0.0.2 and 12.0.0.2, answers ICMP echoes, writes what reaches UDP port 7002 to a file, accepts TCP on
-//! port 7003 and keeps each connection open, and has nothing on UDP port 7004. It is reached at the private address
-//! 10.0.0.2 too, and counts what reaches it with an address of the pool as its source. The setup keeps at most 8
-//! connections that one tunnel address opens, and apart from those, 8 to its public ports. The relay's public address
-//! is 11.0.0.1, and its public ports are 30000 to 30039 in blocks of 8: 13.0.0.2 holds 30000 to 30007, up to
-//! 13.0.0.6, which holds 30032 to 30039.
+//! port 7003 and keeps each connection open, has nothing on UDP port 7004, and drops TCP to port 7005, so that an
+//! opening there gets no answer. It is reached at the private address 10.0.0.2 too, and counts what reaches it with an
+//! address of the pool as its source. The setup keeps at most 8 connections that one tunnel address opens, and apart
+//! from those, 8 to its public ports. The relay's public address is 11.0.0.1, and its public ports are 30000 to 30039
+//! in blocks of 8: 13.0.0.2 holds 30000 to 30007, up to 13.0.0.6, which holds 30032 to 30039.
 //!
 //! This test is the peer's UDP port 7001 itself, from a socket it makes in the peer's namespace, and answers each
 //! datagram there with the source address it came from. socat's forking responder left a datagram that closely
@@ -51,6 +51,8 @@ const PRIVATE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 const FLOWS_PER_ADDRESS: u16 = 8;
 /// The relay's life of a quiet open TCP flow, in seconds, after which the setup has the kernel forget it too.
 const TCP_OPEN_LIFE: u32 = 7440;
+/// How long, in seconds, the setup has the kernel keep a TCP connection whose SYN got no answer yet.
+const SYN_SENT_LIFE: u32 = 60;
 /// The TUN device's own address, the pool's first host.
 const DEVICE: Ipv4Addr = Ipv4Addr::new(13, 0, 0, 1);
 const POOL: [Ipv4Addr; 5] = [
@@ -69,6 +71,7 @@ const UDP_WHO: u16 = 7001;
 const UDP_SINK: u16 = 7002;
 const TCP_LISTENER: u16 = 7003;
 const UDP_SILENT: u16 = 7004;
+const TCP_SILENT: u16 = 7005;
 
 const ICMP: u8 = 1;
 const TCP: u8 = 6;
@@ -100,9 +103,10 @@ async fn dropped(reason: &str) -> u64 {
     count.unwrap_or_else(|| panic!("no {line:?} in the metrics")).parse().unwrap()
 }
 
-/// The seconds the host's connection tracking still keeps the established TCP connection that `selected` names, in
-/// options of `conntrack -L`. Waits until it is established.
-async fn established_life(selected: &[&str]) -> u32 {
+/// The seconds the host's connection tracking still keeps the TCP connection that `selected` names, in options of
+/// `conntrack -L`, in `state`, such as `ESTABLISHED`. Waits until it is in that state.
+async fn tracked_life(state: &str, selected: &[&str]) -> u32 {
+    let state = format!(" {state} ");
     within(async {
         loop {
             let listed = Command::new("conntrack")
@@ -113,7 +117,7 @@ async fn established_life(selected: &[&str]) -> u32 {
                 .await
                 .unwrap();
             let text = String::from_utf8_lossy(&listed.stdout);
-            if let Some(line) = text.lines().find(|line| line.contains(" ESTABLISHED ")) {
+            if let Some(line) = text.lines().find(|line| line.contains(&state)) {
                 return line.split_whitespace().nth(2).unwrap().parse().unwrap();
             }
             sleep(Duration::from_millis(20)).await;
@@ -489,10 +493,15 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     assert_eq!(syn_ack.payload[8..12], 1001u32.to_be_bytes(), "the SYN is acknowledged");
     let theirs = u32::from_be_bytes(syn_ack.payload[4..8].try_into().unwrap());
     first.send(&whole(me, PEER, TCP, &tcp_acking((me, 40003), (PEER, TCP_LISTENER), (1001, theirs + 1), 0x10))).await;
-    let life = established_life(&["--orig-src", &me.to_string(), "--sport", "40003"]).await;
+    let life = tracked_life("ESTABLISHED", &["--orig-src", &me.to_string(), "--sport", "40003"]).await;
     assert!(life <= TCP_OPEN_LIFE, "the host keeps the quiet open connection {life} s");
     first.send(&whole(me, PEER, TCP, &tcp((me, 40003), (PEER, TCP_LISTENER), 1001, 0x04))).await;
     println!("ok 3: a TCP SYN gets a SYN and ACK, and the host keeps the open connection no longer than the relay");
+
+    first.send(&whole(me, PEER, TCP, &tcp((me, 40013), (PEER, TCP_SILENT), 3000, 0x02))).await;
+    let life = tracked_life("SYN_SENT", &["--orig-src", &me.to_string(), "--sport", "40013"]).await;
+    assert!(life <= SYN_SENT_LIFE, "the host keeps a TCP opening that gets no answer {life} s");
+    println!("ok 20: the host keeps a TCP opening that gets no answer no longer than {SYN_SENT_LIFE} s");
 
     let expiring = ipv4(me, PEER, UDP, 1, (0x4343, 0, false), &udp((me, 40004), (PEER, UDP_WHO), b"ttl"));
     first.send(&expiring).await;
@@ -679,7 +688,7 @@ async fn public_ports(session: &mut Session) {
     assert_eq!(stream.peer_addr().unwrap(), SocketAddr::from((OUTSIDE, 30009)));
     one.expect("the peer's ACK", |p| from_peer(p, TCP) && p.ports() == (port, 30009) && p.payload[13] & 0x10 != 0)
         .await;
-    let life = established_life(&["--reply-src", &me.to_string(), "--reply-port-src", "30009"]).await;
+    let life = tracked_life("ESTABLISHED", &["--reply-src", &me.to_string(), "--reply-port-src", "30009"]).await;
     assert!(life <= TCP_OPEN_LIFE, "the host keeps the quiet open connection to a public port {life} s");
     println!(
         "ok 13: a TCP SYN to a tunnel's public port reaches it on the same port, its SYN and ACK the peer, and the \
