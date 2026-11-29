@@ -249,6 +249,12 @@ nft list chain inet webvpn_webvpn0 postrouting | grep -q 'masquerade to :61000-6
 	exit 1
 }
 echo "ok: an up with no public ports gives tunnels' connections source ports of 61000 to 65535"
+nft list chain inet webvpn_webvpn0 forward | grep -q 'iifname "webvpn0" ct state untracked drop' || {
+	nft list chain inet webvpn_webvpn0 forward >&2
+	echo "an up with no public ports lets out what connection tracking does not follow" >&2
+	exit 1
+}
+echo "ok: an up with no public ports drops the packets connection tracking does not follow"
 
 # The pool is a public network, outside the setup's reserved destinations, so that only the rule that drops packets
 # from the device to the device keeps one tunnel from another (check 7). Each of the five tunnel addresses holds 8

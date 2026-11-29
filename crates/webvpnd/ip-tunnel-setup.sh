@@ -211,6 +211,9 @@ $public_map
 $device_to_device
 		# until tunnels have IPv6 addresses. The relay sends no IPv6 packet until then, so no test reaches this rule
 		iifname "$device" meta nfproto ipv6 drop
+		# a packet another table took out of connection tracking would pass every rule here that reads its connection,
+		# and leave with its pool address: no translation applies to it, and no ceiling counts it
+		iifname "$device" ct state untracked drop
 $reserved_drop
 		# only the packet that makes a connection: one sent again before an answer still has the state new, and right
 		# after a refused attempt the address's count stands over its ceiling for a moment
@@ -389,9 +392,6 @@ reach_rules() {
 		# \"ct status != dnat\" compares the whole word, and so would drop every packet
 		iifname \"$device\" oifname \"$device\" ct status & dnat == 0 drop"
 	reserved_drop="
-		# a packet another table took out of connection tracking would pass every rule here that reads it, and leave
-		# with its pool address
-		iifname \"$device\" ct state untracked drop
 		# an ICMP error goes on as part of the connection its quote names, to where that connection's translation
 		# sends it, which the checks below do not read: none goes into a tunnel or to a reserved address
 		iifname \"$device\" ct state related oifgroup $group drop
