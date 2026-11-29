@@ -689,8 +689,9 @@ impl<P> Registry<P> {
 
     /// Removes the socket whose task ended, and gives its place back when the task did not. A listener, UDP socket or
     /// tunnel whose task failed with its place still held never told the client that it ended, since a task gives its
-    /// place back just before it does: for one, this gives the `Closed` the client is owed. A TCP socket needs none,
-    /// since its stream ends.
+    /// place back just before it does: for one, this gives a `Closed`. A task that failed before it answered the
+    /// opening leaves the request unanswered, and its `Closed` names an id the client was never given, which a client
+    /// ignores. A TCP socket needs none, since its stream ends.
     fn reap(&mut self, joined: Result<(task::Id, Result<()>), JoinError>) -> Option<RelayPacket> {
         let task = match &joined {
             Ok((task, _)) => *task,

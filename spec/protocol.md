@@ -140,6 +140,7 @@ A credential, like every request body, fits one client frame: it holds at most 4
 
 The relay names each socket with a `u32` id. Ids rise through a session and are never used twice, and TCP sockets,
 listeners, UDP sockets and [IP tunnels](#ip-tunnels) share them. A relay that runs out of ids refuses new sockets with `CAPACITY`.
+A client ignores `Closed` for a socket id it does not hold: a socket that fails as it opens may be told so.
 
 A socket counts toward the relay's limits until the answer to the request that closes it, or until `Closed`, so a
 client at a limit may open its next socket once it read either. A TCP socket closed with `TcpClose` counts until the
