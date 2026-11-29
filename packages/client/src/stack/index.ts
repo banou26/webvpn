@@ -70,7 +70,9 @@ export type StackOptions = {
  * `sendBufferSize` and `recvBufferSize` options without effect, and a UDP socket takes its broadcast, multicast TTL
  * and multicast loopback options the same way, but refuses to join a multicast group with `UNSUPPORTED`. A UDP datagram
  * must fit the tunnel's MTU, since the stack does not fragment: a longer one is dropped, and the socket's `maxPayload`
- * tells the longest.
+ * tells the longest. An IPv4 address in its IPv6 form (`::ffff:a.b.c.d`) is reached over IPv4, and the stack gives
+ * every IPv4 address in its IPv4 form, as a TCP socket's `local` and `remote` and a UDP datagram's `remote`, also on a
+ * socket bound on `::`, where a session gives the IPv6 form, as Linux does for a socket of both families.
  *
  * The stack owns the tunnel: it reads every packet from `tunnel.readable` and sends with `tunnel.send`, whose dropped
  * packets its TCP treats as loss on the path. When the tunnel ends, `closed` resolves with the tunnel's `ClosedBy`,
