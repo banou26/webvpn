@@ -67,11 +67,11 @@ pub(crate) struct SessionHandle<T: Transport, S: Session> {
 /// tunnels counts, and the permit the policy gave it.
 pub(crate) type Places<P> = Arc<Mutex<HashMap<u32, (SocketKind, P)>>>;
 
-/// Gives back the place `socket` holds, and its permit with it, when it still holds one.
-fn give_back<P>(places: &Places<P>, socket: u32) {
+/// Gives back the place `socket` holds, and its permit with it, when it still holds one, and says whether it did.
+fn give_back<P>(places: &Places<P>, socket: u32) -> bool {
     // taken out first, so that the permit is dropped outside the lock
     let place = places.lock().unwrap().remove(&socket);
-    drop(place);
+    place.is_some()
 }
 
 pub(crate) type SocketFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -213,7 +213,9 @@ pub(crate) async fn run<T: Transport, S: Session>(
                 }
                 Some(_) = state.lookups.join_next(), if !state.lookups.is_empty() => {}
                 Some(joined) = state.sockets.tasks.join_next_with_id(), if !state.sockets.tasks.is_empty() => {
-                    state.sockets.reap(joined);
+                    if let Some(closed) = state.sockets.reap(joined) {
+                        state.handle.reply(closed).await;
+                    }
                 }
                 read = reader.next() => match read {
                     Ok(Some(packet)) => {
@@ -685,21 +687,32 @@ impl<P> Registry<P> {
         Some(id)
     }
 
-    /// Removes the socket whose task ended, and gives its place back when the task did not.
-    fn reap(&mut self, joined: Result<(task::Id, Result<()>), JoinError>) {
+    /// Removes the socket whose task ended, and gives its place back when the task did not. A listener, UDP socket or
+    /// tunnel whose task failed with its place still held never told the client that it ended, since a task gives its
+    /// place back just before it does: for one, this gives the `Closed` the client is owed. A TCP socket needs none,
+    /// since its stream ends.
+    fn reap(&mut self, joined: Result<(task::Id, Result<()>), JoinError>) -> Option<RelayPacket> {
         let task = match &joined {
             Ok((task, _)) => *task,
             Err(error) => error.id(),
         };
-        let Some(socket) = self.task_sockets.remove(&task) else { return };
-        self.sockets.remove(&socket);
-        give_back(&self.places, socket);
+        let socket = self.task_sockets.remove(&task)?;
+        let kind = self.sockets.remove(&socket).map(|entry| entry.kind);
+        let untold = give_back(&self.places, socket);
         self.metrics.count(Counter::SocketsClosed);
-        match joined {
-            Ok((_, Err(error))) => debug!(socket, "a socket's task failed: {error:#}"),
-            Err(error) if error.is_panic() => warn!(socket, "a socket's task panicked"),
-            _ => {}
-        }
+        let failed = match joined {
+            Ok((_, Err(error))) => {
+                debug!(socket, "a socket's task failed: {error:#}");
+                true
+            }
+            Err(error) if error.is_panic() => {
+                warn!(socket, "a socket's task panicked");
+                true
+            }
+            _ => false,
+        };
+        let told = failed && untold && kind != Some(SocketKind::Tcp);
+        told.then_some(RelayPacket::Closed { socket, code: ErrorCode::OTHER })
     }
 
     /// The socket `request` names, when it is of the kind the request is for. A socket of another kind is not the
@@ -858,16 +871,17 @@ pub(crate) async fn read_upload_stream(
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
+    use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
-    use webvpn_proto::{features, TcpOption, UdpOption, MAX_CLIENT_FRAME_BYTES, VERSION};
+    use webvpn_proto::{features, ip, TcpOption, UdpOption, MAX_CLIENT_FRAME_BYTES, VERSION};
 
     use super::*;
+    use crate::packet::tests::{ports, v4};
     use crate::policy::{Proto, Slot};
     use crate::relay::Config;
     use crate::testing::{self, Client, Control, TestForwarder, WAIT};
@@ -898,6 +912,8 @@ mod tests {
         stall: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
         /// When set, where the bytes a client uploads wait before they move, for a permit each time.
         up_gate: Option<Arc<Semaphore>>,
+        /// Makes `relayed` panic, as a policy that fails inside a socket's task.
+        fails: bool,
     }
 
     impl Probe {
@@ -956,6 +972,7 @@ mod tests {
         }
 
         fn relayed(&self, direction: Direction, _bytes: usize) -> impl Future<Output = ()> + Send {
+            assert!(!self.fails, "the test's policy fails inside a socket's task");
             let gate = self.up_gate.clone().filter(|_| direction == Direction::Up);
             async move {
                 if let Some(gate) = gate {
@@ -1365,6 +1382,35 @@ mod tests {
         assert_eq!(harness.held_once_closed(60, unlisten).await, 0, "a listener");
     }
 
+    #[tokio::test]
+    async fn a_udp_socket_or_a_tunnel_whose_task_fails_is_told_closed_and_gives_its_place_back() {
+        let config = Config { forwarder: Some(Arc::new(TestForwarder::new(1400, 1))), ..Config::default() };
+        let policy = Probe { fails: true, ..Probe::opening(2) };
+        let mut harness = Harness::start_with(policy, config, Auth::None, UdpCarrier::Bidi).await;
+        harness.control.send(client_hello()).await;
+
+        // The policy fails as it meters a datagram toward the UDP socket. The client keeps every stream open, so only
+        // the failure ends the socket.
+        let bind = ClientPacket::UdpBind { id: 1, local: address("127.0.0.1:0") };
+        let RelayPacket::Socket { socket, local, .. } = harness.ask(bind).await else {
+            panic!("the bind was not answered with its socket");
+        };
+        let _udp_stream = harness.client.next_stream().await;
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"down", local).unwrap();
+        assert_eq!(harness.control.next().await, Some(RelayPacket::Closed { socket, code: ErrorCode::OTHER }));
+
+        // The policy fails as it meters a packet from the tunnel.
+        let RelayPacket::IpTunnel { socket, .. } = harness.ask(ClientPacket::IpOpen { id: 2 }).await else {
+            panic!("the open was not answered with its tunnel");
+        };
+        let mut tunnel_stream = harness.client.next_stream().await.send.expect("a stream both ways");
+        let mut frame = Vec::new();
+        ip::encode(&v4(TestForwarder::addresses(0).0, Ipv4Addr::LOCALHOST, 17, 0, &[], &ports(53)), &mut frame);
+        tunnel_stream.write_all(&frame).await.unwrap();
+        assert_eq!(harness.control.next().await, Some(RelayPacket::Closed { socket, code: ErrorCode::OTHER }));
+        assert_eq!(harness.policy.held(), 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_socket_whose_opening_fails_gives_its_place_back_before_its_error() {
         // a forwarder with no address to give, so that it refuses every tunnel
@@ -1624,6 +1670,51 @@ mod tests {
         assert_eq!((registry.sockets.len(), policy.held()), (1, 1));
         registry.reap(joined);
         assert_eq!((registry.sockets.len(), policy.held()), (0, 0));
+    }
+
+    /// A socket of `kind` whose task runs `first` on its id, then fails.
+    fn failing(kind: SocketKind, first: impl FnOnce(u32) + Send + 'static) -> RegisterSocket {
+        let run: Box<dyn FnOnce(u32) -> SocketFuture + Send> = Box::new(move |socket| {
+            Box::pin(async move {
+                first(socket);
+                Err(anyhow!("the task failed"))
+            })
+        });
+        RegisterSocket { kind, run, ..pending() }
+    }
+
+    /// What reaping the next socket task to end gives.
+    async fn reap_next(registry: &mut Registry<Slot>) -> Option<RelayPacket> {
+        let joined = next_ended(registry).await;
+        registry.reap(joined)
+    }
+
+    #[tokio::test]
+    async fn a_socket_whose_task_failed_untold_is_told_closed_once_reaped_unless_it_is_tcp() {
+        let policy = Probe::opening(8);
+        let mut registry = Registry::new(8, 8, Arc::default());
+        for kind in [SocketKind::Udp, SocketKind::TcpListener, SocketKind::IpTunnel, SocketKind::Tcp] {
+            let socket = registry.register(&policy, failing(kind, |_| {})).unwrap();
+            let closed = RelayPacket::Closed { socket, code: ErrorCode::OTHER };
+            assert_eq!(reap_next(&mut registry).await, (kind != SocketKind::Tcp).then_some(closed), "{kind:?}");
+        }
+        let run: Box<dyn FnOnce(u32) -> SocketFuture + Send> = Box::new(|_| Box::pin(async { panic!("it panics") }));
+        let socket = registry.register(&policy, RegisterSocket { run, ..pending() }).unwrap();
+        let closed = RelayPacket::Closed { socket, code: ErrorCode::OTHER };
+        assert_eq!(reap_next(&mut registry).await, Some(closed), "a task that panicked");
+
+        // No notice for a task that gave its place back, and so told the client, before it failed, or for one the
+        // session stopped.
+        let places = registry.places.clone();
+        let told_first = failing(SocketKind::Udp, move |socket| {
+            give_back(&places, socket);
+        });
+        registry.register(&policy, told_first).unwrap();
+        assert_eq!(reap_next(&mut registry).await, None);
+        let stopped = registry.register(&policy, pending()).unwrap();
+        registry.sockets[&stopped].abort.abort();
+        assert_eq!(reap_next(&mut registry).await, None);
+        assert_eq!(policy.held(), 0);
     }
 
     #[tokio::test]
