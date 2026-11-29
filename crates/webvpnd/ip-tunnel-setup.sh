@@ -10,15 +10,16 @@
 #   ip-tunnel-setup.sh down    removes them
 #
 # Both are safe to run again. up again with the same values keeps the table, what it counts and the timeouts of the
-# connections the kernel tracks. With another pool, public ports, block size or ceiling, or with any change to the
-# rules text this script loads, its comments included, as a new version may bring, it loads the table again, which
-# counts from nothing and puts the connections open at that moment back on the node's timeouts. A new MTU is set on
-# the device and keeps the table. A new user takes effect only after down, since up keeps a device that exists, with
-# its owner. A new device name makes a second device and table beside the first. down leaves the connections the
-# kernel tracks for the pool, which no ceiling counts any more, for up to the node's timeouts, 5 days for an open TCP
-# connection: conntrack -D --orig-src ADDRESS and conntrack -D --reply-src ADDRESS clear those of a tunnel address. To
-# change a setting, run down, then up, with the relay stopped. Run down only with the relay stopped: a relay whose
-# device went away refuses every new tunnel until it restarts, even once up made the device again. Set with variables:
+# connections the kernel tracks. With another pool, public ports, block size, ceiling or own addresses, or with any
+# change to the rules text this script loads, its comments included, as a new version may bring, it loads the table
+# again, which counts from nothing and puts the connections open at that moment back on the node's timeouts. A new MTU
+# is set on the device and keeps the table. A new user takes effect only after down, since up keeps a device that
+# exists, with its owner. A new device name makes a second device and table beside the first. down leaves the
+# connections the kernel tracks for the pool, which no ceiling counts any more, for up to the node's timeouts, 5 days
+# for an open TCP connection: conntrack -D --orig-src ADDRESS and conntrack -D --reply-src ADDRESS clear those of a
+# tunnel address. To change a setting, run down, then up, with the relay stopped. Run down only with the relay
+# stopped: a relay whose device went away refuses every new tunnel until it restarts, even once up made the device
+# again. Set with variables:
 #
 #   WEBVPN_IP_DEVICE   the TUN device's name, as the relay is given it. Default: webvpn0
 #   WEBVPN_IP_POOL     the device's IPv4 network, as the relay is given it, such as 198.18.0.0/28. Required for up.
@@ -45,15 +46,38 @@
 #                      20000-29999. Unset, tunnels have none. The pool's k-th tunnel address, from 0 at the pool's
 #                      second host address, holds the ports first + k * size to first + (k + 1) * size - 1, and up
 #                      refuses, as the relay does, a pool with more tunnel addresses than blocks. A TCP or UDP packet
-#                      to one of the node's own addresses on one of those ports goes to the address that holds it, on
-#                      the same port. Those connections count toward a ceiling of WEBVPN_IP_FLOWS_PER_ADDRESS of their
-#                      own, apart from the tunnel's own. up refuses a range that overlaps the node's local port range:
-#                      keep it clear of every port something on the node uses. The relay refuses a range that reaches
+#                      from outside the tunnels to one of the node's addresses on one of those ports goes to the
+#                      address that holds it, on the same port. Those connections count toward a ceiling of
+#                      WEBVPN_IP_FLOWS_PER_ADDRESS of their own, apart from the tunnel's own. up refuses a range that
+#                      overlaps the node's local port range: keep it clear of every port something on the node uses.
+#                      A tunnel's TCP or UDP packet leaves the node from its own source port when that is one of the
+#                      tunnel's public ports, and from any other port as a port of 49152 to 65535, the same one when it
+#                      is free there: the node would otherwise keep a free port, and pick any other for a connection
+#                      that collides with another, so that a tunnel could take another tunnel's public port toward a
+#                      peer, whose packets to that port would then reach it. The relay refuses a range that reaches
 #                      49152, where a client's stack takes the ports of its own connections, which up does not check:
-#                      the relay drops a tunnel's packet from another tunnel's public port, which the node would keep
-#                      toward the peer, so a connection from a private port in the range would time out.
+#                      the relay drops a tunnel's packet from another tunnel's public port, so a connection from a
+#                      private port in the range would time out.
 #   WEBVPN_IP_PORTS_PER_TUNNEL
 #                      the size of a block, as the relay is given it. Default: 8
+#   WEBVPN_OWN_ADDRESSES
+#                      the relay's own addresses, as the relay is given them, such as 203.0.113.7, 2001:db8::7, of
+#                      which up takes the IPv4 ones: give every setup of the host the same list. With WEBVPN_IP_PORTS
+#                      and an IPv4 address or more, up also lets a tunnel reach the public ports at those addresses,
+#                      TCP and UDP: its own, and those of every tunnel of every setup of the host that has these rules.
+#                      A TCP connection that a program of the host opens to one of them there, the relay's for a
+#                      client among them, reaches it too. The relay decides which of a tunnel's packets to its own
+#                      addresses it sends on, and the node turns them around: the tunnel reached sees the address
+#                      dialed, with the sender's port when that is one of the sender's public ports, and otherwise a
+#                      port of 49152 to 65535, or the port of the program's socket. A connection from a tunnel counts
+#                      toward the sender's own ceiling, and every one toward the receiver's ceiling of connections to
+#                      its public ports. The addresses must be outside the reserved destinations, which these rules
+#                      check against the address a tunnel wrote. Nothing from a device opens a connection to the node
+#                      itself: it takes from a device only TCP that answers a connection one of its programs opened to
+#                      a public port, and maps no UDP of its programs. The device joins the interface group 1597, the
+#                      same for every setup of the host: a tunnel's connection that any table maps leaves only by a
+#                      device of that group, so keep every other device out of it. Without public ports or an IPv4
+#                      address here, up loads none of these rules, and the device leaves the group.
 #
 # up loads one nftables table of its own, named after the device, which needs a kernel with connection tracking timeout
 # policies (CONFIG_NF_CONNTRACK_TIMEOUT). The table's comment needs kernel 5.10 and nft 0.9.7 or later. It does not
@@ -64,7 +88,9 @@ set -eu
 
 device=${WEBVPN_IP_DEVICE:-webvpn0}
 table=webvpn_$(printf %s "$device" | tr -c 'A-Za-z0-9_' '_')
+# where a tunnel's source ports that are not its public ones go: no public port lies there (see WEBVPN_IP_PORTS)
 private_ports=49152-65535
+# the interface group of the devices that tunnels reach each other through, fixed so that every setup of a host agrees
 group=1597
 
 fail() {
@@ -283,6 +309,7 @@ pool smaller or the range larger, so that every address holds a block"
 		elements = {${elements%,} }
 	}
 
+	# each tunnel address with its own public ports
 	set blocks {
 		type ipv4_addr . inet_service
 		flags interval
@@ -299,7 +326,8 @@ pool smaller or the range larger, so that every address holds a block"
 	counter inbound_over_ceiling {
 	}
 "
-	# a count of their own: anyone can open these, and in the tunnel's count they would stop its own connections
+	# a count of their own: anyone can open these, and in the tunnel's count they would stop its own connections. Ahead
+	# of the accept of the device's own packets, so that a connection from a tunnel of the device counts toward both.
 	public_count="		oifname \"$device\" ct status dnat ct state new ct status & confirmed == 0 \\
 			add @inbound { ip daddr ct count over $flows } counter name inbound_over_ceiling drop"
 	public_forward="		oifname \"$device\" ct status dnat ct state new ct timeout set \"tunnel\" accept"
@@ -308,7 +336,11 @@ pool smaller or the range larger, so that every address holds a block"
 		iifname != \"$device\" fib daddr type local ip protocol { tcp, udp } dnat ip to th dport map @public
 	}
 "
-	public_postrouting="		ip saddr $pool oifname != \"$device\" meta l4proto { tcp, udp } \\
+	public_postrouting="
+		# A tunnel's source port that is not one of its public ports leaves as a port where no public port lies. The
+		# kernel keeps a free source port, and picks any other for a connection that collides with another: so a tunnel
+		# could take another's public port toward a peer, whose packets to that port would then reach the wrong tunnel.
+		ip saddr $pool oifname != \"$device\" meta l4proto { tcp, udp } \\
 			ip saddr . th sport != @blocks masquerade to :$private_ports"
 }
 
@@ -323,7 +355,9 @@ own_addresses() {
 	done
 }
 
-# Sets device_group and the rules that differ when the setup has public ports and an own IPv4 address.
+# Sets device_group, and the rules that let a tunnel, and a TCP connection of a program of the host, reach a public
+# port at the own addresses, when up has public ports and an own IPv4 address. Without them, the rules keep every
+# packet of the device from going back into a device, and check the reserved destinations after any translation.
 reach_rules() {
 	device_group=0
 	device_to_device="		iifname \"$device\" oifname \"$device\" drop"
@@ -331,23 +365,46 @@ reach_rules() {
 	reach_input= reach_output= reach_postrouting=
 	[ -n "$public_map" ] && [ -n "$own" ] || return 0
 	device_group=$group
-	device_to_device="		iifname \"$device\" oifname \"$device\" ct status & dnat == 0 drop"
-	reserved_drop="		iifname \"$device\" ct state untracked drop
+	device_to_device="
+		# one tunnel reaches another only through a public port a map sent on, never at its own address. A bit test:
+		# \"ct status != dnat\" compares the whole word, and so would drop every packet
+		iifname \"$device\" oifname \"$device\" ct status & dnat == 0 drop"
+	reserved_drop="
+		# a packet another table took out of connection tracking would pass every rule here that reads it, and leave
+		# with its pool address
+		iifname \"$device\" ct state untracked drop
+		# the address the tunnel wrote: the destination of a connection it opens, before a map sent it on, or the peer
+		# it answers. So a tunnel of a reserved pool is reached through a public port, and only so.
 		iifname \"$device\" ct direction original ct original ip daddr @reserved drop
 		iifname \"$device\" ct direction reply ct reply ip daddr @reserved drop
+		# A tunnel's connection that any table mapped leaves only by a device of a setup of this host: another
+		# program's map could send it to a reserved address behind another device, which the address it wrote hides.
 		iifname \"$device\" ct direction original ct status dnat oifgroup != $group drop"
 	public_prerouting="	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
 		iifgroup != $group fib daddr type local ip protocol { tcp, udp } dnat ip to th dport map @public
+		# A tunnel, of this setup or of another with these rules, reaches a public port at the own addresses only. At
+		# the host's other addresses, and at a port of the range that no block holds, its packet stays the host's, and
+		# the input chain drops it.
 		iifgroup $group ip daddr { $own } ip protocol { tcp, udp } dnat ip to th dport map @public
 	}
 "
-	reach_input="		iifname \"$device\" ct direction reply ct status dnat tcp flags & (syn | ack) != syn accept"
-	reach_output="	chain output_nat {
+	reach_input="
+		# TCP that answers a connection a program of the host opened to a public port: a tunnel opens no connection
+		# to the host, whatever the relay sends on. Never a SYN alone, which on the ports of such a connection that
+		# closed would reach whatever program holds the host's port then.
+		iifname \"$device\" ct direction reply ct status dnat tcp flags & (syn | ack) != syn accept"
+	reach_output="
+	# A TCP connection that a program of the host opens to a public port at an own address, the relay's for a client
+	# among them, goes to the tunnel that holds the port. Only TCP: a tunnel's datagrams to the host would reach any
+	# program that held the port then, so the input chain takes none.
+	chain output_nat {
 		type nat hook output priority dstnat; policy accept;
 		ip daddr { $own } dnat ip to tcp dport map @public
 	}
 
+	# The receiver's ceiling, the rule on a SYN that meets a closed connection and the time of an open one, as in the
+	# forward chain. By the address: in the output hook the interface is the route before the map.
 	chain output {
 		type filter hook output priority filter; policy accept;
 		ip daddr $pool ct status dnat ct state new ct status & confirmed == 0 \\
@@ -356,7 +413,10 @@ reach_rules() {
 		ip daddr $pool ct status dnat ct state new ct timeout set \"tunnel\"
 	}
 "
-	reach_postrouting="		ip saddr $pool ct status dnat meta l4proto { tcp, udp } ip saddr . th sport != @blocks \\
+	reach_postrouting="
+		# A tunnel's connection that a map sent back into a tunnel leaves from the address the tunnel dialed, from its
+		# own public port or from a port where no public port lies, as toward the internet below.
+		ip saddr $pool ct status dnat meta l4proto { tcp, udp } ip saddr . th sport != @blocks \\
 			snat ip to ct original ip daddr : $private_ports
 		ip saddr $pool ct status dnat snat ip to ct original ip daddr"
 }
