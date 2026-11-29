@@ -114,6 +114,14 @@ impl Hairpin {
         })
     }
 
+    /// Whether [`own_route`](Self::own_route) decides about `ip`, in any spelling, rather than the policy: one of the
+    /// relay's own addresses, or an address on one of its own IPv6 links. It takes no lock that sessions' binds take.
+    pub fn is_own(&self, ip: IpAddr) -> bool {
+        let own = self.own.read().unwrap();
+        is_own(ip, &own.addresses)
+            || matches!(ip, IpAddr::V6(ip) if own.links.iter().any(|&(net, length)| on_link(ip, net, length)))
+    }
+
     /// `None` when `target` is not one of the relay's own addresses, which leaves it to the policy. Otherwise the
     /// route to the socket bound on that port; for a TCP connection to an own IPv4 address, in any spelling, on one of
     /// the host's public ports, the route to that address itself with no lease, which the host sends on to the IP
@@ -658,6 +666,29 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         for t in ["[3000:1:4::9]:443", "[3000:9::1]:443", "[fd00::2]:443"] {
             assert_eq!(dial(&hairpin, Proto::Tcp, t), None, "{t} is the policy's to decide");
         }
+    }
+
+    #[test]
+    fn an_address_is_own_exactly_when_the_relay_routes_it_itself() {
+        let hairpin = relay(&["203.0.113.7"], IF_INET6);
+        let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41040"));
+        for target in [
+            "203.0.113.7:41040",
+            "203.0.113.7:22",
+            "[::ffff:203.0.113.7]:443",
+            "[2002:cb00:7107::1]:443",
+            "[3000:1:2::5]:443",
+            "[3000:1:2::9]:443",
+            "[3000:4:0:ffff::1]:443",
+            "198.51.100.1:41040",
+            "127.0.0.1:41040",
+            "[3000:1:4::9]:443",
+            "[fd00::2]:443",
+        ] {
+            let routed = hairpin.own_route(Proto::Tcp, sa(target)).is_some();
+            assert_eq!(hairpin.is_own(sa(target).ip()), routed, "{target}");
+        }
+        assert!(hairpin.is_own(ip("203.0.113.7")) && !hairpin.is_own(ip("198.51.100.1")));
     }
 
     #[test]

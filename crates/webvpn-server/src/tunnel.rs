@@ -289,14 +289,13 @@ async fn run<T: Transport, S: Session>(
             // the host, which sends it on to the tunnel that holds the port, and one that answers what reached this
             // tunnel that way. A fragment after the first holds no port, so it does not go.
             let refused = foreign_port(proto, &header)
-                || match hairpin.own_route(proto, target) {
-                    None => session.policy.check_egress(proto, target).is_err(),
-                    Some(_) => {
-                        !(target.is_ipv4()
-                            && matches!(proto, Proto::Tcp | Proto::Udp)
-                            && (hairpin.is_public(target.port())
-                                || flows.lock().unwrap().answers_inbound(&header, Instant::now())))
-                    }
+                || if hairpin.is_own(target.ip()) {
+                    !(target.is_ipv4()
+                        && matches!(proto, Proto::Tcp | Proto::Udp)
+                        && (hairpin.is_public(target.port())
+                            || flows.lock().unwrap().answers_inbound(&header, Instant::now())))
+                } else {
+                    session.policy.check_egress(proto, target).is_err()
                 };
             if refused {
                 metrics.count(Counter::IpDroppedRefused);
