@@ -378,6 +378,10 @@ reach_rules() {
 		# a packet another table took out of connection tracking would pass every rule here that reads it, and leave
 		# with its pool address
 		iifname \"$device\" ct state untracked drop
+		# an ICMP error goes on as part of the connection its quote names, to where that connection's translation
+		# sends it, which the checks below do not read: none goes into a tunnel or to a reserved address
+		iifname \"$device\" ct state related oifgroup $group drop
+		iifname \"$device\" ct state related ip daddr @reserved drop
 		# the address the tunnel wrote: the destination of a connection it opens, before a map sent it on, or the peer
 		# it answers. So a tunnel of a reserved pool is reached through a public port, and only so.
 		iifname \"$device\" ct direction original ct original ip daddr @reserved drop
