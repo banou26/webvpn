@@ -645,7 +645,12 @@ impl<P> Registry<P> {
         let RegisterSocket { kind, requests, datagrams, run, refused } = register;
         let (held, tunnels) = {
             let places = self.places.lock().unwrap();
-            (places.len(), places.values().filter(|(placed, _)| *placed == SocketKind::IpTunnel).count())
+            let tunnels = if kind == SocketKind::IpTunnel {
+                places.values().filter(|(placed, _)| *placed == SocketKind::IpTunnel).count()
+            } else {
+                0
+            };
+            (places.len(), tunnels)
         };
         let admitted = if held >= self.max {
             Err(Refusal::new(ErrorCode::CAPACITY, "the session holds as many sockets as it allows"))
