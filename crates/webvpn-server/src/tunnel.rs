@@ -119,6 +119,7 @@ pub(crate) async fn open<T: Transport, S: Session>(
         Ok(end) => end,
         Err(refusal) => {
             let code = refusal.code.0;
+            session.release(socket);
             session.reply(error(id, refusal)).await;
             bail!("the tunnel was not attached: code {code}");
         }
@@ -126,6 +127,9 @@ pub(crate) async fn open<T: Transport, S: Session>(
     let streams = match open_ip_bi_with_prefix(&*session.transport, socket).await {
         Ok(streams) => streams,
         Err(failure) => {
+            // the addresses go back before the client is told, as after a close
+            drop(end);
+            session.release(socket);
             let refusal = Refusal::new(ErrorCode::NO_STREAM, "the tunnel's stream could not be opened in time");
             session.reply(error(id, refusal)).await;
             return Err(failure);

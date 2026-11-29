@@ -38,6 +38,7 @@ pub(crate) async fn listen<T: Transport, S: Session>(
         Ok(bound) => bound,
         Err(refusal) => {
             let code = refusal.code.0;
+            session.release(socket);
             session.reply(error(id, refusal)).await;
             bail!("the listener did not bind: code {code}");
         }

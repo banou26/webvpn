@@ -40,12 +40,14 @@ pub(crate) async fn bind<T: Transport, S: Session>(
     let forwarder = session.relay.config.forwarder.as_deref();
     let allowed = session.policy.check_bind(Proto::Udp, local);
     if let Err(refusal) = allowed.and_then(|()| crate::tunnel::check_bind(forwarder, local)) {
+        session.release(socket);
         session.reply(error(id, refusal)).await;
         bail!("a UDP bind was refused");
     }
     let (udp, bound) = match bind_port_locked(local).await {
         Ok(bound) => bound,
         Err(failure) => {
+            session.release(socket);
             session.reply(error(id, Refusal::from_io(&failure))).await;
             bail!("a UDP bind failed: {:?}", failure.kind());
         }
@@ -73,6 +75,10 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                 (Some(send), None)
             }
             Err(_) => {
+                // the port is free before the client is told, as after a close
+                drop(bound_port);
+                drop(udp);
+                session.release(socket);
                 let refusal = Refusal::new(ErrorCode::NO_STREAM, "the socket's stream could not be opened in time");
                 session.reply(error(id, refusal)).await;
                 bail!("a UDP socket's stream did not open");

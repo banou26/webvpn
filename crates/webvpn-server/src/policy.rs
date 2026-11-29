@@ -108,10 +108,11 @@ pub trait Policy: Send + Sync + 'static {
 /// The rules of one admitted session. Methods take `&self` and may be called from several sockets' tasks at once.
 pub trait Session: Send + Sync + 'static {
     /// Held by the server while a socket is open. It is dropped before the client is told the socket ended, by the
-    /// answer to its close or by `Closed`, except for a TCP connection closed with `TcpClose` while the client's upload
-    /// is still open: the server first delivers the rest of that upload to the peer, for at most 5 seconds, and drops
-    /// the permit when that ends. Otherwise, as for a TCP connection that its peer and its client both ended, or for
-    /// every socket of a session that ends, it is dropped when the socket's task ends.
+    /// answer to its close or by `Closed`, or that its opening failed, by the `Error` that answers the request, except
+    /// for a TCP connection closed with `TcpClose` while the client's upload is still open: the server first delivers
+    /// the rest of that upload to the peer, for at most 5 seconds, and drops the permit when that ends. Otherwise, as
+    /// for a TCP connection that its peer and its client both ended, or for every socket of a session that ends, it is
+    /// dropped when the socket's task ends.
     type Permit: Send + 'static;
 
     /// The client presented `credential`. `Ok` gives the session that identity from now on: what it may open and how

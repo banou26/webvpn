@@ -392,9 +392,10 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
     }
 
     /// Gives back the place `socket` holds among the session's sockets, and its permit with it. A socket's task calls
-    /// it before it tells the client that the socket ended, by the answer to its close or by `Closed`, so that a
-    /// client at a ceiling may open its next socket as soon as it read either. A TCP socket that drains after its
-    /// close does not: it keeps its place until its task ends, so that the ceilings bound the connections it holds.
+    /// it before it tells the client that the socket ended, by the answer to its close or by `Closed`, or that its
+    /// opening failed, by the `Error` that answers it, so that a client at a ceiling may open its next socket as soon
+    /// as it read any of them. A TCP socket that drains after its close does not: it keeps its place until its task
+    /// ends, so that the ceilings bound the connections it holds.
     pub(crate) fn release(&self, socket: u32) {
         give_back(&self.places, socket);
     }
@@ -1013,19 +1014,28 @@ mod tests {
             codes
         }
 
-        /// Sends `close`, under request `id`, and an `AuthClear` behind it that holds the session's loop until the
-        /// client read the close's `Ok`. What the policy holds at that moment, which the session could not have
-        /// changed by reaping a socket's task.
-        async fn held_once_closed(&mut self, id: u32, close: ClientPacket) -> usize {
+        /// Sends `request`, under request `id`, and an `AuthClear` behind it that holds the session's loop until the
+        /// client read the request's answer. The answer, and what the policy holds at that moment, which the session
+        /// could not have changed by reaping a socket's task.
+        async fn held_once_answered(&mut self, id: u32, request: ClientPacket) -> (RelayPacket, usize) {
             let stalled = self.policy.stall();
             let mut frames = Vec::new();
-            close.encode(&mut frames);
+            request.encode(&mut frames);
             ClientPacket::AuthClear { id: id + 1 }.encode(&mut frames);
             self.control.write(&frames).await;
-            assert_eq!(self.control.next().await, Some(RelayPacket::Ok { id }));
+            let answer = self.control.next().await.expect("the relay answers");
             let held = self.policy.held();
             drop(stalled);
             assert_eq!(self.control.next().await, Some(RelayPacket::Ok { id: id + 1 }));
+            (answer, held)
+        }
+
+        /// What the policy holds once the client read the `Ok` of `close`, as [`held_once_answered`] tells it.
+        ///
+        /// [`held_once_answered`]: Self::held_once_answered
+        async fn held_once_closed(&mut self, id: u32, close: ClientPacket) -> usize {
+            let (answer, held) = self.held_once_answered(id, close).await;
+            assert_eq!(answer, RelayPacket::Ok { id });
             held
         }
     }
@@ -1348,6 +1358,35 @@ mod tests {
 
         let unlisten = ClientPacket::TcpUnlisten { id: 60, socket: listener };
         assert_eq!(harness.held_once_closed(60, unlisten).await, 0, "a listener");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_socket_whose_opening_fails_gives_its_place_back_before_its_error() {
+        // a forwarder with no address to give, so that it refuses every tunnel
+        let config = Config { forwarder: Some(Arc::new(TestForwarder::new(1400, 0))), ..Config::default() };
+        let mut harness = Harness::start_with(Probe::opening(1), config, Auth::None, UdpCarrier::Bidi).await;
+        harness.control.send(client_hello()).await;
+        let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let udp_taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp_taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let openings = [
+            (10, ClientPacket::TcpConnect { id: 10, remote: nobody }),
+            (20, ClientPacket::UdpBind { id: 20, local: udp_taken.local_addr().unwrap() }),
+            (30, ClientPacket::TcpListen { id: 30, local: tcp_taken.local_addr().unwrap() }),
+            (40, ClientPacket::IpOpen { id: 40 }),
+        ];
+        let mut answered = Vec::new();
+        for (id, opening) in openings {
+            let (answer, held) = harness.held_once_answered(id, opening).await;
+            answered.push((code(&answer), held));
+        }
+        let refused = [
+            (10, ErrorCode::CONNECTION_REFUSED),
+            (20, ErrorCode::ADDRESS_IN_USE),
+            (30, ErrorCode::ADDRESS_IN_USE),
+            (40, ErrorCode::CAPACITY),
+        ];
+        assert_eq!(answered, refused.map(|refused| (refused, 0)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

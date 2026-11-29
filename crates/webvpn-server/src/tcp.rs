@@ -82,6 +82,7 @@ pub(crate) async fn connect<T: Transport, S: Session>(
         Ok(connection) => connection,
         Err(refusal) => {
             let code = refusal.code.0;
+            session.release(socket);
             session.reply(error(id, refusal)).await;
             bail!("the socket did not connect: code {code}");
         }
@@ -89,6 +90,8 @@ pub(crate) async fn connect<T: Transport, S: Session>(
     let streams = match open_bi_with_prefix(&*session.transport, socket, Some(setup_deadline)).await {
         Ok(streams) => streams,
         Err(failure) => {
+            drop(connection);
+            session.release(socket);
             let refusal = Refusal::new(ErrorCode::NO_STREAM, "the socket's stream could not be opened in time");
             session.reply(error(id, refusal)).await;
             return Err(failure);
@@ -156,6 +159,8 @@ where
             (session.relay.hairpin.public_spelling(local), session.relay.hairpin.public_spelling(peer))
         }
         Err(failure) => {
+            drop(connection);
+            session.release(socket);
             if let Origin::Connect(id) = origin {
                 session.reply(error(id, Refusal::from_io(&failure))).await;
             }
