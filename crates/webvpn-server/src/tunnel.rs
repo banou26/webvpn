@@ -38,9 +38,9 @@ pub trait Forwarder: Send + Sync + 'static {
 
     /// The ports the forwarder's network sends to tunnels, from the first to the last, when it gives tunnels public
     /// ports. The relay binds no socket of its own there: what anyone sends to such a port reaches a tunnel. A tunnel
-    /// with public ports sends TCP and UDP from none of them but its own: the relay drops its packet from another. So
-    /// the range ends under 49152: a client's stack takes the ports of its own connections from 49152 to 65535, and is
-    /// told only its own public ports.
+    /// with public ports sends IPv4 TCP and UDP from none of them but its own: the relay drops its packet from another.
+    /// So the range ends under 49152: a client's stack takes the ports of its own connections from 49152 to 65535, and
+    /// is told only its own public ports.
     fn public_ports(&self) -> Option<RangeInclusive<u16>> {
         None
     }
@@ -194,11 +194,12 @@ async fn run<T: Transport, S: Session>(
     let flows = Mutex::new(Flows::new(MAX_FLOWS, end.first_port, end.ports));
     // A tunnel with public ports sends TCP and UDP from no other tunnel's: the forwarder's network keeps a free source
     // port toward a peer, so the peer's packets to that port would reach this tunnel and not the one that holds it.
+    // Public ports reach IPv4 addresses only.
     let public_ports = forwarder.public_ports().filter(|_| end.ports > 0);
     let own_ports = end.first_port..=end.first_port.saturating_add(end.ports.saturating_sub(1));
     let foreign_port = |proto: Proto, header: &packet::Header| {
         let Some(public_ports) = &public_ports else { return false };
-        if !matches!(proto, Proto::Tcp | Proto::Udp) {
+        if !matches!(proto, Proto::Tcp | Proto::Udp) || !header.source.is_ipv4() {
             return false;
         }
         // `packet::check` passes a TCP or UDP packet only with its ports, the source port first
@@ -686,6 +687,21 @@ mod tests {
         without.send(&unchecked).await;
         assert_eq!(harness.forwarder.sent(4).await[3], unchecked);
         assert_eq!(harness.count(Counter::IpDroppedRefused), 2);
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_packet_is_not_dropped_for_a_port_number_in_another_tunnel_s_block() {
+        let mut harness = with_ports(Config::default()).await;
+        let mut tunnel = harness.open(1, 0).await;
+        assert_eq!(tunnel.public, (Some(OWN), PUBLIC_PORTS, 4));
+        // public ports reach a tunnel's IPv4 address only, so no IPv6 port is another tunnel's
+        let ipv6 = v6(CLIENT_V6, "2001:db8::9".parse().unwrap(), UDP, &ports_back(PUBLIC_PORTS + 4));
+        let echo = v4(CLIENT_V4, SITE, ICMP, 0, &[], &icmp(8, 1, &[]));
+        tunnel.send(&ipv6).await;
+        tunnel.send(&echo).await;
+        eventually(|| harness.count(Counter::IpPacketsUp) + harness.count(Counter::IpDroppedRefused) == 2).await;
+        let sent = harness.forwarder.sent(0).await;
+        assert_eq!((sent, harness.count(Counter::IpDroppedRefused)), (vec![ipv6, echo], 0));
     }
 
     #[tokio::test]
