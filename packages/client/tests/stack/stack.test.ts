@@ -70,6 +70,24 @@ const resolver = async (site: Stack, answer: (query: Uint8Array, count: number) 
   return { socket, count: () => count }
 }
 
+/**
+ * Returns a call that grows the memory of the first stack opened from now on, the client's in `internet()`, so that
+ * `room` bytes are left of the 4 GiB a WebAssembly memory reaches.
+ */
+const squeezing = () => {
+  const instantiate = WebAssembly.instantiate.bind(WebAssembly)
+  const memories: WebAssembly.Memory[] = []
+  vi.spyOn(WebAssembly, 'instantiate').mockImplementation((async (module: WebAssembly.Module) => {
+    const instance = await instantiate(module)
+    memories.push(instance.exports.memory as WebAssembly.Memory)
+    return instance
+  }) as never)
+  return (room: number) => {
+    const memory = memories[0]!
+    memory.grow(Math.floor((4 * 1024 ** 3 - memory.buffer.byteLength - room) / 65536))
+  }
+}
+
 /** The TTL of each packet of `protocol` (6 TCP, 17 UDP) the client sends from now on, and the bytes it carries. */
 const sent = (pipe: Pipe, protocol: number) => {
   const packets: { ttl: number, length: number }[] = []
@@ -409,6 +427,24 @@ describe('TCP over a tunnel', () => {
       vi.restoreAllMocks()
     }
   })
+
+  it('refuses a connect that leaves the stack under 1 MiB with CAPACITY, and the others go on', async () => {
+    const squeeze = squeezing()
+    try {
+      const { client, site } = await internet()
+      const { socket, peer } = await connect(client, site)
+      // the earlier socket's probe left 1 MiB free inside the stack, which the next socket's 256 KiB of buffers take
+      // from, so with 512 KiB more there is no 1 MiB left for the stack's own use
+      squeeze(512 * 1024)
+      expect(await outcome(client.tcpConnect(at(SITE, 80)))).toMatchObject({ code: ErrorCode.CAPACITY })
+      await socket.writable.getWriter().write(bytes('still up'))
+      expect(text((await peer.readable.getReader().read()).value!)).toBe('still up')
+      await peer.writable.getWriter().write(bytes('and down'))
+      expect(text((await socket.readable.getReader().read()).value!)).toBe('and down')
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
 })
 
 describe('listening over a tunnel', () => {
@@ -485,6 +521,20 @@ describe('listening over a tunnel', () => {
     const listener = await client.tcpListen(ANY)
     for (let count = 0; count < 8; count++) await site.tcpConnect(listener.local)
     expect(await outcome(site.tcpConnect(listener.local))).toMatchObject({ code: ErrorCode.CONNECTION_REFUSED })
+  })
+
+  it('refuses with CAPACITY a listen whose backlog fits only in part, and leaves nothing listening', async () => {
+    const squeeze = squeezing()
+    try {
+      const { client, site } = await internet()
+      // room for a few of the 8 sockets of 256 KiB with the stack's own 1 MiB, not for all of them
+      squeeze(1536 * 1024)
+      expect(await outcome(client.tcpListen(at('0.0.0.0', FIRST_PORT)))).toMatchObject({ code: ErrorCode.CAPACITY })
+      const dialed = outcome(site.tcpConnect(at(CLIENT_PUBLIC, FIRST_PORT)))
+      expect(await dialed).toMatchObject({ code: ErrorCode.CONNECTION_REFUSED })
+    } finally {
+      vi.restoreAllMocks()
+    }
   })
 
   it('closes a connection that came after its connections were cancelled during a read, once it stops', async () => {
