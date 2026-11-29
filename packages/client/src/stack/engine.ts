@@ -20,6 +20,7 @@ const MESSAGES: Record<number, string> = {
   [ErrorCode.ADDRESS_IN_USE]: 'the local address is taken',
   [ErrorCode.ADDRESS_NOT_AVAILABLE]: 'the tunnel has no such local address',
   [ErrorCode.UNKNOWN_SOCKET]: 'the socket is closed',
+  [ErrorCode.CAPACITY]: 'the page has no memory left for the socket',
 }
 
 /** The `WebVpnError` a session would give for `code`. */

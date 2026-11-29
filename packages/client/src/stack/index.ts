@@ -22,7 +22,9 @@ const RESOLVER_V6: Address = { ip: parseIp('2606:4700:4700::1111')!, port: 53 }
  * A TCP socket takes both of its buffers in the page's memory when it is made, 640 KiB by default over WebTransport
  * and 256 KiB over the WebSocket, and a listener takes `backlog` of them at once. A closed socket keeps them until its
  * connection ends, a minute at most. The stack uses freed memory again but gives none back to the page until it
- * closes, so 100 sockets open at once hold about 64 MiB over WebTransport.
+ * closes, so 100 sockets open at once hold about 64 MiB over WebTransport. A connect, a listen or a bind whose buffers
+ * the page's memory cannot hold, with 1 MiB more for the stack's own use, rejects with `CAPACITY`, and the other
+ * sockets go on.
  */
 export type StackOptions = {
   /** The DNS resolver `lookup` asks through the tunnel: 1.1.1.1 port 53, or 2606:4700:4700::1111 on a tunnel without IPv4. */
@@ -75,8 +77,8 @@ export type StackOptions = {
  * and every socket ends with who ended it: a listener's and a UDP socket's `closed` resolve with the same `ClosedBy`,
  * and a TCP socket fails with the relay's code and 'the relay closed the tunnel' when the relay closed it, else with
  * `OTHER` and 'the tunnel closed'. If the stack itself fails (its WebAssembly module traps, for example when its memory
- * cannot grow), it closes the tunnel: `closed` resolves with `{ by: 'client' }` as after `close()`, and the sockets end
- * as at a tunnel end, their errors with `OTHER` and 'the stack failed'.
+ * cannot grow even for one packet), it closes the tunnel: `closed` resolves with `{ by: 'client' }` as after `close()`,
+ * and the sockets end as at a tunnel end, their errors with `OTHER` and 'the stack failed'.
  */
 export type Stack = Pick<Session, 'tcpConnect' | 'tcpListen' | 'lookup'> & {
   /**

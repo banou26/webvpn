@@ -24,6 +24,10 @@ const KEEP_ALIVE_INTERVAL_SECONDS: u64 = 75;
 const KEEP_ALIVE_PROBES: u32 = 9;
 const UDP_BYTES_PER_SLOT: usize = 256;
 const UDP_MIN_SLOTS: usize = 16;
+// what must still be free once a socket's buffers are taken, for the small allocations that come after, which cannot
+// fail softly: a copy of each packet in and out, a place in the socket set, an event. A WebAssembly memory never
+// shrinks, so the room this probe makes and gives back stays free for them.
+const HEADROOM_BYTES: usize = 1024 * 1024;
 const UNSEEN: (u8, usize, usize) = (u8::MAX, 0, 0);
 
 const TCP: u8 = 6;
@@ -272,23 +276,43 @@ fn socket_address(endpoint: IpEndpoint) -> SocketAddr {
     SocketAddr::new(endpoint.addr.into(), endpoint.port)
 }
 
-fn tcp_socket(buffers: Buffers) -> tcp::Socket<'static> {
-    let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; buffers.receive]),
-        tcp::SocketBuffer::new(vec![0; buffers.send]),
-    );
-    socket.set_congestion_control(tcp::CongestionControl::Cubic);
-    socket
+// `length` copies of `value`, or `CAPACITY` when the memory cannot grow that far, where `vec!` would trap in
+// WebAssembly and so lose every socket of the stack
+fn filled<T: Clone>(length: usize, value: T) -> Result<Vec<T>> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(length).map_err(|_| ErrorCode::CAPACITY)?;
+    vec.resize(length, value);
+    Ok(vec)
 }
 
-fn packet_buffer(bytes: usize) -> udp::PacketBuffer<'static> {
+fn headroom() -> Result<()> {
+    let mut probe = Vec::<u8>::new();
+    probe.try_reserve_exact(HEADROOM_BYTES).map_err(|_| ErrorCode::CAPACITY)?;
+    // an allocation nothing reads may be left out by the compiler
+    std::hint::black_box(&probe);
+    Ok(())
+}
+
+fn tcp_socket(buffers: Buffers) -> Result<tcp::Socket<'static>> {
+    let mut socket = tcp::Socket::new(
+        tcp::SocketBuffer::new(filled(buffers.receive, 0)?),
+        tcp::SocketBuffer::new(filled(buffers.send, 0)?),
+    );
+    headroom()?;
+    socket.set_congestion_control(tcp::CongestionControl::Cubic);
+    Ok(socket)
+}
+
+fn packet_buffer(bytes: usize) -> Result<udp::PacketBuffer<'static>> {
     let slots = (bytes / UDP_BYTES_PER_SLOT).max(UDP_MIN_SLOTS);
-    udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; slots], vec![0; bytes])
+    Ok(udp::PacketBuffer::new(filled(slots, udp::PacketMetadata::EMPTY)?, filled(bytes, 0)?))
 }
 
 impl Listener {
     /// Moves the sockets whose connection is established out of `waiting`, and keeps as many sockets listening as
-    /// the backlog has room for: `backlog` less the connections being opened and those waiting to be accepted.
+    /// the backlog has room for: `backlog` less the connections being opened and those waiting to be accepted. It
+    /// stops at a socket the page's memory cannot hold, and tries again at the next turn: a connection that comes
+    /// meanwhile finds the backlog full.
     fn turn(&mut self, sockets: &mut SocketSet<'static>) -> Vec<SocketHandle> {
         let mut connected = Vec::new();
         let mut listening = 0;
@@ -313,7 +337,7 @@ impl Listener {
         }
         let opening = self.waiting.len() - listening + connected.len() + self.accepted.len();
         for _ in listening..self.backlog.saturating_sub(opening) {
-            let mut socket = tcp_socket(self.buffers);
+            let Ok(mut socket) = tcp_socket(self.buffers) else { break };
             // counts from the SYN, which a peer sending it again does not move; cleared once the connection opened
             socket.set_timeout(Some(Duration::from_millis(HANDSHAKE_MS)));
             if socket.listen(self.port).is_ok() {
@@ -406,14 +430,15 @@ impl Stack {
     }
 
     /// Connects to `remote` from a free private port. Fails with `NETWORK_UNREACHABLE` when the tunnel has no address
-    /// of the remote's family, and with `ADDRESS_IN_USE` when no private port is free. Whether the connection is
-    /// made shows in `tcp_state` and `tcp_error`.
+    /// of the remote's family, with `ADDRESS_IN_USE` when no private port is free, and with `CAPACITY` when the
+    /// memory cannot hold the buffers and 1 MiB more. Whether the connection is made shows in `tcp_state` and
+    /// `tcp_error`.
     pub fn tcp_connect(&mut self, remote: SocketAddr, buffers: Buffers) -> Result<u32> {
         if !self.has_family(remote) {
             return Err(ErrorCode::NETWORK_UNREACHABLE);
         }
         let port = self.free_port(Protocol::Tcp).ok_or(ErrorCode::ADDRESS_IN_USE)?;
-        let mut socket = tcp_socket(buffers);
+        let mut socket = tcp_socket(buffers)?;
         socket
             .connect(self.interface.context(), endpoint(remote), port)
             .map_err(|_| ErrorCode::NETWORK_UNREACHABLE)?;
@@ -435,8 +460,8 @@ impl Stack {
     /// Listens on `port` of every address of the stack. Up to `backlog` connections may be opening or waiting for
     /// `tcp_accept` at once, each on a socket of its own; one more is refused with a reset. A connection is handed
     /// over once it is established, and one the peer has not finished opening 10 seconds after its SYN is reset and
-    /// gives its place back. Fails with `ADDRESS_IN_USE` when the port has a listener, and with
-    /// `ADDRESS_NOT_AVAILABLE` for port 0.
+    /// gives its place back. Fails with `ADDRESS_IN_USE` when the port has a listener, with `ADDRESS_NOT_AVAILABLE`
+    /// for port 0, and with `CAPACITY` when the memory cannot hold the buffers of `backlog` sockets and 1 MiB more.
     pub fn tcp_listen(&mut self, port: u16, backlog: usize, buffers: Buffers) -> Result<u32> {
         if port == 0 {
             return Err(ErrorCode::ADDRESS_NOT_AVAILABLE);
@@ -446,6 +471,12 @@ impl Stack {
         }
         let mut listener = Listener { port, backlog: backlog.max(1), buffers, waiting: Vec::new(), accepted: VecDeque::new() };
         listener.turn(&mut self.sockets);
+        if listener.waiting.len() < listener.backlog {
+            for handle in listener.waiting {
+                self.sockets.remove(handle);
+            }
+            return Err(ErrorCode::CAPACITY);
+        }
         Ok(self.insert(Kind::Listener(listener)))
     }
 
@@ -553,14 +584,16 @@ impl Stack {
     }
 
     /// Binds a UDP socket on `port` of every address of the stack, or on a free private port for 0. Fails with
-    /// `ADDRESS_IN_USE` when the port is bound, or no private port is free.
+    /// `ADDRESS_IN_USE` when the port is bound, or no private port is free, and with `CAPACITY` when the memory cannot
+    /// hold the buffers and 1 MiB more.
     pub fn udp_bind(&mut self, port: u16, buffers: Buffers) -> Result<u32> {
         let port = match port {
             0 => self.free_port(Protocol::Udp).ok_or(ErrorCode::ADDRESS_IN_USE)?,
             port if self.in_use(Protocol::Udp, port) => return Err(ErrorCode::ADDRESS_IN_USE),
             port => port,
         };
-        let mut socket = udp::Socket::new(packet_buffer(buffers.receive), packet_buffer(buffers.send));
+        let mut socket = udp::Socket::new(packet_buffer(buffers.receive)?, packet_buffer(buffers.send)?);
+        headroom()?;
         socket.bind(port).map_err(|_| ErrorCode::ADDRESS_NOT_AVAILABLE)?;
         let handle = self.sockets.add(socket);
         Ok(self.insert(Kind::Udp { handle, port }))

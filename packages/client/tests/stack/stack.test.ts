@@ -382,6 +382,33 @@ describe('TCP over a tunnel', () => {
     expect(await outcome(socket.setOption({ type: 'sendBufferSize', value: 1 }))).toBeUndefined()
     expect(await outcome(socket.setOption({ type: 'recvBufferSize', value: 1 }))).toBeUndefined()
   })
+
+  it('refuses a connect whose buffers the page\'s memory cannot hold with CAPACITY, and the others go on', async () => {
+    // a stack's sockets share one size, so the module is handed 3 GiB for the next connect's receive buffer, past what
+    // one allocation may take in WebAssembly
+    const instantiate = WebAssembly.instantiate.bind(WebAssembly)
+    let huge = false
+    vi.spyOn(WebAssembly, 'instantiate').mockImplementation((async (module: WebAssembly.Module) => {
+      const { exports } = await instantiate(module)
+      const tcpConnect = exports.tcp_connect as (receive: number, send: number) => number
+      const changed = (receive: number, send: number) => tcpConnect(huge ? 3 * 1024 ** 3 : receive, send)
+      return { exports: { ...exports, tcp_connect: changed } }
+    }) as never)
+    try {
+      const { client, site } = await internet()
+      const { socket, peer } = await connect(client, site)
+      huge = true
+      expect(await outcome(client.tcpConnect(at(SITE, 80)))).toMatchObject({ code: ErrorCode.CAPACITY })
+      huge = false
+      await socket.writable.getWriter().write(bytes('still up'))
+      expect(text((await peer.readable.getReader().read()).value!)).toBe('still up')
+      await peer.writable.getWriter().write(bytes('and down'))
+      expect(text((await socket.readable.getReader().read()).value!)).toBe('and down')
+      await connect(client, site, 81)
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
 })
 
 describe('listening over a tunnel', () => {

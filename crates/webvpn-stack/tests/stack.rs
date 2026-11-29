@@ -773,6 +773,20 @@ fn udp_carries_datagrams_both_ways_from_private_and_public_ports() {
 }
 
 #[test]
+fn buffers_too_large_to_allocate_refuse_the_socket_and_the_stack_goes_on() {
+    let mut net = Net::new();
+    let (client, site) = net.connect(80);
+    let huge = Buffers { receive: isize::MAX as usize, send: 1024 };
+    assert_eq!(net.client.tcp_connect(SocketAddr::new(SITE.into(), 81), huge), Err(ErrorCode::CAPACITY));
+    assert_eq!(net.client.udp_bind(0, huge), Err(ErrorCode::CAPACITY));
+    assert_eq!(net.client.tcp_listen(FIRST_PORT, 2, huge), Err(ErrorCode::CAPACITY));
+    assert!(net.client.tcp_listen(FIRST_PORT, 2, BUFFERS).is_ok(), "a refused listen holds no port");
+    let data = pattern(100_000);
+    assert_eq!(transfer(&mut net, Toward::Site, (client, site), &data, 5000), data);
+    assert_eq!(transfer(&mut net, Toward::Client, (site, client), &data, 5000), data);
+}
+
+#[test]
 fn every_change_is_told_once_as_an_event() {
     let mut net = Net::new();
     let (client, site) = net.connect(80);
