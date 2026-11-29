@@ -312,14 +312,17 @@ where
         };
         close = timeout(PEER_RESET_CLOSE_LIMIT, client_close).await.unwrap_or(None);
     }
-    // Answered ahead of any drain, so the client's close does not wait on it. The drain is bounded by DRAIN_LIMIT and
-    // holds no place toward the ceilings.
-    session.release(socket);
+    // Answered ahead of any drain, so the client's close does not wait on it. A socket that drains keeps its place
+    // until its task ends, at most DRAIN_LIMIT later, so that the ceilings still bound the connections the relay holds.
+    let drains = drain && !up_ended;
+    if !drains {
+        session.release(socket);
+    }
     if let Some(id) = close {
         session.reply(RelayPacket::Ok { id }).await;
     }
     session.answer_left(&mut requests).await;
-    if drain && !up_ended {
+    if drains {
         let first_quiet = (DRAIN_FIRST_QUIET + 2 * session.transport.rtt()).min(DRAIN_QUIET);
         let _ = start_drain.send(first_quiet);
         match timeout(DRAIN_LIMIT, &mut up).await {

@@ -393,7 +393,8 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
 
     /// Gives back the place `socket` holds among the session's sockets, and its permit with it. A socket's task calls
     /// it before it tells the client that the socket ended, by the answer to its close or by `Closed`, so that a
-    /// client at a ceiling may open its next socket as soon as it read either.
+    /// client at a ceiling may open its next socket as soon as it read either. A TCP socket that drains after its
+    /// close does not: it keeps its place until its task ends, so that the ceilings bound the connections it holds.
     pub(crate) fn release(&self, socket: u32) {
         give_back(&self.places, socket);
     }
@@ -603,7 +604,7 @@ pub(crate) fn error(id: u32, refusal: Refusal) -> RelayPacket {
 struct Registry<P> {
     sockets: HashMap<u32, Entry>,
     /// What the ceilings count: a socket's task gives its place back before it tells the client the socket ended, and
-    /// may still run after, as a TCP socket that drains does.
+    /// a TCP socket that drains after its close keeps it until its task ends.
     places: Places<P>,
     tasks: JoinSet<Result<()>>,
     task_sockets: HashMap<task::Id, u32>,
@@ -718,8 +719,9 @@ impl<P> Registry<P> {
     }
 
     /// Hands a request that ends a socket to its task, which answers it. When the task cannot take it, the session
-    /// gives the socket's place back and answers `Ok` itself: a full queue is a task stuck, which is aborted, and a
-    /// socket gone or ending is answered so that a repeated or late close never waits.
+    /// answers `Ok` itself: a full queue is a task stuck, which is aborted and gives its place back, and a socket gone
+    /// or ending is answered so that a repeated or late close never waits. An ending socket keeps its place until it
+    /// gives it back itself or is reaped, as a TCP socket that drains after its close does.
     fn end(&self, id: u32, socket: u32, request: ClientPacket) -> Option<RelayPacket> {
         if self.sockets.get(&socket).is_some_and(|entry| Some(entry.kind) != kind_of(&request)) {
             return Some(error(id, Refusal::new(ErrorCode::UNKNOWN_SOCKET, "no open socket of this kind has this id")));
@@ -727,11 +729,13 @@ impl<P> Registry<P> {
         if let Some(entry) = self.sockets.get(&socket) {
             match entry.requests.try_send(request) {
                 Ok(()) => return None,
-                Err(TrySendError::Full(_)) => entry.abort.abort(),
+                Err(TrySendError::Full(_)) => {
+                    entry.abort.abort();
+                    give_back(&self.places, socket);
+                }
                 Err(TrySendError::Closed(_)) => {}
             }
         }
-        give_back(&self.places, socket);
         Some(RelayPacket::Ok { id })
     }
 
@@ -886,6 +890,8 @@ mod tests {
         asked: Arc<AtomicUsize>,
         /// Where the next `clear_auth` waits, when set.
         stall: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+        /// When set, where the bytes a client uploads wait before they move, for a permit each time.
+        up_gate: Option<Arc<Semaphore>>,
     }
 
     impl Probe {
@@ -941,6 +947,15 @@ mod tests {
 
         fn check_bind(&self, _proto: Proto, _local: SocketAddr) -> Result<(), Refusal> {
             Ok(())
+        }
+
+        fn relayed(&self, direction: Direction, _bytes: usize) -> impl Future<Output = ()> + Send {
+            let gate = self.up_gate.clone().filter(|_| direction == Direction::Up);
+            async move {
+                if let Some(gate) = gate {
+                    gate.acquire().await.expect("the gate stays open").forget();
+                }
+            }
         }
     }
 
@@ -1289,17 +1304,25 @@ mod tests {
             panic!("the listen was not answered with its socket");
         };
 
-        // The client keeps each TCP socket's stream open, so the relay still drains a closed one after its answer.
-        let mut peers = Vec::new();
+        // No TCP socket here drains after its answer: a reset never does, and a close does not once the client's upload
+        // ended, which the peer reading its end shows.
+        let mut held = Vec::new();
         for (id, reset) in [(10, false), (20, true)] {
-            peers.push(tokio::net::TcpStream::connect(listening).await.unwrap());
+            let mut peer = tokio::net::TcpStream::connect(listening).await.unwrap();
             let next = harness.control.next().await;
             let Some(RelayPacket::Accepted { socket, .. }) = next else {
                 panic!("the connection was not announced: {next:?}");
             };
-            let close =
-                if reset { ClientPacket::TcpReset { id, socket } } else { ClientPacket::TcpClose { id, socket } };
+            let mut upload = harness.client.next_stream().await.send.expect("a stream both ways");
+            let close = if reset {
+                ClientPacket::TcpReset { id, socket }
+            } else {
+                upload.shutdown().await.unwrap();
+                assert_eq!(timeout(WAIT, peer.read(&mut [0; 1])).await.unwrap().unwrap(), 0);
+                ClientPacket::TcpClose { id, socket }
+            };
             assert_eq!(harness.held_once_closed(id, close).await, 1, "an accepted connection, reset: {reset}");
+            held.push((peer, upload));
         }
 
         let site = tokio::net::TcpListener::bind(local).await.unwrap();
@@ -1307,6 +1330,10 @@ mod tests {
         let RelayPacket::Socket { socket, .. } = harness.ask(ClientPacket::TcpConnect { id: 30, remote }).await else {
             panic!("the connect was not answered with its socket");
         };
+        let mut upload = harness.client.next_stream().await.send.expect("a stream both ways");
+        upload.shutdown().await.unwrap();
+        let (mut peer, _) = site.accept().await.unwrap();
+        assert_eq!(timeout(WAIT, peer.read(&mut [0; 1])).await.unwrap().unwrap(), 0);
         assert_eq!(harness.held_once_closed(31, ClientPacket::TcpClose { id: 31, socket }).await, 1, "a connection");
 
         let RelayPacket::Socket { socket, .. } = harness.ask(ClientPacket::UdpBind { id: 40, local }).await else {
@@ -1321,6 +1348,43 @@ mod tests {
 
         let unlisten = ClientPacket::TcpUnlisten { id: 60, socket: listener };
         assert_eq!(harness.held_once_closed(60, unlisten).await, 0, "a listener");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_socket_that_still_drains_holds_its_place_until_the_drain_ends() {
+        // The policy holds the client's upload, so the drain after the close lasts until the test lets it go.
+        let gate = Arc::new(Semaphore::new(0));
+        let policy = Probe { up_gate: Some(gate.clone()), ..Probe::opening(1) };
+        let mut harness = Harness::start_with(policy, Config::default(), Auth::None, UdpCarrier::Bidi).await;
+        harness.control.send(client_hello()).await;
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = site.local_addr().unwrap();
+        let RelayPacket::Socket { socket, .. } = harness.ask(ClientPacket::TcpConnect { id: 1, remote }).await else {
+            panic!("the connect was not answered with its socket");
+        };
+        let mut upload = harness.client.next_stream().await.send.expect("a stream both ways");
+        upload.write_all(b"rest").await.unwrap();
+
+        assert_eq!(harness.held_once_closed(2, ClientPacket::TcpClose { id: 2, socket }).await, 1);
+        // While it drains, a close again is answered and changes nothing, and the ceiling still counts the socket.
+        assert_eq!(harness.ask(ClientPacket::TcpClose { id: 4, socket }).await, RelayPacket::Ok { id: 4 });
+        assert_eq!(code(&harness.ask(ClientPacket::TcpConnect { id: 5, remote }).await), (5, ErrorCode::REFUSED));
+
+        // The upload ends, and the drain with it: the peer reads the rest, and the place is free.
+        upload.shutdown().await.unwrap();
+        gate.add_permits(1);
+        let (mut peer, _) = site.accept().await.unwrap();
+        let mut rest = Vec::new();
+        timeout(WAIT, peer.read_to_end(&mut rest)).await.unwrap().unwrap();
+        assert_eq!(rest, b"rest");
+        let freed = async {
+            while harness.policy.held() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(WAIT, freed).await.expect("the place is given back once the drain ends");
+        let reopened = harness.ask(ClientPacket::TcpConnect { id: 6, remote }).await;
+        assert!(matches!(reopened, RelayPacket::Socket { id: 6, .. }), "{reopened:?}");
     }
 
     #[tokio::test]
@@ -1548,20 +1612,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_close_the_session_answers_itself_gives_the_socket_s_place_back_first() {
+    async fn a_close_the_session_answers_itself_gives_back_the_place_of_a_stuck_socket_only() {
         let policy = Probe::opening(8);
         let metrics = Metrics::default();
         let mut registry = Registry::new(8, 0, Arc::default());
-        // One task whose queue is full, which the close aborts, and one whose queue is gone, as a task that ended.
+        // One task whose queue is full, which the close aborts, and one whose queue is closed while it runs on, as the
+        // queue of a TCP socket that drains after its close.
         let (requests, _queue) = mpsc::channel(1);
         let stuck = registry.register(&policy, RegisterSocket { requests, ..pending() }).unwrap();
         assert_eq!(registry.forward(1, stuck, ClientPacket::UdpDisconnect { id: 1, socket: stuck }, &metrics), None);
-        let gone = registry.register(&policy, pending()).unwrap();
+        let ending = registry.register(&policy, pending()).unwrap();
         assert_eq!(policy.held(), 2);
-        for (id, socket) in [(2, stuck), (3, gone)] {
+        for (id, socket) in [(2, stuck), (3, ending)] {
             assert_eq!(registry.end(id, socket, ClientPacket::UdpClose { id, socket }), Some(RelayPacket::Ok { id }));
         }
-        assert_eq!(policy.held(), 0);
+        assert_eq!(policy.held(), 1);
     }
 
     #[tokio::test]

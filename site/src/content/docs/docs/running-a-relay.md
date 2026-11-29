@@ -103,6 +103,8 @@ Set both or neither. With neither, the relay serves a [self-signed certificate](
 | `WEBVPN_MAX_SOCKETS` | `65536` | Sockets the relay holds at once, across sessions. |
 | `WEBVPN_MAX_SOCKETS_PER_SESSION` | `4096` | Sockets one session holds at once. |
 
+A socket stops counting toward these limits once its close is answered, so a client at a limit may open its next socket after the answer. A TCP connection closed in order while the client is still sending is the exception: the relay first delivers the rest of what the client sends to the peer, for at most 5 seconds, and the connection counts until then. A client that must open its next socket at once ends what it sends before it closes, or resets the connection.
+
 Every socket a client holds is an open file. The program raises its open-files limit as far as the system allows, and says so in its log when the limit stays under `WEBVPN_MAX_SOCKETS`.
 
 Two limits have no setting. The relay holds 256 sessions in setup at once, and a client that arrives while 256 are in setup is turned away at once. A session has 15 seconds from its client's arrival to the client's hello, and is closed past that.
