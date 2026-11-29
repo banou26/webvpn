@@ -38,16 +38,19 @@ level (`info` by default).
 | `WEBVPN_IP_POOL` | none | The device's IPv4 network, such as `198.18.0.0/28`. Required with `WEBVPN_IP_DEVICE`, refused without it. Linux only. |
 | `WEBVPN_MAX_TUNNEL_PACKETS_PER_SECOND` | `20000` | The packets one IP tunnel takes from its client each second. `0` lifts the ceiling. Linux only. |
 | `WEBVPN_MAX_TUNNELS_PER_SESSION` | `1` | The IP tunnels one session may hold at once, at least 1. Each is also one of its sockets. Linux only. |
-| `WEBVPN_IP_PORTS` | none | The tunnels' public ports, a range written `first-last` such as `20000-29999`, which the setup step maps with the same setting. Each tunnel address holds its block of them (see `ip-tunnel-setup.sh`), and a pool with more tunnel addresses than blocks stops the program at start. Needs an IPv4 address in `WEBVPN_OWN_ADDRESSES`, which tunnels are told as the public one. Refused when it holds `WEBVPN_WEBTRANSPORT_PORT`, `WEBVPN_WEBSOCKET_PORT` or `WEBVPN_HTTP_PORT`, or starts under `WEBVPN_MIN_BIND_PORT`. Unset, tunnels have none. Linux only. |
+| `WEBVPN_IP_PORTS` | none | The tunnels' public ports, a range written `first-last` such as `20000-20103` for the 13 tunnel addresses of a `/28` pool, which the setup step maps with the same setting. Each tunnel address holds its block of them (see `ip-tunnel-setup.sh`), and the range ends with the last address's block, at `first + addresses * WEBVPN_IP_PORTS_PER_TUNNEL - 1`: a pool with more tunnel addresses than blocks, or a range that ends anywhere else, stops the program at start, with the port it must end at. Needs an IPv4 address in `WEBVPN_OWN_ADDRESSES`, which tunnels are told as the public one. Refused when it holds `WEBVPN_WEBTRANSPORT_PORT`, `WEBVPN_WEBSOCKET_PORT` or `WEBVPN_HTTP_PORT`, or starts under `WEBVPN_MIN_BIND_PORT`. Unset, tunnels have none. Linux only. |
 | `WEBVPN_IP_PORTS_PER_TUNNEL` | `8` | The size of a tunnel address's block of public ports, the same as the setup step's. Linux only. |
-| `WEBVPN_IP_OTHER_PORTS` | none | The public ports of the other relays on the same host, as during a rollout: ranges written `first-last` and separated by commas, such as `31000-31039`, each the other relay's `WEBVPN_IP_PORTS`. The relay binds no client socket there, drops a tunnel's packet from one of them, and lets its users reach the other relay's tunnels there at the own address. Refused when a range overlaps `WEBVPN_IP_PORTS` or reaches 49152. Linux only. |
+| `WEBVPN_IP_OTHER_PORTS` | none | The public ports of the other relays on the same host, as during a rollout: ranges written `first-last` and separated by commas, such as `31000-31039`, each the other relay's `WEBVPN_IP_PORTS`. The relay binds no client socket there, drops a tunnel's packet from one of them, and lets its users reach the other relay's tunnels there at the own address. It dials every listed port from the host for a client's TCP connection to its own IPv4 address, so list only ports a setup of the host maps: a port that none maps leads to whatever program of the host listens on it. Refused when a range overlaps `WEBVPN_IP_PORTS`, reaches 49152, holds `WEBVPN_WEBTRANSPORT_PORT`, `WEBVPN_WEBSOCKET_PORT` or `WEBVPN_HTTP_PORT`, or starts under `WEBVPN_MIN_BIND_PORT`. Linux only. |
 | `WEBVPN_DRAIN_SECONDS` | `5` | On SIGTERM or SIGINT the relay takes no new session and tells the open ones it is stopping. They keep their sockets this long, then the relay closes them and the program exits with code 0. |
 
 ## IP tunnels
 
 On Linux the relay can carry whole IP packets through a TUN device: a privileged setup step makes the device and the
 host's rules, and the relay opens it with no privilege. [IP tunnels](https://webvpn.dev/docs/running-a-relay/#ip-tunnels)
-in the guide explains both halves and the setup script.
+in the guide explains both halves and the setup script. The setup step gives a tunnel's connection that does not leave
+from one of its public ports a source port of 61000 to 65535, above the host's local port range, and refuses a local
+port range that reaches 61000. A relay with IP tunnels or `WEBVPN_IP_OTHER_PORTS` binds no client socket on those
+ports, and answers `ADDRESS_IN_USE`.
 
 `sh crates/webvpnd/tests/ip-tunnel.sh`, from the repository's root, runs IP tunnels over a real TUN device and a real
 network, in namespaces of its own, with no change to the host. When a check fails, it prints the relay's log and
