@@ -48,7 +48,11 @@
 #                      to one of the node's own addresses on one of those ports goes to the address that holds it, on
 #                      the same port. Those connections count toward a ceiling of WEBVPN_IP_FLOWS_PER_ADDRESS of their
 #                      own, apart from the tunnel's own. up refuses a range that overlaps the node's local port range:
-#                      keep it clear of every port something on the node uses.
+#                      keep it clear of every port something on the node uses. Keep it clear too of the ports a
+#                      client's stack takes for its own connections, 49152 to 65535 for the stack this repository
+#                      ships, which up does not check: the relay drops a tunnel's packet from another tunnel's public
+#                      port, which the node would keep toward the peer, so a connection whose private port falls in
+#                      another tunnel's block times out.
 #   WEBVPN_IP_PORTS_PER_TUNNEL
 #                      the size of a block, as the relay is given it. Default: 8
 #
