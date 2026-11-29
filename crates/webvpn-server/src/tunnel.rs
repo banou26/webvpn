@@ -276,10 +276,21 @@ async fn run<T: Transport, S: Session>(
                     continue;
                 }
             };
-            // The relay's own addresses are never asked about (see `Session::check_egress`), and a tunnel reaches no
-            // socket bound on them.
-            let own = session.relay.hairpin.own_route(proto, target).is_some();
-            if own || foreign_port(proto, &header) || session.policy.check_egress(proto, target).is_err() {
+            // The relay's own addresses are never asked about (see `Session::check_egress`). A tunnel reaches no socket
+            // bound on them: only a TCP or UDP packet to an own IPv4 address on one of the host's public ports goes to
+            // the host, which sends it on to the tunnel that holds the port, and one that answers what reached this
+            // tunnel that way. A fragment after the first holds no port, so it does not go.
+            let refused = foreign_port(proto, &header)
+                || match hairpin.own_route(proto, target) {
+                    None => session.policy.check_egress(proto, target).is_err(),
+                    Some(_) => {
+                        !(target.is_ipv4()
+                            && matches!(proto, Proto::Tcp | Proto::Udp)
+                            && (hairpin.is_public(target.port())
+                                || flows.lock().unwrap().answers_inbound(&header, Instant::now())))
+                    }
+                };
+            if refused {
                 metrics.count(Counter::IpDroppedRefused);
                 continue;
             }
@@ -781,6 +792,138 @@ mod tests {
             let connect = ClientPacket::UdpConnect { id, socket, remote };
             assert_eq!(code(&harness.ask(connect).await), (id, ErrorCode::REFUSED));
         }
+    }
+
+    /// A TCP header from `source` to `target` with `flags`, or a UDP header and 12 bytes when `flags` is 0.
+    fn segment(source: u16, target: u16, flags: u8) -> Vec<u8> {
+        let mut header = [source.to_be_bytes(), target.to_be_bytes()].concat();
+        header.resize(20, 0);
+        header[13] = flags;
+        header
+    }
+
+    const SYN: u8 = 0x02;
+    const ACK: u8 = 0x10;
+
+    #[tokio::test]
+    async fn a_packet_to_the_own_address_on_a_public_port_goes_to_the_host_and_its_answers_come_back() {
+        let mut harness = with_ports(Config::default()).await;
+        // the first tunnel holds the ports from PUBLIC_PORTS to PUBLIC_PORTS + 3, the second none
+        let mut receiver = harness.open(1, 0).await;
+        let mut sender = harness.open(2, 1).await;
+        let (to, from, port) = (TestForwarder::addresses(0).0, TestForwarder::addresses(1).0, PUBLIC_PORTS + 1);
+        // Each packet the host turns around reaches the other tunnel from the own address, with the sender's port.
+        let exchange = [
+            (UDP, 40000, port, 0, true),
+            (UDP, port, 40000, 0, false),
+            (TCP, 40001, port, SYN, true),
+            (TCP, port, 40001, SYN | ACK, false),
+            (TCP, 40001, port, ACK, true),
+        ];
+        let mut metered = [0, 0];
+        for (sent, (protocol, source, target, flags, forth)) in exchange.into_iter().enumerate() {
+            let (tunnel, at, peer) = if forth { (&mut sender, to, 0) } else { (&mut receiver, from, 1) };
+            let packet = v4(if forth { from } else { to }, OWN, protocol, 0, &[], &segment(source, target, flags));
+            tunnel.send(&packet).await;
+            assert_eq!(harness.forwarder.sent(sent + 1).await[sent], packet);
+            let turned = v4(OWN, at, protocol, 0, &[], &segment(source, target, flags));
+            assert!(harness.forwarder.deliver(peer, turned.clone()));
+            let tunnel = if forth { &mut receiver } else { &mut sender };
+            assert_eq!(tunnel.next().await, turned, "{sent}");
+            metered = [metered[0] + packet.len(), metered[1] + turned.len()];
+        }
+        // each metered once, up from the tunnel that sent it and down to the one it reached, and the policy never asked
+        assert_eq!(harness.policy.metered(), metered);
+        assert_eq!([Counter::BytesUp, Counter::BytesDown].map(|of| harness.count(of) as usize), metered);
+        assert!(harness.policy.asked.lock().unwrap().is_empty());
+        assert_eq!(harness.count(Counter::IpDroppedRefused), 0);
+    }
+
+    #[tokio::test]
+    async fn only_answers_to_what_reached_a_public_port_from_the_own_address_go_back_to_it() {
+        let mut harness = with_ports(Config::default()).await;
+        let mut tunnel = harness.open(1, 0).await;
+        // what the host sends on from the own address: a datagram, and a connection's SYN
+        for (protocol, source, target, flags) in [(UDP, 40000, PUBLIC_PORTS, 0), (TCP, 40001, PUBLIC_PORTS + 1, SYN)] {
+            let inbound = v4(OWN, CLIENT_V4, protocol, 0, &[], &segment(source, target, flags));
+            assert!(harness.forwarder.deliver(0, inbound.clone()));
+            assert_eq!(tunnel.next().await, inbound);
+        }
+        let to_own =
+            |protocol, source, target, flags| v4(CLIENT_V4, OWN, protocol, 0, &[], &segment(source, target, flags));
+        let answers = [
+            to_own(UDP, PUBLIC_PORTS, 40000, 0),
+            to_own(TCP, PUBLIC_PORTS + 1, 40001, SYN | ACK),
+            to_own(TCP, PUBLIC_PORTS + 1, 40001, ACK),
+        ];
+        let refused = [
+            to_own(TCP, PUBLIC_PORTS + 1, 40001, SYN),
+            to_own(UDP, PUBLIC_PORTS, 40002, 0),
+            to_own(UDP, PUBLIC_PORTS + 2, 40000, 0),
+            to_own(TCP, PUBLIC_PORTS, 40000, ACK),
+        ];
+        for packet in answers.iter().chain(&refused).chain(&answers[..1]) {
+            tunnel.send(packet).await;
+        }
+        let through = harness.forwarder.sent(4).await;
+        assert_eq!(through, [&answers[..], &answers[..1]].concat());
+        assert_eq!(harness.count(Counter::IpDroppedRefused), refused.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_reaches_no_socket_of_the_host_at_the_own_address_and_nothing_there_but_a_public_port() {
+        let own_v6 = "2001:db8::7".parse::<Ipv6Addr>().unwrap();
+        let config = Config { own_addresses: vec![OWN.into(), own_v6.into()], ..Config::default() };
+        let mut harness = with_ports(config).await;
+        let mut tunnel = harness.open(1, 0).await;
+        // a session's UDP socket and listener on every address of the host
+        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        let RelayPacket::Socket { local: udp, .. } = harness.ask(ClientPacket::UdpBind { id: 2, local: any }).await
+        else {
+            panic!("the UDP socket is bound");
+        };
+        let RelayPacket::Socket { local: tcp, .. } = harness.ask(ClientPacket::TcpListen { id: 3, local: any }).await
+        else {
+            panic!("the listener is bound");
+        };
+        let to_own = |protocol, fragment, upper: &[u8]| v4(CLIENT_V4, OWN, protocol, fragment, &[], upper);
+        let error = icmp(3, 0, &v4(OWN, CLIENT_V4, UDP, 0, &[], &ports(53))[..28]);
+        let refused = [
+            to_own(UDP, 0, &ports(udp.port())),
+            to_own(TCP, 0, &segment(40000, tcp.port(), SYN)),
+            // the WebTransport carrier's usual port, and DNS
+            to_own(UDP, 0, &ports(4433)),
+            to_own(TCP, 0, &segment(40000, 53, SYN)),
+            to_own(UDP, 0, &ports(53)),
+            to_own(ICMP, 0, &icmp(8, 1, &[])),
+            to_own(ICMP, 0, &error),
+            // a fragment after the first, which holds no port, of a datagram to a public port
+            to_own(UDP, 1, &[0; 8]),
+            to_own(47, 0, &[0; 8]),
+            v6(CLIENT_V6, own_v6, UDP, &ports(PUBLIC_PORTS + 4)),
+            v6(CLIENT_V6, OWN.to_ipv6_mapped(), UDP, &ports(PUBLIC_PORTS + 4)),
+        ];
+        for packet in &refused {
+            tunnel.send(packet).await;
+        }
+        let public = to_own(UDP, 0, &ports(PUBLIC_PORTS + 4));
+        tunnel.send(&public).await;
+        assert_eq!(harness.forwarder.sent(1).await, [public]);
+        assert_eq!(harness.count(Counter::IpDroppedRefused), refused.len() as u64);
+        assert!(harness.policy.asked.lock().unwrap().is_empty(), "the policy is never asked about the own address");
+    }
+
+    #[tokio::test]
+    async fn a_packet_to_the_own_address_on_another_relay_s_public_port_goes_to_the_host() {
+        let other = PUBLIC_PORTS + 100..=PUBLIC_PORTS + 103;
+        let mut harness = with_ports(Config { other_public_ports: vec![other], ..Config::default() }).await;
+        let mut tunnel = harness.open(1, 0).await;
+        let from_theirs = v4(CLIENT_V4, OWN, UDP, 0, &[], &segment(PUBLIC_PORTS + 101, PUBLIC_PORTS + 102, 0));
+        let to_theirs = v4(CLIENT_V4, OWN, UDP, 0, &[], &ports(PUBLIC_PORTS + 103));
+        tunnel.send(&from_theirs).await;
+        tunnel.send(&to_theirs).await;
+        assert_eq!(harness.forwarder.sent(1).await, [to_theirs]);
+        assert_eq!(harness.count(Counter::IpDroppedRefused), 1);
     }
 
     #[tokio::test]

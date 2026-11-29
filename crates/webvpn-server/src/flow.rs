@@ -57,11 +57,13 @@ struct Entry {
     /// Whether the tunnel sent a packet of it other than a RST or an ICMP error: a full table pushes out first the
     /// flows only their peers sent on or that the tunnel only refused.
     sent: bool,
+    /// Whether its peer began it, through one of the tunnel's public ports.
+    inbound: bool,
 }
 
 impl Entry {
     fn new(now: Instant) -> Self {
-        Self { seen: now, answered: false, closing: false, sent: false }
+        Self { seen: now, answered: false, closing: false, sent: false, inbound: false }
     }
 
     fn life(&self, protocol: u8) -> Duration {
@@ -85,7 +87,7 @@ enum Names {
 }
 
 /// The flows one tunnel holds, at most a bound of them, and the check that a packet toward its client answers one or
-/// begins one on a public port.
+/// begins one on a public port, or that a packet from its client answers one its peer began there.
 pub(crate) struct Flows {
     capacity: usize,
     /// The tunnel's public ports: `ports` of them from `first_port` on.
@@ -114,6 +116,14 @@ impl Flows {
         // a RST or an ICMP error is the stack refusing a flow, not using it, and a flow it used before stays used
         let refused = flags & TCP_RST != 0 || is_error(sent);
         self.begin(flow, opens, flags, now).sent |= !refused;
+    }
+
+    /// Whether `sent`, a TCP or UDP packet from the client, answers a flow alive now that its peer began through one
+    /// of the tunnel's public ports. A TCP SYN without an ACK, which would open a connection, never does.
+    pub(crate) fn answers_inbound(&self, sent: &Header, now: Instant) -> bool {
+        let Some(Names::Flow(flow)) = names(sent, true) else { return false };
+        let opens = flow.protocol == TCP && tcp_flags(sent) & (TCP_SYN | TCP_ACK) == TCP_SYN;
+        !opens && self.flows.get(&flow).is_some_and(|entry| entry.inbound && entry.until(flow.protocol) > now)
     }
 
     /// Records `flow`, or refreshes it, starts it over when `opens` or when it is past its life, and gives its entry.
@@ -162,7 +172,7 @@ impl Flows {
                     }
                     _ => match flow.ids {
                         Ids::Ports { tunnel, .. } if self.is_public(tunnel) => {
-                            self.begin(flow, true, tcp_flags(&header), now);
+                            self.begin(flow, true, tcp_flags(&header), now).inbound = true;
                             true
                         }
                         _ => false,
@@ -751,6 +761,40 @@ mod tests {
         let mut last = Table::public(MAX_FLOWS, u16::MAX - 7, 8);
         assert_eq!(last.admit(&down(UDP, &ports(50000, u16::MAX, 0))), Ok(()));
         assert_eq!(last.admit(&down(UDP, &ports(50000, 0, 0))), UNASKED);
+    }
+
+    #[test]
+    fn only_a_tcp_or_udp_answer_to_a_live_flow_its_peer_began_on_a_public_port_answers_one() {
+        let mut table = Table::public(MAX_FLOWS, 30000, 8);
+        let answers = |table: &Table, at: Duration, packet: &[u8]| {
+            let (_, header) = packet::check(packet, Some(CLIENT_V4), Some(CLIENT_V6)).expect("a packet that passes");
+            table.flows.answers_inbound(&header, table.start + at)
+        };
+        // the peer begins a UDP flow and a TCP connection on public ports
+        assert_eq!(table.admit(&down(UDP, &ports(5000, 30000, 0))), Ok(()));
+        assert_eq!(table.admit(&down(TCP, &ports(5001, 30001, TCP_SYN))), Ok(()));
+        assert!(answers(&table, Duration::ZERO, &up(UDP, &ports(30000, 5000, 0))));
+        assert!(answers(&table, Duration::ZERO, &up(TCP, &ports(30001, 5001, TCP_SYN | TCP_ACK))));
+        assert!(answers(&table, Duration::ZERO, &up(TCP, &ports(30001, 5001, TCP_ACK))));
+        assert!(!answers(&table, Duration::ZERO, &up(TCP, &ports(30001, 5001, TCP_SYN))), "a bare SYN");
+        assert!(!answers(&table, Duration::ZERO, &up(UDP, &ports(30000, 5002, 0))), "another peer port");
+        assert!(!answers(&table, Duration::ZERO, &up(TCP, &ports(30000, 5000, TCP_ACK))), "another protocol");
+        assert!(!answers(&table, UDP_LIFE, &up(UDP, &ports(30000, 5000, 0))), "past its life");
+        // the tunnel's answer keeps it the peer's, and alive
+        table.send_at(UDP_LIFE - MS, &up(UDP, &ports(30000, 5000, 0)));
+        assert!(answers(&table, UDP_LIFE, &up(UDP, &ports(30000, 5000, 0))));
+
+        // flows the tunnel began, to a port that is not public and from one of its public ports, which the peer
+        // answered
+        for (from, to) in [(40000, 5003), (30002, 5004)] {
+            table.send(&up(UDP, &ports(from, to, 0)));
+            assert_eq!(table.admit(&down(UDP, &ports(to, from, 0))), Ok(()));
+            assert!(!answers(&table, Duration::ZERO, &up(UDP, &ports(from, to, 0))), "{from} to {to}");
+        }
+        // a flow the peer began, then the tunnel opened again with a SYN of its own
+        assert_eq!(table.admit(&down(TCP, &ports(5005, 30003, TCP_SYN))), Ok(()));
+        table.send(&up(TCP, &ports(30003, 5005, TCP_SYN)));
+        assert!(!answers(&table, Duration::ZERO, &up(TCP, &ports(30003, 5005, TCP_ACK))));
     }
 
     #[test]
