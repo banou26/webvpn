@@ -788,6 +788,28 @@ async fn public_ports(session: &mut Session) {
     assert_eq!(dropped("refused").await, before + 1, "the relay drops the one to its own address");
     println!("ok 17: a tunnel does not reach another tunnel's public port");
 
+    // `next` sends from a port of the last tunnel's block, and not `one`, whose address still holds the ceiling of
+    // connections it opened in check 11
+    let (port, peer) = (last.first_port + 1, peer_socket(0));
+    let at = (PEER, peer.local_addr().unwrap().port());
+    let before = dropped("refused").await;
+    next.send(&udp_packet((next.address, port), at, b"foreign")).await;
+    let mut seen = [0; 16];
+    let reached = timeout(QUIET, peer.recv_from(&mut seen)).await;
+    assert!(reached.is_err(), "a datagram from another tunnel's public port reached the peer: {reached:?}");
+    assert_eq!(dropped("refused").await, before + 1, "the relay drops it");
+    last.send(&udp_packet((last.address, port), at, b"own")).await;
+    let (length, from) = within(peer.recv_from(&mut seen)).await.unwrap();
+    assert_eq!((&seen[..length], from), (&b"own"[..], SocketAddr::from((OUTSIDE, port))), "the port is kept");
+    within(peer.send_to(b"in", (OUTSIDE, port))).await.unwrap();
+    let arrived = |p: &Packet| from_peer(p, UDP) && p.ports() == (at.1, port);
+    let back = last.expect("a datagram to its own public port", arrived).await;
+    assert_eq!((back.target, &back.payload[8..]), (last.address, &b"in"[..]));
+    println!(
+        "ok 22: a datagram from another tunnel's public port is dropped and counted, and that tunnel's own datagram \
+         from it then leaves on it, and the peer's answer to it reaches that tunnel"
+    );
+
     // held open until here, so that its end reaches no check that waits for quiet
     drop(stream);
     for tunnel in [one, next, last].into_iter().chain(rest) {
