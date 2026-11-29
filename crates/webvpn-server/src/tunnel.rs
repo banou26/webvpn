@@ -295,6 +295,7 @@ async fn run<T: Transport, S: Session>(
     // The addresses go back before the client is answered, so a tunnel it opens next may be given them.
     drop(end);
     drop((send, recv));
+    session.release(socket);
     if let Some(id) = closing {
         session.reply(RelayPacket::Ok { id }).await;
     }

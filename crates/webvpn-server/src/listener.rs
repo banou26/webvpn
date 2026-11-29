@@ -67,6 +67,7 @@ pub(crate) async fn listen<T: Transport, S: Session>(
                 }
                 Err(failure) => {
                     warn!(socket, "a listener stopped accepting: {failure}");
+                    session.release(socket);
                     session.reply(RelayPacket::Closed { socket, code: Refusal::from_io(&failure).code }).await;
                     break;
                 }
@@ -77,6 +78,7 @@ pub(crate) async fn listen<T: Transport, S: Session>(
             },
         }
     }
+    session.release(socket);
     if let Some(id) = unlisten {
         session.reply(RelayPacket::Ok { id }).await;
     }

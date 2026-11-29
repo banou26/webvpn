@@ -312,7 +312,9 @@ where
         };
         close = timeout(PEER_RESET_CLOSE_LIMIT, client_close).await.unwrap_or(None);
     }
-    // answered ahead of any drain, so the client's close does not wait on it
+    // Answered ahead of any drain, so the client's close does not wait on it. The drain is bounded by DRAIN_LIMIT and
+    // holds no place toward the ceilings.
+    session.release(socket);
     if let Some(id) = close {
         session.reply(RelayPacket::Ok { id }).await;
     }
@@ -418,6 +420,7 @@ pub(crate) mod tests {
             udp_carrier: UdpCarrier::Bidi,
             upload_budget: Arc::new(Semaphore::new(0)),
             lookup_slots,
+            places: Arc::default(),
         };
         (Arc::new(handle), replied)
     }

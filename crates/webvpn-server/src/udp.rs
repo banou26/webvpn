@@ -248,6 +248,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
     // The port is free before the close is answered, so a client may bind it again at once.
     drop(bound_port);
     drop(udp);
+    session.release(socket);
     if let Some(id) = closing {
         session.reply(RelayPacket::Ok { id }).await;
     }
@@ -574,6 +575,7 @@ mod tests {
                 udp_carrier: self.carrier,
                 upload_budget: Arc::new(Semaphore::new(self.budget)),
                 lookup_slots: None,
+                places: Arc::default(),
             });
             let (requests, request_queue) = mpsc::channel(16);
             let (datagrams, datagram_queue) = mpsc::channel(16);

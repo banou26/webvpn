@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -59,6 +59,19 @@ pub(crate) struct SessionHandle<T: Transport, S: Session> {
     pub upload_budget: Arc<Semaphore>,
     /// This visitor's share of the resolver, when the relay looks names up.
     pub lookup_slots: Option<Arc<Semaphore>>,
+    /// The places the session's sockets hold, which a socket's task gives back with [`release`](Self::release).
+    pub places: Places<S::Permit>,
+}
+
+/// The places a session's sockets hold toward its ceilings, by socket id: each socket's kind, which the ceiling on
+/// tunnels counts, and the permit the policy gave it.
+pub(crate) type Places<P> = Arc<Mutex<HashMap<u32, (SocketKind, P)>>>;
+
+/// Gives back the place `socket` holds, and its permit with it, when it still holds one.
+fn give_back<P>(places: &Places<P>, socket: u32) {
+    // taken out first, so that the permit is dropped outside the lock
+    let place = places.lock().unwrap().remove(&socket);
+    drop(place);
 }
 
 pub(crate) type SocketFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -154,12 +167,12 @@ pub(crate) async fn run<T: Transport, S: Session>(
 
     let lookup_slots = relay.dns.as_ref().map(|dns| dns.visitor_slots(transport.remote_ip()));
     let (register, mut register_queue) = mpsc::channel(100);
+    let sockets = Registry::new(
+        relay.config.max_sockets_per_session,
+        relay.config.max_tunnels_per_session,
+        relay.metrics.clone(),
+    );
     let mut state = State {
-        sockets: Registry::new(
-            relay.config.max_sockets_per_session,
-            relay.config.max_tunnels_per_session,
-            relay.metrics.clone(),
-        ),
         handle: Arc::new(SessionHandle {
             transport,
             policy: Arc::new(policy),
@@ -168,7 +181,9 @@ pub(crate) async fn run<T: Transport, S: Session>(
             udp_carrier,
             upload_budget: Arc::new(Semaphore::new(UDP_UPLOAD_QUEUED_BYTES_BUDGET)),
             lookup_slots,
+            places: sockets.places.clone(),
         }),
+        sockets,
         auth,
         authenticated: false,
         register,
@@ -376,6 +391,13 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
         let _ = self.replies.send(packet).await;
     }
 
+    /// Gives back the place `socket` holds among the session's sockets, and its permit with it. A socket's task calls
+    /// it before it tells the client that the socket ended, by the answer to its close or by `Closed`, so that a
+    /// client at a ceiling may open its next socket as soon as it read either.
+    pub(crate) fn release(&self, socket: u32) {
+        give_back(&self.places, socket);
+    }
+
     /// Answers the requests left in a socket's queue once its task reads it no more, as the session answers a request
     /// for a socket that is gone: `Ok` for one that ends a socket, `UNKNOWN_SOCKET` for any other. The queue is closed
     /// first, so the session answers every later request itself.
@@ -579,7 +601,10 @@ pub(crate) fn error(id: u32, refusal: Refusal) -> RelayPacket {
 /// yet and routes UDP packets by id, so a reused id could join a stale stream or a late packet to the next socket
 /// given that id.
 struct Registry<P> {
-    sockets: HashMap<u32, Entry<P>>,
+    sockets: HashMap<u32, Entry>,
+    /// What the ceilings count: a socket's task gives its place back before it tells the client the socket ended, and
+    /// may still run after, as a TCP socket that drains does.
+    places: Places<P>,
     tasks: JoinSet<Result<()>>,
     task_sockets: HashMap<task::Id, u32>,
     next_id: u32,
@@ -589,19 +614,19 @@ struct Registry<P> {
     metrics: Arc<Metrics>,
 }
 
-struct Entry<P> {
+struct Entry {
     kind: SocketKind,
     requests: mpsc::Sender<ClientPacket>,
     datagrams: mpsc::Sender<QueuedDatagram>,
-    /// Stops the task only. Reaping it then removes the entry and gives the permit back.
+    /// Stops the task only. Reaping it then removes the entry and gives the place back, when the task did not.
     abort: AbortHandle,
-    _permit: P,
 }
 
 impl<P> Registry<P> {
     fn new(max: usize, max_tunnels: usize, metrics: Arc<Metrics>) -> Self {
         Self {
             sockets: HashMap::new(),
+            places: Places::default(),
             tasks: JoinSet::new(),
             task_sockets: HashMap::new(),
             next_id: 0,
@@ -616,11 +641,13 @@ impl<P> Registry<P> {
     /// what `run` holds is dropped, and leaves the session as it was.
     fn register<S: Session<Permit = P>>(&mut self, policy: &S, register: RegisterSocket) -> Result<u32, Refusal> {
         let RegisterSocket { kind, requests, datagrams, run, refused } = register;
-        let admitted = if self.sockets.len() >= self.max {
+        let (held, tunnels) = {
+            let places = self.places.lock().unwrap();
+            (places.len(), places.values().filter(|(placed, _)| *placed == SocketKind::IpTunnel).count())
+        };
+        let admitted = if held >= self.max {
             Err(Refusal::new(ErrorCode::CAPACITY, "the session holds as many sockets as it allows"))
-        } else if kind == SocketKind::IpTunnel
-            && self.sockets.values().filter(|entry| entry.kind == kind).count() >= self.max_tunnels
-        {
+        } else if kind == SocketKind::IpTunnel && tunnels >= self.max_tunnels {
             Err(Refusal::new(ErrorCode::CAPACITY, "the session holds as many IP tunnels as it allows"))
         } else {
             policy.open_socket(kind).and_then(|permit| {
@@ -636,9 +663,11 @@ impl<P> Registry<P> {
                 return Err(refusal);
             }
         };
+        // before the task starts, which may give the place back
+        self.places.lock().unwrap().insert(socket, (kind, permit));
         let abort = self.tasks.spawn(run(socket));
         self.task_sockets.insert(abort.id(), socket);
-        self.sockets.insert(socket, Entry { kind, requests, datagrams, abort, _permit: permit });
+        self.sockets.insert(socket, Entry { kind, requests, datagrams, abort });
         self.metrics.count(Counter::SocketsOpened);
         Ok(socket)
     }
@@ -649,7 +678,7 @@ impl<P> Registry<P> {
         Some(id)
     }
 
-    /// Removes the socket whose task ended, which gives its permit back.
+    /// Removes the socket whose task ended, and gives its place back when the task did not.
     fn reap(&mut self, joined: Result<(task::Id, Result<()>), JoinError>) {
         let task = match &joined {
             Ok((task, _)) => *task,
@@ -657,6 +686,7 @@ impl<P> Registry<P> {
         };
         let Some(socket) = self.task_sockets.remove(&task) else { return };
         self.sockets.remove(&socket);
+        give_back(&self.places, socket);
         self.metrics.count(Counter::SocketsClosed);
         match joined {
             Ok((_, Err(error))) => debug!(socket, "a socket's task failed: {error:#}"),
@@ -667,7 +697,7 @@ impl<P> Registry<P> {
 
     /// The socket `request` names, when it is of the kind the request is for. A socket of another kind is not the
     /// one the client means, so its task is never handed the request.
-    fn of_kind(&self, socket: u32, request: &ClientPacket) -> Option<&Entry<P>> {
+    fn of_kind(&self, socket: u32, request: &ClientPacket) -> Option<&Entry> {
         self.sockets.get(&socket).filter(|entry| Some(entry.kind) == kind_of(request))
     }
 
@@ -688,8 +718,8 @@ impl<P> Registry<P> {
     }
 
     /// Hands a request that ends a socket to its task, which answers it. When the task cannot take it, the session
-    /// answers `Ok` itself: a full queue is a task stuck, which is aborted, and a socket gone or ending is answered
-    /// so that a repeated or late close never waits.
+    /// gives the socket's place back and answers `Ok` itself: a full queue is a task stuck, which is aborted, and a
+    /// socket gone or ending is answered so that a repeated or late close never waits.
     fn end(&self, id: u32, socket: u32, request: ClientPacket) -> Option<RelayPacket> {
         if self.sockets.get(&socket).is_some_and(|entry| Some(entry.kind) != kind_of(&request)) {
             return Some(error(id, Refusal::new(ErrorCode::UNKNOWN_SOCKET, "no open socket of this kind has this id")));
@@ -701,6 +731,7 @@ impl<P> Registry<P> {
                 Err(TrySendError::Closed(_)) => {}
             }
         }
+        give_back(&self.places, socket);
         Some(RelayPacket::Ok { id })
     }
 
@@ -716,10 +747,12 @@ impl<P> Registry<P> {
 }
 
 /// A session dropped before its teardown reaped its sockets still counts them as closed, which the open sockets gauge
-/// reads.
+/// reads, and gives their places back, which the tasks it aborts would otherwise hold until they are dropped.
 impl<P> Drop for Registry<P> {
     fn drop(&mut self) {
         self.metrics.add(Counter::SocketsClosed, self.sockets.len() as u64);
+        let places = std::mem::take(&mut *self.places.lock().unwrap());
+        drop(places);
     }
 }
 
@@ -827,7 +860,7 @@ mod tests {
     use super::*;
     use crate::policy::{Proto, Slot};
     use crate::relay::Config;
-    use crate::testing::{self, Client, Control, WAIT};
+    use crate::testing::{self, Client, Control, TestForwarder, WAIT};
 
     const SITE: &str = "192.0.2.7:443";
     const ANY: &str = "0.0.0.0:0";
@@ -842,8 +875,8 @@ mod tests {
         Refusal::new(ErrorCode::CAPACITY, "the credential's sessions are all open")
     }
 
-    /// A policy for these tests: it accepts one credential, refuses any other with a code of its own, and opens at
-    /// most `max_sockets` sockets, none by default, so that no test reaches a socket's task.
+    /// A policy for these tests: it accepts one credential, refuses any other with a code of its own, opens at most
+    /// `max_sockets` sockets, none by default, so that no test reaches a socket's task, and reaches loopback only.
     #[derive(Clone, Default)]
     struct Probe {
         max_sockets: usize,
@@ -851,6 +884,8 @@ mod tests {
         cleared: Arc<AtomicUsize>,
         /// How many times a socket was asked for.
         asked: Arc<AtomicUsize>,
+        /// Where the next `clear_auth` waits, when set.
+        stall: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
     }
 
     impl Probe {
@@ -860,6 +895,14 @@ mod tests {
 
         fn held(&self) -> usize {
             self.sockets.load(Ordering::SeqCst)
+        }
+
+        /// Makes the next `clear_auth` hold the session's loop until the returned sender is dropped, so that the
+        /// session reaps no socket meanwhile. Only on a runtime of several threads.
+        fn stall(&self) -> std::sync::mpsc::Sender<()> {
+            let (release, stall) = std::sync::mpsc::channel();
+            *self.stall.lock().unwrap() = Some(stall);
+            release
         }
     }
 
@@ -876,6 +919,10 @@ mod tests {
 
         fn clear_auth(&self) {
             self.cleared.fetch_add(1, Ordering::SeqCst);
+            let stall = self.stall.lock().unwrap().take();
+            if let Some(stall) = stall {
+                tokio::task::block_in_place(|| stall.recv().ok());
+            }
         }
 
         fn open_socket(&self, _kind: SocketKind) -> Result<Slot, Refusal> {
@@ -884,8 +931,12 @@ mod tests {
                 .ok_or(Refusal::new(ErrorCode::REFUSED, "the test opens no more sockets"))
         }
 
-        fn check_egress(&self, _proto: Proto, _target: SocketAddr) -> Result<(), Refusal> {
-            Err(Refusal::new(ErrorCode::REFUSED, "the test reaches nothing"))
+        fn check_egress(&self, _proto: Proto, target: SocketAddr) -> Result<(), Refusal> {
+            if target.ip().is_loopback() {
+                Ok(())
+            } else {
+                Err(Refusal::new(ErrorCode::REFUSED, "the test reaches loopback only"))
+            }
         }
 
         fn check_bind(&self, _proto: Proto, _local: SocketAddr) -> Result<(), Refusal> {
@@ -945,6 +996,22 @@ mod tests {
                 codes.push(code(&self.ask(request).await));
             }
             codes
+        }
+
+        /// Sends `close`, under request `id`, and an `AuthClear` behind it that holds the session's loop until the
+        /// client read the close's `Ok`. What the policy holds at that moment, which the session could not have
+        /// changed by reaping a socket's task.
+        async fn held_once_closed(&mut self, id: u32, close: ClientPacket) -> usize {
+            let stalled = self.policy.stall();
+            let mut frames = Vec::new();
+            close.encode(&mut frames);
+            ClientPacket::AuthClear { id: id + 1 }.encode(&mut frames);
+            self.control.write(&frames).await;
+            assert_eq!(self.control.next().await, Some(RelayPacket::Ok { id }));
+            let held = self.policy.held();
+            drop(stalled);
+            assert_eq!(self.control.next().await, Some(RelayPacket::Ok { id: id + 1 }));
+            held
         }
     }
 
@@ -1209,6 +1276,53 @@ mod tests {
         assert_eq!(answered, [(10, None), (11, gone), (12, None), (13, None), (14, None), (15, gone)]);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_socket_s_place_is_free_once_its_close_is_answered() {
+        // Two places: the listener holds one, and each socket below takes the other in turn.
+        let config = Config { forwarder: Some(Arc::new(TestForwarder::new(1400, 1))), ..Config::default() };
+        let mut harness = Harness::start_with(Probe::opening(2), config, Auth::None, UdpCarrier::Bidi).await;
+        harness.control.send(client_hello()).await;
+        let local = address("127.0.0.1:0");
+        let RelayPacket::Socket { socket: listener, local: listening, .. } =
+            harness.ask(ClientPacket::TcpListen { id: 1, local }).await
+        else {
+            panic!("the listen was not answered with its socket");
+        };
+
+        // The client keeps each TCP socket's stream open, so the relay still drains a closed one after its answer.
+        let mut peers = Vec::new();
+        for (id, reset) in [(10, false), (20, true)] {
+            peers.push(tokio::net::TcpStream::connect(listening).await.unwrap());
+            let next = harness.control.next().await;
+            let Some(RelayPacket::Accepted { socket, .. }) = next else {
+                panic!("the connection was not announced: {next:?}");
+            };
+            let close =
+                if reset { ClientPacket::TcpReset { id, socket } } else { ClientPacket::TcpClose { id, socket } };
+            assert_eq!(harness.held_once_closed(id, close).await, 1, "an accepted connection, reset: {reset}");
+        }
+
+        let site = tokio::net::TcpListener::bind(local).await.unwrap();
+        let remote = site.local_addr().unwrap();
+        let RelayPacket::Socket { socket, .. } = harness.ask(ClientPacket::TcpConnect { id: 30, remote }).await else {
+            panic!("the connect was not answered with its socket");
+        };
+        assert_eq!(harness.held_once_closed(31, ClientPacket::TcpClose { id: 31, socket }).await, 1, "a connection");
+
+        let RelayPacket::Socket { socket, .. } = harness.ask(ClientPacket::UdpBind { id: 40, local }).await else {
+            panic!("the bind was not answered with its socket");
+        };
+        assert_eq!(harness.held_once_closed(41, ClientPacket::UdpClose { id: 41, socket }).await, 1, "a UDP socket");
+
+        let RelayPacket::IpTunnel { socket, .. } = harness.ask(ClientPacket::IpOpen { id: 50 }).await else {
+            panic!("the open was not answered with its tunnel");
+        };
+        assert_eq!(harness.held_once_closed(51, ClientPacket::IpClose { id: 51, socket }).await, 1, "a tunnel");
+
+        let unlisten = ClientPacket::TcpUnlisten { id: 60, socket: listener };
+        assert_eq!(harness.held_once_closed(60, unlisten).await, 0, "a listener");
+    }
+
     #[tokio::test]
     async fn packets_for_no_socket_are_dropped_and_an_oversized_upload_frame_ends_only_its_stream() {
         let mut harness = Harness::open(Config::default(), Auth::None).await;
@@ -1431,6 +1545,23 @@ mod tests {
         assert!(joined.as_ref().is_err_and(JoinError::is_cancelled));
         registry.reap(joined);
         assert!(registry.sockets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_close_the_session_answers_itself_gives_the_socket_s_place_back_first() {
+        let policy = Probe::opening(8);
+        let metrics = Metrics::default();
+        let mut registry = Registry::new(8, 0, Arc::default());
+        // One task whose queue is full, which the close aborts, and one whose queue is gone, as a task that ended.
+        let (requests, _queue) = mpsc::channel(1);
+        let stuck = registry.register(&policy, RegisterSocket { requests, ..pending() }).unwrap();
+        assert_eq!(registry.forward(1, stuck, ClientPacket::UdpDisconnect { id: 1, socket: stuck }, &metrics), None);
+        let gone = registry.register(&policy, pending()).unwrap();
+        assert_eq!(policy.held(), 2);
+        for (id, socket) in [(2, stuck), (3, gone)] {
+            assert_eq!(registry.end(id, socket, ClientPacket::UdpClose { id, socket }), Some(RelayPacket::Ok { id }));
+        }
+        assert_eq!(policy.held(), 0);
     }
 
     #[tokio::test]
