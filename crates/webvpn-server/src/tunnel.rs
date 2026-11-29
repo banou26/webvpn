@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Semaphore};
-use tokio::time::Instant;
+use tokio::time::{timeout, Instant};
 use webvpn_proto::{ip, ClientPacket, ErrorCode, RelayPacket};
 
 use crate::flow::{Flows, MAX_FLOWS};
@@ -15,6 +15,7 @@ use crate::metrics::Counter;
 use crate::packet;
 use crate::policy::{Direction, Proto, Refusal, Session};
 use crate::session::{error, SessionHandle};
+use crate::tcp::{DRAIN_FIRST_QUIET, DRAIN_QUIET};
 use crate::transport::{open_ip_bi_with_prefix, SendHalf, Transport};
 
 /// Where a relay's IP tunnels send their packets and where the packets for them come from, such as a TUN device. A
@@ -306,10 +307,18 @@ async fn run<T: Transport, S: Session>(
         }
     };
 
-    drop((from_forwarder, writer, from_client));
+    drop((from_forwarder, writer));
     if closing.is_some() {
+        // What the client sent ahead of its close goes out first: the page's stack writes the resets of its connections
+        // into the stream just before it asks, and the request, on another stream, may overtake them. Bounded by time,
+        // not by what the stream holds now, which over QUIC need not be all the client sent before the request: the
+        // first wait of a TCP socket's drain, for bytes that trail a close by up to two round trips. The client
+        // finishes its stream right after the request, which ends the wait at once. Before the reset of the relay's
+        // side, after which Firefox stops the stream's upload (see the drain in tcp.rs).
+        let _ = timeout((DRAIN_FIRST_QUIET + 2 * session.transport.rtt()).min(DRAIN_QUIET), &mut from_client).await;
         send.abandon();
     }
+    drop(from_client);
     // The addresses go back before the client is answered, so a tunnel it opens next may be given them.
     drop(end);
     drop((send, recv));
@@ -392,6 +401,8 @@ mod tests {
         down: Arc<AtomicUsize>,
         /// When set, how long it holds each packet toward the client before letting it move, as a policy that paces.
         pace_down: Arc<Mutex<Option<Duration>>>,
+        /// The same for each packet from the client.
+        pace_up: Arc<Mutex<Option<Duration>>>,
     }
 
     impl Metered {
@@ -440,7 +451,8 @@ mod tests {
         fn relayed(&self, direction: Direction, bytes: usize) -> impl std::future::Future<Output = ()> + Send {
             let metered = if direction == Direction::Up { &self.up } else { &self.down };
             metered.fetch_add(bytes, Ordering::SeqCst);
-            let pace = (*self.pace_down.lock().unwrap()).filter(|_| direction == Direction::Down);
+            let pace = if direction == Direction::Up { &self.pace_up } else { &self.pace_down };
+            let pace = *pace.lock().unwrap();
             async move {
                 if let Some(pace) = pace {
                     tokio::time::sleep(pace).await;
@@ -968,6 +980,34 @@ mod tests {
         // the next tunnel is given the same addresses under a new id
         let next = harness.open(4, 0).await;
         assert!(next.socket > tunnel.socket);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn packets_sent_just_before_ip_close_reach_the_forwarder_and_a_client_that_keeps_sending_waits_no_longer() {
+        let mut harness = tunnelling(1).await;
+        let mut tunnel = harness.open(1, 0).await;
+        // the policy holds each packet, so the close comes while the relay still has them to forward
+        *harness.policy.pace_up.lock().unwrap() = Some(Duration::from_millis(20));
+        let before: Vec<_> = (0..3).map(|index| v4(CLIENT_V4, SITE, TCP, 0, &[], &ports(80 + index))).collect();
+        for packet in &before {
+            tunnel.send(packet).await;
+        }
+        let started = Instant::now();
+        harness.control.send(ClientPacket::IpClose { id: 2, socket: tunnel.socket }).await;
+        // as a client does right after its close, which ends the wait once the packets are forwarded
+        tunnel.send.shutdown().await.unwrap();
+        assert_eq!(harness.control.next().await, Some(RelayPacket::Ok { id: 2 }));
+        assert_eq!(harness.forwarder.sent(0).await, before);
+        assert!(started.elapsed() < DRAIN_FIRST_QUIET, "{:?}", started.elapsed());
+
+        // a client that does not finish its stream, and whose next packet the policy holds past the wait
+        let mut tunnel = harness.open(3, 0).await;
+        *harness.policy.pace_up.lock().unwrap() = Some(Duration::from_secs(60));
+        tunnel.send(&udp_to(SITE)).await;
+        let (started, close) = (Instant::now(), ClientPacket::IpClose { id: 4, socket: tunnel.socket });
+        assert_eq!(harness.ask(close).await, RelayPacket::Ok { id: 4 });
+        assert!(started.elapsed() < DRAIN_QUIET, "{:?}", started.elapsed());
+        assert_eq!(harness.forwarder.sent(0).await.len(), 3);
     }
 
     #[tokio::test]

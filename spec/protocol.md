@@ -228,7 +228,9 @@ virtual machine. A tunnel is one more thing a session holds beside its sockets, 
 `IpOpen` asks for a tunnel. `IpTunnel` answers with its id, the largest packet it carries (`mtu`, at least 1280) and
 the addresses the relay gives the client's end: an IPv4 address, an IPv6 address, or both. A family the relay gives
 no address of is all zero bytes. `IpClose` ends the tunnel and is answered `Ok`, also for a tunnel that is already
-gone. A tunnel the relay has to end on its own is told with `Closed`.
+gone. The relay first forwards the packets the client sent ahead of it, reading the tunnel's stream until the client
+finishes its side, for at most 100 milliseconds and two round trips, 1 second at most. A client finishes its side right
+after `IpClose`, so that the answer does not wait. A tunnel the relay has to end on its own is told with `Closed`.
 
 The relay opens one bidirectional stream for the tunnel, as for a TCP socket: the relay's side starts with the id,
 the client's side does not. Then each side repeats:

@@ -44,8 +44,8 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 // or when it later goes quiet. The first wait adds two round trips: an app's end() then destroy() sends the close
 // ahead of its data, which trailed it by up to 1.8 round trips (548 ms at a 300 ms round trip in Chromium; 100 ms
 // alone delivered nothing on 4 of 8 sockets at a 100 ms round trip, measured 2026-11-11).
-const DRAIN_FIRST_QUIET: Duration = Duration::from_millis(100);
-const DRAIN_QUIET: Duration = Duration::from_secs(1);
+pub(crate) const DRAIN_FIRST_QUIET: Duration = Duration::from_millis(100);
+pub(crate) const DRAIN_QUIET: Duration = Duration::from_secs(1);
 
 // A socket whose peer reset waits this long for the client's close, which follows the reset of its stream, before it
 // ends itself. Chrome 156 fails the upload with an error of its own once the STOP_SENDING of that end arrives, and
