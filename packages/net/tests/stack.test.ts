@@ -1,5 +1,6 @@
 import type { Server, Socket } from 'node:net'
 
+import { ErrorCode } from '@webvpn/client'
 import { describe, expect, it, vi } from 'vite-plus/test'
 
 import { at, CLIENT_PUBLIC, dnsAnswer, FIRST_PORT, internet, SITE } from '../../client/tests/stack/internet'
@@ -98,6 +99,19 @@ describe('net on a stack over a tunnel', () => {
     for await (const chunk of dialed.readable) chunks.push(chunk)
     expect(new TextDecoder().decode(Buffer.concat(chunks))).toBe('welcome')
     await new Promise((resolve) => server.close(resolve))
+  })
+
+  it('emits error, then close, on a server whose tunnel the relay closed, as over a session', async () => {
+    const { client, clientTunnel } = await internet()
+    const server = createNet(client).createServer()
+    const events: string[] = []
+    server.on('error', (error: Error & { code?: number }) => events.push(`error ${error.code} ${error.message}`))
+    server.on('close', () => events.push('close'))
+    server.listen(0)
+    await once(server, 'listening')
+    clientTunnel.end({ by: 'relay', code: ErrorCode.CAPACITY })
+    await vi.waitFor(() => expect(events).toContain('close'))
+    expect(events).toEqual([`error ${ErrorCode.CAPACITY} the relay closed the listener`, 'close'])
   })
 
   it('fails a listen on a port that is not public with Node\'s EADDRNOTAVAIL', async () => {

@@ -120,6 +120,18 @@ describe('dgram on a stack over a tunnel', () => {
     socket.close()
   })
 
+  it('emits the relay\'s error, then close, when the relay closed the tunnel', async () => {
+    const { client, clientTunnel } = await internet()
+    const socket = createDgram(client).createSocket('udp4')
+    await new Promise<void>((resolve) => socket.bind(0, resolve))
+    const errors: string[] = []
+    socket.on('error', (error: Error & { code?: number }) => errors.push(`${error.code} ${error.message}`))
+    const closed = new Promise((resolve) => socket.once('close', resolve))
+    clientTunnel.end({ by: 'relay', code: ErrorCode.CAPACITY })
+    await closed
+    expect(errors).toEqual([`${ErrorCode.CAPACITY} the relay closed the socket`])
+  })
+
   it('echoes on a connected socket, from a private port once the public ones are taken', async () => {
     const { client, site } = await internet({ ports: 1 })
     await echo(site)

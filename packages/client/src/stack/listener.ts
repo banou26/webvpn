@@ -22,10 +22,10 @@ export const stackListen = (engine: Engine, local: Address, backlog: number, buf
   const { next, wake } = changes()
   let done = false
   let cancelled = false
-  let finish!: (by: ClosedBy) => void
+  let finish!: (by: ClosedBy | Promise<ClosedBy>) => void
   const closed = new Promise<ClosedBy>((resolve) => { finish = resolve })
 
-  const stop = (by: ClosedBy) => {
+  const stop = (by: ClosedBy | Promise<ClosedBy>) => {
     if (done) return
     done = true
     unwatch()
@@ -46,8 +46,9 @@ export const stackListen = (engine: Engine, local: Address, backlog: number, buf
     }
   }
 
+  // stopped at once, so that the reads end now, and closed with who stopped the tunnel, which a trap knows only later
   const unwatch = engine.watch(id, () => {
-    if (engine.ended()) stop({ by: 'session' })
+    if (engine.ended()) stop(engine.closed)
     wake()
   })
 

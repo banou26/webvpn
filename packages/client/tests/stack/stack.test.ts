@@ -737,21 +737,30 @@ describe('a tunnel that loses packets', () => {
 })
 
 describe('the tunnel ending', () => {
-  it('ends every socket as a session\'s end does, and every call after it', async () => {
+  it('ends every socket with who closed the tunnel, and every call after it', async () => {
     const { client, site, clientTunnel } = await internet()
     const { socket } = await connect(client, site)
     const listener = await client.tcpListen(ANY)
     const udp = await client.udpBind(ANY)
     const read = outcome(socket.readable.getReader().read())
     clientTunnel.end({ by: 'relay', code: ErrorCode.CAPACITY })
+    const failed = { code: ErrorCode.CAPACITY, message: 'the relay closed the tunnel' }
     expect(await client.closed).toEqual({ by: 'relay', code: ErrorCode.CAPACITY })
-    expect(await read).toMatchObject({ code: ErrorCode.OTHER, message: 'the tunnel closed' })
-    expect(await outcome(socket.writable.getWriter().write(bytes('late')))).toMatchObject({ message: 'the tunnel closed' })
-    expect(await listener.closed).toEqual({ by: 'session' })
-    expect(await udp.closed).toEqual({ by: 'session' })
+    expect(await read).toMatchObject(failed)
+    expect(await outcome(socket.writable.getWriter().write(bytes('late')))).toMatchObject(failed)
+    expect(await listener.closed).toEqual({ by: 'relay', code: ErrorCode.CAPACITY })
+    expect(await udp.closed).toEqual({ by: 'relay', code: ErrorCode.CAPACITY })
     expect(await listener.connections.getReader().read()).toEqual({ done: true, value: undefined })
-    expect(await outcome(client.tcpConnect(at(SITE, 80)))).toMatchObject({ message: 'the tunnel closed' })
-    expect(await outcome(client.udpBind(ANY))).toMatchObject({ message: 'the tunnel closed' })
+    expect(await outcome(client.tcpConnect(at(SITE, 80)))).toMatchObject(failed)
+    expect(await outcome(client.udpBind(ANY))).toMatchObject(failed)
+
+    const other = await internet()
+    const { socket: ended } = await connect(other.client, other.site)
+    const otherUdp = await other.client.udpBind(ANY)
+    other.clientTunnel.end({ by: 'session' })
+    expect(await otherUdp.closed).toEqual({ by: 'session' })
+    const endedRead = outcome(ended.readable.getReader().read())
+    expect(await endedRead).toMatchObject({ code: ErrorCode.OTHER, message: 'the tunnel closed' })
   })
 
   it('ends what waits on it: a connect, a lookup, a write that waits for room and a UDP read', async () => {
@@ -766,10 +775,10 @@ describe('the tunnel ending', () => {
     const lookup = settled(client.lookup(dnsQuery('example.test', 'A')))
     await wait(100)
     clientTunnel.end({ by: 'relay', code: ErrorCode.CAPACITY })
-    expect(await write).toMatchObject({ message: 'the tunnel closed' })
+    expect(await write).toMatchObject({ message: 'the relay closed the tunnel' })
     expect(await read).toEqual({ done: true, value: undefined })
-    expect(await connecting).toMatchObject({ message: 'the tunnel closed' })
-    expect(await lookup).toMatchObject({ message: 'the tunnel closed' })
+    expect(await connecting).toMatchObject({ message: 'the relay closed the tunnel' })
+    expect(await lookup).toMatchObject({ message: 'the relay closed the tunnel' })
   })
 
   it('close() closes the tunnel, and so every socket', async () => {
@@ -815,7 +824,7 @@ describe('the tunnel ending', () => {
       expect(await connecting).toMatchObject({ code: ErrorCode.OTHER, message: 'the stack failed' })
       expect(await lookup).toMatchObject({ code: ErrorCode.OTHER, message: 'the stack failed' })
       expect(await read).toEqual({ done: true, value: undefined })
-      expect(await listener.closed).toEqual({ by: 'session' })
+      expect(await listener.closed).toEqual({ by: 'client' })
       expect(await tunnel.closed).toEqual({ by: 'client' })
       expect(await outcome(stack.tcpListen(ANY))).toMatchObject({ message: 'the stack failed' })
       expect(await outcome(stack.udpBind(ANY))).toMatchObject({ message: 'the stack failed' })

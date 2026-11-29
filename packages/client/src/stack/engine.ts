@@ -1,3 +1,4 @@
+import type { ClosedBy } from '../context'
 import type { IpTunnel } from '../ip'
 import type { Address } from '../protocol'
 
@@ -79,8 +80,13 @@ export type Engine = {
   kick: () => void,
   /** Calls `wake` when the socket or listener `id` changed, and once when the tunnel ended, until the call it returns. */
   watch: (id: number, wake: () => void) => () => void,
-  /** The error of whatever the stack's end made fail, once it ended: the tunnel closed, or the stack failed. */
+  /**
+   * The error of whatever the stack's end made fail, once it ended: the relay's code when the relay closed the tunnel,
+   * else `OTHER` for a tunnel closed otherwise or a stack that failed.
+   */
   ended: () => WebVpnError | undefined,
+  /** The tunnel's `closed`: who stopped it, which a listener or a UDP socket the stack's end stopped resolves with. */
+  closed: Promise<ClosedBy>,
   /**
    * The longest UDP payload one packet carries to `remote`: the tunnel's MTU less the IP and UDP headers, `undefined`
    * for a family the tunnel does not carry. `remote` is taken as `unmapped` gives it.
@@ -116,7 +122,7 @@ export const startEngine = async (tunnel: IpTunnel, connectTimeoutMs: number): P
   let timer: ReturnType<typeof setTimeout> | undefined
   let kicked = false
 
-  const end = (error = new WebVpnError(ErrorCode.OTHER, 'the tunnel closed')) => {
+  const end = (error: WebVpnError) => {
     if (ended) return
     ended = error
     clearTimeout(timer)
@@ -174,7 +180,11 @@ export const startEngine = async (tunnel: IpTunnel, connectTimeoutMs: number): P
     queueMicrotask(poll)
   }
 
-  tunnel.closed.then(() => end())
+  // the end of `readable` leaves the stack's end to `closed`, which comes with it, or soon after when the relay's
+  // stream ends before its notice, and says who stopped the tunnel
+  tunnel.closed.then((closed) => end(closed.by === 'relay'
+    ? new WebVpnError(closed.code, 'the relay closed the tunnel')
+    : new WebVpnError(ErrorCode.OTHER, 'the tunnel closed')))
 
   void (async () => {
     const reader = tunnel.readable.getReader()
@@ -185,7 +195,6 @@ export const startEngine = async (tunnel: IpTunnel, connectTimeoutMs: number): P
         kick()
       }
     } catch {}
-    end()
   })()
 
   return {
@@ -213,6 +222,7 @@ export const startEngine = async (tunnel: IpTunnel, connectTimeoutMs: number): P
       }
     },
     ended: () => ended,
+    closed: tunnel.closed,
     maxPayload: (remote) => {
       const v4 = unmapped(remote).ip.byteLength === 4
       return (v4 ? tunnel.ipv4 : tunnel.ipv6) ? tunnel.mtu - (v4 ? 28 : 48) : undefined
