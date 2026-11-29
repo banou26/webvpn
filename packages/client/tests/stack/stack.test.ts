@@ -555,7 +555,14 @@ describe('UDP over a tunnel', () => {
     expect(socket.local.port).toBeGreaterThanOrEqual(49152)
     await socket.writable.getWriter().write({ remote: at(SITE, 7), data: bytes('from a private port') })
     expect(text((await next(socket)).data)).toBe('from a private port')
-    expect(named((await client.udpBind(at('0.0.0.0', FIRST_PORT + 1))).local)).toBe(`${CLIENT}:${FIRST_PORT + 1}`)
+  })
+
+  it('binds a given public port, and refuses one that is not public on a tunnel that has some', async () => {
+    const { client } = await internet()
+    expect(named((await client.udpBind(at('0.0.0.0', FIRST_PORT + 3))).local)).toBe(`${CLIENT_PUBLIC}:${FIRST_PORT + 3}`)
+    expect(await outcome(client.udpBind(at('0.0.0.0', 6881)))).toMatchObject({ code: ErrorCode.ADDRESS_NOT_AVAILABLE })
+    const { client: unreached } = await internet({ ports: 0 })
+    expect(named((await unreached.udpBind(at('0.0.0.0', 6881))).local)).toBe(`${CLIENT}:6881`)
   })
 
   it('a connected socket sends to its peer and hears only it, until it disconnects', async () => {

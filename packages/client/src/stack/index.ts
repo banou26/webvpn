@@ -61,13 +61,14 @@ export type StackOptions = {
  * port must be one of them, or it rejects with `ADDRESS_NOT_AVAILABLE`), rejects with `UNSUPPORTED` on a tunnel with
  * none, and names the relay's public address, which a peer dials. Its listener holds at most `backlog` connections that
  * open or wait to be taken, and refuses one more with a reset. `udpBind` on port 0 takes a free public port while the
- * tunnel has one, and a private port otherwise, which only answers reach; its local address says which. A name is
- * looked up by the resolver in `StackOptions`, through the tunnel, and a connect by name takes its first A record, or
- * its first AAAA record on a tunnel without IPv4. Each socket's buffers are fixed when it is made: a TCP socket's
- * `sendBufferSize` and `recvBufferSize` options reject with `UNSUPPORTED`, and a UDP socket takes them, and its
- * broadcast, multicast TTL and multicast loopback options, without effect, but refuses to join a multicast group with
- * `UNSUPPORTED`. A UDP datagram must fit the tunnel's MTU, since the stack does not fragment: a longer one is dropped,
- * and the socket's `maxPayload` tells the longest.
+ * tunnel has one, and a private port otherwise, which only answers reach; its local address says which. Another port
+ * must be a public one on a tunnel that has some, or it rejects with `ADDRESS_NOT_AVAILABLE`. A name is looked up by
+ * the resolver in `StackOptions`, through the tunnel, and a connect by name takes its first A record, or its first AAAA
+ * record on a tunnel without IPv4. Each socket's buffers are fixed when it is made: a TCP socket's `sendBufferSize` and
+ * `recvBufferSize` options reject with `UNSUPPORTED`, and a UDP socket takes them, and its broadcast, multicast TTL and
+ * multicast loopback options, without effect, but refuses to join a multicast group with `UNSUPPORTED`. A UDP datagram
+ * must fit the tunnel's MTU, since the stack does not fragment: a longer one is dropped, and the socket's `maxPayload`
+ * tells the longest.
  *
  * The stack owns the tunnel: it reads every packet from `tunnel.readable` and sends with `tunnel.send`, whose dropped
  * packets its TCP treats as loss on the path. When the tunnel ends, whoever ended it, every socket ends as a
@@ -146,6 +147,9 @@ export const openStack = async (tunnel: IpTunnel, options: StackOptions = {}): P
     },
     udpBind: async (local, options) => {
       if (!local.port && options?.private) return bindRandom(engine, isPublic, reachedAt(local, 0), udp)
+      if (local.port && tunnel.ports && !isPublic(local.port)) {
+        throw stackError(ErrorCode.ADDRESS_NOT_AVAILABLE, 'the port is not a public port of the tunnel')
+      }
       const port = local.port || engine.calls.stack_public_port(1)
       return stackUdpBind(engine, port, reachedAt(local, port), udp)
     },

@@ -56,6 +56,15 @@ describe('dgram on a stack over a tunnel', () => {
     bound.close()
   })
 
+  it('fails a bind on a port that is not one of the tunnel\'s public ports with EADDRNOTAVAIL', async () => {
+    const { client } = await internet()
+    const socket = createDgram(client).createSocket('udp4')
+    const error = new Promise<Error>((resolve) => socket.once('error', resolve))
+    socket.bind(6881)
+    const refused = { code: 'EADDRNOTAVAIL', errno: -99, syscall: 'bind', address: '0.0.0.0', port: 6881 }
+    expect(await error).toMatchObject(refused)
+  })
+
   it('fails one datagram longer than the tunnel carries with EMSGSIZE, and goes on sending', async () => {
     const { client, site } = await internet()
     const from = await echo(site)
