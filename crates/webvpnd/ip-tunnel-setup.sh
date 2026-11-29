@@ -64,6 +64,7 @@ set -eu
 
 device=${WEBVPN_IP_DEVICE:-webvpn0}
 table=webvpn_$(printf %s "$device" | tr -c 'A-Za-z0-9_' '_')
+private_ports=49152-65535
 
 fail() {
 	echo "ip-tunnel-setup: $*" >&2
@@ -200,6 +201,7 @@ $public_forward
 $public_prerouting
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
+$public_postrouting
 		ip saddr $pool oifname != "$device" masquerade
 	}
 EOF
@@ -219,10 +221,10 @@ $rules
 EOF
 }
 
-# Sets public_map, public_forward and public_prerouting to the rules of WEBVPN_IP_PORTS, empty when it is unset, and
-# holders to the tunnel addresses that hold ports.
+# Sets public_map, public_forward, public_prerouting and public_postrouting to the rules of WEBVPN_IP_PORTS, empty when
+# it is unset, and holders to the tunnel addresses that hold ports.
 public_ports() {
-	public_map= public_forward= public_prerouting= holders=0
+	public_map= public_forward= public_prerouting= public_postrouting= holders=0
 	range=${WEBVPN_IP_PORTS:-}
 	[ -n "$range" ] || return 0
 	size=${WEBVPN_IP_PORTS_PER_TUNNEL:-8}
@@ -256,13 +258,14 @@ pool smaller or the range larger, so that every address holds a block"
 	set -- $network
 	IFS=$saved
 	base=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
-	elements=
+	elements= held=
 	k=0
 	while [ "$k" -lt "$addresses" ]; do
 		n=$((base + 2 + k))
 		from=$((first + k * size))
 		owner=$((n >> 24 & 255)).$((n >> 16 & 255)).$((n >> 8 & 255)).$((n & 255))
 		elements="$elements $from-$((from + size - 1)) : $owner,"
+		held="$held $owner . $from-$((from + size - 1)),"
 		k=$((k + 1))
 	done
 	holders=$k
@@ -271,6 +274,12 @@ pool smaller or the range larger, so that every address holds a block"
 		type inet_service : ipv4_addr
 		flags interval
 		elements = {${elements%,} }
+	}
+
+	set blocks {
+		type ipv4_addr . inet_service
+		flags interval
+		elements = {${held%,} }
 	}
 
 	# as flows: twice the keys
@@ -293,6 +302,8 @@ pool smaller or the range larger, so that every address holds a block"
 		iifname != \"$device\" fib daddr type local ip protocol { tcp, udp } dnat ip to th dport map @public
 	}
 "
+	public_postrouting="		ip saddr $pool oifname != \"$device\" meta l4proto { tcp, udp } \\
+			ip saddr . th sport != @blocks masquerade to :$private_ports"
 }
 
 # Forwarding stays on: other things on the host may need it.

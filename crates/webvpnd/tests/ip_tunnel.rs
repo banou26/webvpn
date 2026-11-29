@@ -67,6 +67,8 @@ const POOL: [Ipv4Addr; 5] = [
 /// The public ports, from `WEBVPN_IP_PORTS` in tests/ip-tunnel.sh, in blocks of the default 8.
 const PUBLIC_PORTS: (u16, u16) = (30000, 30039);
 const PORTS_PER_TUNNEL: u16 = 8;
+/// Where the setup takes a port for a tunnel's TCP or UDP source port that is not one of its public ports.
+const PRIVATE_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
 
 const UDP_WHO: u16 = 7001;
 const UDP_SINK: u16 = 7002;
@@ -634,7 +636,8 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     println!("ok 9: after a close, the next tunnel gets another address than the one freed");
 
     let held = third.address;
-    third.send(&udp_packet((held, 40008), (PEER, UDP_SILENT), b"earlier holder")).await;
+    // from a port the host keeps toward the peer, so that the peer's answer to it reaches the relay
+    third.send(&udp_packet((held, 50008), (PEER, UDP_SILENT), b"earlier holder")).await;
     sleep(Duration::from_millis(200)).await;
     session.close(third).await;
     let mut later = loop {
@@ -645,10 +648,10 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
         session.close(tunnel).await;
     };
     let before = dropped("unasked").await;
-    on_peer(&format!("printf unasked | socat -u - UDP-SENDTO:{held}:40008,sourceport={UDP_SILENT}")).await;
+    on_peer(&format!("printf unasked | socat -u - UDP-SENDTO:{held}:50008,sourceport={UDP_SILENT}")).await;
     later.quiet("a datagram straight to the address").await;
     assert_eq!(dropped("unasked").await, before, "the host's rules drop it before the relay");
-    on_peer(&format!("printf unasked | socat -u - UDP-SENDTO:{OUTSIDE}:40008,sourceport={UDP_SILENT}")).await;
+    on_peer(&format!("printf unasked | socat -u - UDP-SENDTO:{OUTSIDE}:50008,sourceport={UDP_SILENT}")).await;
     later.quiet("an answer to the earlier holder").await;
     assert_eq!(dropped("unasked").await, before + 1, "the relay drops the earlier holder's answer");
     println!(
@@ -957,6 +960,45 @@ async fn public_ports(session: &mut Session) {
     println!(
         "ok 25: a connection to a public port that the tunnel reset, opened again on its ports at a full ceiling while \
          the host still tracks it, does not reach the tunnel"
+    );
+
+    // `next` and `last` opened few connections of their own, and stay far under that ceiling
+    let peer = peer_socket(0);
+    let at = (PEER, peer.local_addr().unwrap().port());
+    let mut seen = [0; 16];
+    next.send(&udp_packet((next.address, 40026), at, b"private")).await;
+    let (_, from) = within(peer.recv_from(&mut seen)).await.unwrap();
+    assert!(from.ip() == OUTSIDE && PRIVATE_PORTS.contains(&from.port()), "the peer saw {from}");
+    within(peer.send_to(b"back", from)).await.unwrap();
+    next.expect("the peer's answer", |p| from_peer(p, UDP) && p.ports() == (at.1, 40026)).await;
+    println!(
+        "ok 26: a datagram from a port under {} that is not one of the tunnel's public ports leaves from a port of {} \
+         to {}, and the peer's answer reaches the tunnel",
+        PRIVATE_PORTS.start(),
+        PRIVATE_PORTS.start(),
+        PRIVATE_PORTS.end()
+    );
+
+    next.send(&udp_packet((next.address, 50027), at, b"kept")).await;
+    let (_, from) = within(peer.recv_from(&mut seen)).await.unwrap();
+    assert_eq!(from, SocketAddr::from((OUTSIDE, 50027)), "the port is kept");
+    println!("ok 27: a datagram from a port of {} and more leaves from that port", PRIVATE_PORTS.start());
+
+    // Four times: a port taken from all of 1024 to 65535 would be one of PRIVATE_PORTS one time in four.
+    for port in 50028..50032 {
+        next.send(&udp_packet((next.address, port), at, b"first")).await;
+        let (_, first) = within(peer.recv_from(&mut seen)).await.unwrap();
+        assert_eq!(first, SocketAddr::from((OUTSIDE, port)), "the first keeps the port");
+        last.send(&udp_packet((last.address, port), at, b"second")).await;
+        let (_, second) = within(peer.recv_from(&mut seen)).await.unwrap();
+        let moved = second.ip() == OUTSIDE && second.port() != port && PRIVATE_PORTS.contains(&second.port());
+        assert!(moved, "the second left from {second}");
+    }
+    println!(
+        "ok 28: two tunnels that send from one port to one peer's port both arrive, the second from another port of \
+         {} to {}",
+        PRIVATE_PORTS.start(),
+        PRIVATE_PORTS.end()
     );
 
     // held open until here, so that its end reaches no check that waits for quiet
