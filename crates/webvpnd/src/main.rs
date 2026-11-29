@@ -31,13 +31,30 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Every socket a client holds is an open file, so the limit is raised as far as the system lets it.
+/// A TCP socket a client holds takes two open files, and a listener or a UDP socket one, so the limit is raised as far
+/// as the system lets it.
 fn raise_open_files(max_sockets: usize) {
     match rlimit::increase_nofile_limit(rlimit::INFINITY) {
-        Ok(limit) if limit < max_sockets as u64 => {
-            warn!("the open-files limit is {limit}, under WEBVPN_MAX_SOCKETS ({max_sockets}): sockets will fail first")
-        }
+        Ok(limit) if too_few_open_files(limit, max_sockets) => warn!(
+            "the open-files limit is {limit}, under twice WEBVPN_MAX_SOCKETS ({max_sockets}): sockets will fail first"
+        ),
         Ok(_) => {}
         Err(error) => warn!("the open-files limit could not be raised: {error}"),
+    }
+}
+
+fn too_few_open_files(limit: u64, max_sockets: usize) -> bool {
+    limit < (max_sockets as u64).saturating_mul(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_open_files_limit_falls_short_under_two_for_each_socket() {
+        assert!(too_few_open_files(1999, 1000));
+        assert!(!too_few_open_files(2000, 1000));
+        assert!(!too_few_open_files(u64::MAX, usize::MAX));
     }
 }
