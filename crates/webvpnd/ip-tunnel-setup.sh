@@ -166,7 +166,10 @@ $public_map
 		# until tunnels have IPv6 addresses. The relay sends no IPv6 packet until then, so no test reaches this rule
 		iifname "$device" meta nfproto ipv6 drop
 		iifname "$device" ip daddr @reserved drop
-		iifname "$device" ct state new add @flows { ip saddr ct count over $flows } counter name flows_over_ceiling drop
+		# only the packet that makes a connection: one sent again before an answer still has the state new, and right
+		# after a refused attempt the address's count stands over its ceiling for a moment
+		iifname "$device" ct state new ct status & confirmed == 0 add @flows { ip saddr ct count over $flows } \
+			counter name flows_over_ceiling drop
 		# the masquerade below translates no packet connection tracking calls invalid: it would leave with the pool's
 		# address as its source
 		iifname "$device" ct state invalid drop
@@ -270,8 +273,8 @@ pool smaller or the range larger, so that every address holds a block"
 "
 	# a count of their own: anyone can open these, and in the tunnel's count they would stop its own connections
 	public_forward="
-		oifname \"$device\" ct status dnat ct state new add @inbound { ip daddr ct count over $flows } \\
-			counter name inbound_over_ceiling drop
+		oifname \"$device\" ct status dnat ct state new ct status & confirmed == 0 \\
+			add @inbound { ip daddr ct count over $flows } counter name inbound_over_ceiling drop
 		oifname \"$device\" ct status dnat ct state new ct timeout set \"tunnel\" accept"
 	public_prerouting="	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;

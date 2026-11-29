@@ -5,10 +5,10 @@
 //! reaches "the internet" at 11.0.0.0/24 by a veth pair, its default route, and at 12.0.0.0/24 by a second one. The
 //! peer, at 11.0.0.2 and 12.0.0.2, answers ICMP echoes, writes what reaches UDP port 7002 to a file, accepts TCP on
 //! port 7003 and keeps each connection open, has nothing on UDP port 7004, and drops TCP to port 7005, so that an
-//! opening there gets no answer. It is reached at the private address 10.0.0.2 too, and counts what reaches it with an
-//! address of the pool as its source. The setup keeps at most 8 connections that one tunnel address opens, and apart
-//! from those, 8 to its public ports. The relay's public address is 11.0.0.1, and its public ports are 30000 to 30039
-//! in blocks of 8: 13.0.0.2 holds 30000 to 30007, up to 13.0.0.6, which holds 30032 to 30039.
+//! opening there gets no answer, and counts it. It is reached at the private address 10.0.0.2 too, and counts what
+//! reaches it with an address of the pool as its source. The setup keeps at most 8 connections that one tunnel address
+//! opens, and apart from those, 8 to its public ports. The relay's public address is 11.0.0.1, and its public ports are
+//! 30000 to 30039 in blocks of 8: 13.0.0.2 holds 30000 to 30007, up to 13.0.0.6, which holds 30032 to 30039.
 //!
 //! This test is the peer's UDP port 7001 itself, from a socket it makes in the peer's namespace, and answers each
 //! datagram there with the source address it came from. socat's forking responder left a datagram that closely
@@ -110,6 +110,17 @@ async fn counted(name: &str) -> u64 {
     let text = String::from_utf8_lossy(&listed.unwrap().stdout).into_owned();
     let count = text.split_whitespace().skip_while(|&word| word != "packets").nth(1);
     count.unwrap_or_else(|| panic!("no counter {name} in the setup's table")).parse().unwrap()
+}
+
+/// The TCP packets to [`TCP_SILENT`] that reached the peer.
+async fn reached_silent() -> u64 {
+    let listed = Command::new("nsenter")
+        .arg(format!("--net={}", env("WEBVPN_TEST_PEER_NETNS")))
+        .args(["nft", "list", "chain", "ip", "peer", "silent"])
+        .output();
+    let text = String::from_utf8_lossy(&within(listed).await.unwrap().stdout).into_owned();
+    let count = text.split_whitespace().skip_while(|&word| word != "packets").nth(1);
+    count.expect("a counter on the peer's rule for TCP to its silent port").parse().unwrap()
 }
 
 /// The seconds the host's connection tracking still keeps the TCP connection that `selected` names, in options of
@@ -613,6 +624,31 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     assert_eq!(dropped("refused").await, before, "the relay lets private targets through: the host's rules drop it");
     println!("ok 10: a private destination outside the pool, which the peer answers, is not reached");
     session.close(later).await;
+
+    // The second tunnel's address holds no connection since check 7, and the openings' resets leave it so.
+    let opening = |port: u16, sequence: u32, flags: u8| {
+        whole(them, PEER, TCP, &tcp((them, port), (PEER, TCP_SILENT), sequence, flags))
+    };
+    let before = (counted("flows_over_ceiling").await, reached_silent().await);
+    let ports = 42000..42000 + FLOWS_PER_ADDRESS;
+    for port in ports.clone() {
+        second.send(&opening(port, 4000, 0x02)).await;
+    }
+    for refused in ports.end..ports.end + 3 {
+        second.send(&opening(refused, 4000, 0x02)).await;
+        second.send(&opening(ports.start, 4000, 0x02)).await;
+    }
+    sleep(QUIET).await;
+    let after = (counted("flows_over_ceiling").await, reached_silent().await);
+    let reached = before.1 + u64::from(FLOWS_PER_ADDRESS) + 3;
+    assert_eq!(after, (before.0 + 3, reached), "only the refused openings are dropped and counted");
+    for port in ports {
+        second.send(&opening(port, 4001, 0x04)).await;
+    }
+    println!(
+        "ok 21: at a full ceiling, a SYN sent again on an opening the host tracks passes right after a refused \
+         attempt, and only the refused attempts are counted"
+    );
 
     let sent_from = [me, them, held];
     let mut fresh = loop {

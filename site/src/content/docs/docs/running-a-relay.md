@@ -198,7 +198,7 @@ The two ceilings drop without a word to the client: a connect past one times out
 nft list counters table inet webvpn_webvpn0
 ```
 
-The table is named `webvpn_` and the device's name. A packet sent again, such as a SYN, counts each time. The counters start from 0 when `up` loads the table, and stay through an `up` with the same values.
+The table is named `webvpn_` and the device's name. Each packet of a connection that a ceiling refuses counts, a SYN sent again too. A packet sent again on a connection the host already tracks, such as the SYN of an opening it let through, is neither dropped nor counted. The counters start from 0 when `up` loads the table, and stay through an `up` with the same values.
 
 The relay itself holds up to 4096 packets for each tunnel while a burst waits for the tunnel's turn, about 6 MB a tunnel at an MTU of 1500. Size the relay's memory for its tunnels times that.
 
