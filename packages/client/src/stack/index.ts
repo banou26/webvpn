@@ -80,7 +80,11 @@ export type Stack = Pick<Session, 'tcpConnect' | 'tcpListen' | 'udpBind' | 'look
   close: () => Promise<void>,
 }
 
-/** Starts a stack on `tunnel`, which nothing else may read or send on from then on. */
+/**
+ * Starts a stack on `tunnel`, which nothing else may read or send on from then on. It compiles WebAssembly, so a page
+ * whose Content Security Policy sets `script-src` needs `'wasm-unsafe-eval'`: without it this rejects with a
+ * `WebAssembly.CompileError` and leaves the tunnel open.
+ */
 export const openStack = async (tunnel: IpTunnel, options: StackOptions = {}): Promise<Stack> => {
   const {
     resolver = tunnel.ipv4 ? RESOLVER_V4 : RESOLVER_V6,

@@ -20,7 +20,7 @@ Both carry the same protocol. When a session ends, every socket on it closes.
 
 ## The protocol
 
-**Setup.** The relay opens the session's first stream, the control stream, and writes its hello: the protocol's version, the optional parts it offers, and the name of its implementation for a person. The optional parts are listening ports, name lookups and credentials, and the hello says whether the relay requires a credential. The client answers with its own hello. A side whose peer's version does not suit it closes the session with `VERSION_MISMATCH`. A relay that turns a client away writes a `Bye` instead of its hello.
+**Setup.** The relay opens the session's first stream, the control stream, and writes its hello: the protocol's version, the optional parts it offers, and the name of its implementation for a person. The optional parts are listening ports, name lookups, credentials and IP tunnels, and the hello says whether the relay requires a credential. The client answers with its own hello. A side whose peer's version does not suit it closes the session with `VERSION_MISMATCH`. A relay that turns a client away writes a `Bye` instead of its hello.
 
 **Control frames.** Everything else on the control stream is a frame: a one-byte type, a length, then big-endian fields. The client asks to:
 
@@ -30,11 +30,12 @@ Both carry the same protocol. When a session ends, every socket on it closes.
 - bind, connect, disconnect or close a UDP socket,
 - set a socket option, such as `TCP_NODELAY`, keepalive or a buffer size,
 - look a name up,
+- open or close an IP tunnel, which carries whole IP packets,
 - present a credential, or give it up.
 
 The relay answers each request under the request's id, with the socket it opened or with an error code and a message, and announces each connection that arrives on a listening port. It numbers sockets in the order they open, and never reuses a number within a session. A frame of a type one side does not know is skipped by its length, or refused under its id, so the protocol can grow.
 
-**Credentials.** A credential is bytes whose meaning the relay's operator defines. The client may present one at any time, and again later, for example a renewed one. A refused credential leaves the session as it was. A relay that requires a credential refuses socket requests and lookups with `AUTH_REQUIRED` until the client has presented one. `webvpnd` takes the credentials listed in [`WEBVPN_CREDENTIALS`](/docs/running-a-relay/#credentials).
+**Credentials.** A credential is bytes whose meaning the relay's operator defines. The client may present one at any time, and again later, for example a renewed one. A refused credential leaves the session as it was. A relay that requires a credential refuses socket requests, tunnel requests and lookups with `AUTH_REQUIRED` until the client has presented one. `webvpnd` takes the credentials listed in [`WEBVPN_CREDENTIALS`](/docs/running-a-relay/#credentials).
 
 **Draining and closing.** A relay that is about to stop sends `Draining` once. The session keeps its sockets, and the client opens new sockets on a new session. Before the relay closes a session on its own, it sends a `Bye` on the control stream, with a close code and a reason for a person, such as `RESTARTING` once it stops. The client reads the code from the `Bye`, since a browser shows a page no code of a QUIC connection's close. Over the WebSocket, the relay also closes with close code 4000 plus the session's code.
 
@@ -44,6 +45,7 @@ The relay answers each request under the request's id, with the socket it opened
 
 - **A TCP connection** gets a bidirectional stream, opened by the relay. It starts with the socket's 4-byte number, then carries the connection's bytes both ways, unchanged.
 - **A UDP socket** gets a bidirectional stream too, opened by the relay once the socket is bound. It starts with the socket's number, then carries one frame per datagram, with the datagram's length and the peer's address. When that stream cannot be opened, the socket's datagrams use WebTransport datagrams and a one-way stream instead.
+- **An IP tunnel** gets a bidirectional stream too, opened by the relay. The relay's side starts with the tunnel's number, then each side carries one whole IP packet at a time, behind its 2-byte length.
 
 UDP rides streams rather than WebTransport datagrams because Chromium paces datagrams, and both ends queue them in small buffers that drop on a burst, which a protocol such as uTP reads as congestion.
 
@@ -57,6 +59,7 @@ For each socket the relay opens a real operating system socket, from its own add
 - **A UDP socket** is bound on the relay, and its datagrams leave from the relay's address.
 - **A listening port** is a port on the relay's address. Each connection to it is announced on the control stream and carried on a new stream.
 - **A name** is looked up by the relay. The client sends a whole DNS query, the relay sends it over HTTPS to the resolver its operator set, and passes the whole answer back. A relay with no resolver set looks no name up.
+- **An IP tunnel** is routed by the relay. It forwards the client's packets as a router does, under the same rules as a socket's destination, and sends back only what answers them, or what reaches a public port it gave the tunnel.
 
 The relay's policy decides which addresses a session may reach and which ports it may bind, and may pace and count its bytes. The default rules of `webvpnd` reach public addresses only, bind ports from 1024 up, and neither pace nor count: see [what the default rules allow](/docs/running-a-relay/#what-the-default-rules-allow).
 
