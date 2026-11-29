@@ -22,6 +22,10 @@ close-capsule = ["webtransport"]
 # `tun::TunForwarder`, a forwarder for IP tunnels over a TUN device. Linux only: elsewhere it adds nothing.
 tun = []
 
+# so that the documentation shows `tun`; not every feature, since `close-capsule` needs a patched wtransport
+[package.metadata.docs.rs]
+features = ["tun"]
+
 [dependencies]
 webvpn-proto = { path = "../webvpn-proto", version = "0.1.0" }
 anyhow = "1"
