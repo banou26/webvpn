@@ -264,7 +264,9 @@ ends it as after `TcpClose`: over WebTransport with a reset of code 0, over the 
   address on one of those ports reaches the tunnel's own address on the same port, and begins a flow as a packet
   from the client does. A client of the same relay does not reach them: its `TcpConnect` or `UdpConnect` there is
   answered `REFUSED`, and its datagram or its tunnel's packet there is dropped. The ports are the tunnel's for as
-  long as it lives. A tunnel with `ports` 0 has none and is reached only by answers.
+  long as it lives. A relay's public ports are all under 49152, so a client that sends TCP and UDP only from its own
+  public ports and from 49152 to 65535 is never dropped for its source port. A tunnel with `ports` 0 has none and is
+  reached only by answers.
 - **Flows.** A relay bounds the flows one tunnel holds, and forgets a flow that stays silent: after no less than two
   minutes, and for an open TCP connection after no less than two hours. A program that needs a quiet flow kept
   sends on it more often than that. A new flow that finds the bound reached pushes out first the flows only their

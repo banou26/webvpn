@@ -38,7 +38,9 @@ pub trait Forwarder: Send + Sync + 'static {
 
     /// The ports the forwarder's network sends to tunnels, from the first to the last, when it gives tunnels public
     /// ports. The relay binds no socket of its own there: what anyone sends to such a port reaches a tunnel. A tunnel
-    /// with public ports sends TCP and UDP from none of them but its own: the relay drops its packet from another.
+    /// with public ports sends TCP and UDP from none of them but its own: the relay drops its packet from another. So
+    /// the range ends under 49152: a client's stack takes the ports of its own connections from 49152 to 65535, and is
+    /// told only its own public ports.
     fn public_ports(&self) -> Option<RangeInclusive<u16>> {
         None
     }

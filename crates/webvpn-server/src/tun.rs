@@ -24,6 +24,11 @@ const POLL_MS: libc::c_int = 1000;
 /// The largest packet read from the device. A packet over the `mtu` reaches the relay, which drops and counts it.
 const READ_BYTES: usize = 65535;
 
+/// Where the ports a client's stack takes for its own connections begin: 49152 to 65535, the dynamic ports of RFC
+/// 6335, as the stack of `@webvpn/client` takes them. A client is told only its own public ports, and the relay drops a
+/// tunnel's packet from a port of the range that is not one of them, so the range ends under this.
+const CLIENT_PORTS: u16 = 49152;
+
 /// An IPv4 network a TUN device holds, written `198.18.0.0/16`: the address with its host bits clear, and the
 /// prefix length, from 8 to 30.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,12 +159,22 @@ impl TunForwarder {
     /// Opens the TUN device named `device`, whose network is `ipv4`, and starts reading it. With `ports`, each tunnel
     /// is given the public ports of its address's block.
     ///
-    /// An error says what to check: `ipv4` has more tunnel addresses than `ports` has blocks, the device does not
-    /// exist, belongs to another user or is not a TUN device, `/dev/net/tun` is missing or cannot be opened, the
-    /// device's MTU is under 1280, or its IPv4 address is not the first host address of `ipv4` with its prefix length.
-    /// It names the device and never an address.
+    /// An error says what to check: `ports` reach 49152, where a client's stack takes the ports of its own
+    /// connections, `ipv4` has more tunnel addresses than `ports` has blocks, the device does not exist, belongs to
+    /// another user or is not a TUN device, `/dev/net/tun` is missing or cannot be opened, the device's MTU is under
+    /// 1280, or its IPv4 address is not the first host address of `ipv4` with its prefix length. It names the device
+    /// and never an address.
     pub fn open(device: &str, ipv4: Ipv4Pool, ports: Option<PortBlocks>) -> io::Result<Self> {
         if let Some(PortBlocks { first, last, per_tunnel }) = ports {
+            if last >= CLIENT_PORTS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "the public ports reach {CLIENT_PORTS}, where a client's stack takes the ports of its own \
+                         connections: end the range under {CLIENT_PORTS}"
+                    ),
+                ));
+            }
             // the walk gives every address in turn, so an address past the last block would get none on an idle relay
             let addresses = ipv4.size() - 3;
             let span = (u32::from(last) + 1).saturating_sub(u32::from(first));
@@ -496,5 +511,17 @@ mod tests {
         assert!(!error.contains("198.18"), "{error}");
         let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/22"), blocks).err().unwrap().to_string();
         assert!(error.contains("does not exist"), "a pool the blocks cover is taken: {error}");
+    }
+
+    #[test]
+    fn public_ports_that_reach_the_ports_a_client_s_stack_takes_are_refused() {
+        for last in [49152, 65535] {
+            let blocks = Some(PortBlocks { first: 40000, last, per_tunnel: 8 });
+            let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/28"), blocks).err().unwrap().to_string();
+            assert!(error.contains("under 49152"), "{last}: {error}");
+        }
+        let blocks = Some(PortBlocks { first: 40000, last: 49151, per_tunnel: 8 });
+        let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/28"), blocks).err().unwrap().to_string();
+        assert!(error.contains("does not exist"), "a range under 49152 is taken: {error}");
     }
 }

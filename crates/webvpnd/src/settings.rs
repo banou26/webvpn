@@ -129,6 +129,13 @@ impl Settings {
             if blocks.first < settings.policy.min_bind_port {
                 bail!("WEBVPN_IP_PORTS starts under WEBVPN_MIN_BIND_PORT, where no tunnel is given a port");
             }
+            // the relay drops a tunnel's packet from a public port not its own, and a client is told only its own
+            if blocks.last >= 49152 {
+                bail!(
+                    "WEBVPN_IP_PORTS reaches 49152, where a client's stack takes the ports of its own connections: \
+                     end the range under 49152"
+                );
+            }
         }
         Ok(settings)
     }
@@ -456,11 +463,15 @@ mod tests {
             ("8440-8450", "WEBVPN_WEBSOCKET_PORT"),
             ("8080-8087", "WEBVPN_HTTP_PORT"),
             ("1000-1999", "WEBVPN_MIN_BIND_PORT"),
+            ("61000-65535", "49152"),
+            ("40000-49152", "49152"),
         ] {
             let said = refusal(&[&TUNNELS[..], &[("WEBVPN_IP_PORTS", range)]].concat());
             assert!(said.starts_with("WEBVPN_IP_PORTS") && said.contains(name), "{range}: {said}");
         }
-        assert!(parse(&[&TUNNELS[..], &[("WEBVPN_IP_PORTS", "1024-1999")]].concat()).is_ok());
+        for range in ["1024-1999", "40000-49151"] {
+            assert!(parse(&[&TUNNELS[..], &[("WEBVPN_IP_PORTS", range)]].concat()).is_ok(), "{range}");
+        }
     }
 
     #[cfg(target_os = "linux")]
