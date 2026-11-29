@@ -64,7 +64,8 @@ export type StackOptions = {
  * looked up by the resolver in `StackOptions`, through the tunnel, and a connect by name takes its first A record, or
  * its first AAAA record on a tunnel without IPv4. Each socket's buffers are fixed when it is made, and the options that
  * cannot change them (`sendBufferSize`, `recvBufferSize`, broadcast and multicast) reject with `UNSUPPORTED`. A UDP
- * datagram must fit the tunnel's MTU, since the stack does not fragment.
+ * datagram must fit the tunnel's MTU, since the stack does not fragment: a longer one is dropped, and the socket's
+ * `maxPayload` tells the longest.
  *
  * The stack owns the tunnel: it reads every packet from `tunnel.readable` and sends with `tunnel.send`, whose dropped
  * packets its TCP treats as loss on the path. When the tunnel ends, whoever ended it, every socket ends as a

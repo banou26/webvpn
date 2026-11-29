@@ -5,7 +5,7 @@ import type { Engine } from './engine'
 import type { Buffers } from './tcp'
 
 import { noop, WebVpnError } from '../context'
-import { ErrorCode, MAX_UDP_PAYLOAD_BYTES } from '../protocol'
+import { ErrorCode } from '../protocol'
 import { changes, stackError } from './engine'
 
 const same = (one: Address, other: Address) =>
@@ -14,7 +14,8 @@ const same = (one: Address, other: Address) =>
 /**
  * Binds a UDP socket on `port` of the stack, or on a free private port for 0, and gives it as a session's `UdpSocket`
  * whose local address is `ip` with the port it got. Datagrams wait for the reader in the stack's receive buffer,
- * and one that finds it full is dropped; a send never waits, and one that finds the send buffer full is dropped.
+ * and one that finds it full is dropped; a send never waits, and one that finds the send buffer full, or is longer
+ * than `maxPayload` gives, is dropped.
  */
 export const stackUdpBind = (engine: Engine, port: number, ip: Uint8Array, buffers: Buffers): UdpSocket => {
   const { calls, kick } = engine
@@ -70,22 +71,20 @@ export const stackUdpBind = (engine: Engine, port: number, ip: Uint8Array, buffe
   }, { highWaterMark: 0 })
 
   const writable = new WritableStream<{ remote?: Address, data: Uint8Array }>({
+    // a failed write would error the stream and so fail every later send, which one datagram must not do
     write: ({ remote = peer, data }) => {
       if (done) throw engine.ended() ?? new WebVpnError(ErrorCode.OTHER, 'the socket is closed')
-      if (data.byteLength > MAX_UDP_PAYLOAD_BYTES) {
-        throw new WebVpnError(ErrorCode.OTHER, `the datagram is too large: a UDP payload holds at most ${MAX_UDP_PAYLOAD_BYTES} bytes`)
-      }
-      if (!remote) return
+      if (!remote || data.byteLength > engine.maxPayload(remote)) return
       engine.buffer().set(data, engine.putAddress(remote))
-      const sent = calls.udp_send(id, data.byteLength)
+      calls.udp_send(id, data.byteLength)
       kick()
-      if (sent < 0) throw new WebVpnError(ErrorCode.OTHER, 'the datagram is too large for the tunnel, which does not fragment')
     },
   })
 
   return {
     id,
     local: { ip, port: calls.udp_port(id) },
+    maxPayload: engine.maxPayload,
     readable,
     writable,
     connect: async (remote) => { peer = remote },

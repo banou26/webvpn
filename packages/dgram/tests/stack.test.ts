@@ -40,6 +40,25 @@ describe('dgram on a stack over a tunnel', () => {
     socket.close()
   })
 
+  it('fails one datagram longer than the tunnel carries with EMSGSIZE, and goes on sending', async () => {
+    const { client, site } = await internet()
+    const from = await echo(site)
+    const socket = createDgram(client).createSocket('udp4')
+    await new Promise<void>((resolve) => socket.bind(0, resolve))
+    const send = (size: number) => new Promise<Error | number | undefined>((resolve) => {
+      socket.send(Buffer.alloc(size), 7, SITE, (error, bytes) => resolve(error ?? bytes))
+    })
+    // the MTU of 1500 less the IP and UDP headers
+    expect(await send(1473)).toMatchObject({ code: 'EMSGSIZE', errno: -90, syscall: 'send', address: SITE, port: 7 })
+    for (const size of [1472, 5]) {
+      const echoed = message(socket)
+      expect(await send(size)).toBe(size)
+      expect((await echoed)[0].byteLength).toBe(size)
+    }
+    expect(from).toEqual([`${CLIENT_PUBLIC}:${FIRST_PORT}`, `${CLIENT_PUBLIC}:${FIRST_PORT}`])
+    socket.close()
+  })
+
   it('echoes on a connected socket, from a private port once the public ones are taken', async () => {
     const { client, site } = await internet({ ports: 1 })
     await echo(site)

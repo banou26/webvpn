@@ -72,6 +72,8 @@ export type Engine = {
   watch: (id: number, wake: () => void) => () => void,
   /** The error of whatever the stack's end made fail, once it ended: the tunnel closed, or the stack failed. */
   ended: () => WebVpnError | undefined,
+  /** The longest UDP payload one packet carries to `remote`: the tunnel's MTU less the IP and UDP headers. */
+  maxPayload: (remote: Address) => number,
 }
 
 /** Promises the next change of a socket, to every waiter at once. */
@@ -199,5 +201,6 @@ export const startEngine = async (tunnel: IpTunnel, connectTimeoutMs: number): P
       }
     },
     ended: () => ended,
+    maxPayload: ({ ip }) => tunnel.mtu - (ip.byteLength === 4 ? 28 : 48),
   }
 }

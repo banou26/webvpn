@@ -46,6 +46,12 @@ export type UdpSocket = {
   id: number,
   /** The bound address, with the port the relay took for port 0. */
   local: Address,
+  /**
+   * On a socket of a stack from `openStack` alone: the longest payload a datagram to `remote` carries, the tunnel's MTU
+   * less the IP and UDP headers (28 bytes over IPv4, 48 over IPv6), as the stack does not fragment. A longer datagram
+   * is dropped: its write resolves, and the socket goes on sending.
+   */
+  maxPayload?: (remote: Address) => number,
   readable: ReadableStream<UdpDatagram>,
   writable: WritableStream<{ remote?: Address, data: Uint8Array }>,
   /** Fixes the peer: datagrams then go to it, and only its datagrams arrive. */

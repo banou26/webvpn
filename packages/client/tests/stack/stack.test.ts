@@ -539,7 +539,7 @@ describe('UDP over a tunnel', () => {
     expect(text((await next(socket)).data)).toBe('heard now')
   })
 
-  it('fails a datagram longer than the tunnel carries, and sends with the TTL it is given', async () => {
+  it('drops a datagram longer than the tunnel carries and goes on, and sends with the TTL it is given', async () => {
     const { client, pipe } = await internet()
     const datagrams = sent(pipe, 17)
     const socket = await client.udpBind(ANY)
@@ -550,8 +550,11 @@ describe('UDP over a tunnel', () => {
     await writer.write({ remote: at(SITE, 7), data: bytes('then') })
     await vi.waitFor(() => expect(datagrams).toEqual([{ ttl: 64, length: 5 }, { ttl: 8, length: 4 }]))
     expect(await outcome(socket.setOption({ type: 'broadcast', value: true }))).toMatchObject({ code: ErrorCode.UNSUPPORTED })
-    const long = writer.write({ remote: at(SITE, 7), data: new Uint8Array(1473) })
-    expect(await outcome(long)).toMatchObject({ code: ErrorCode.OTHER })
+    // the MTU of 1500 less the IP and UDP headers
+    expect([socket.maxPayload?.(at(SITE, 7)), socket.maxPayload?.(at(SITE_V6, 7))]).toEqual([1472, 1452])
+    await writer.write({ remote: at(SITE, 7), data: new Uint8Array(1473) })
+    await writer.write({ remote: at(SITE, 7), data: new Uint8Array(1472) })
+    await vi.waitFor(() => expect(datagrams.slice(2)).toEqual([{ ttl: 8, length: 1472 }]))
   })
 })
 
