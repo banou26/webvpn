@@ -178,8 +178,15 @@ $public_map
 		# the masquerade below translates no packet connection tracking calls invalid: it would leave with the pool's
 		# address as its source
 		iifname "$device" ct state invalid drop
+		# A connection whose far side reset it stays tracked as closed for nft's 10 s, which no ceiling counts, and a SYN
+		# on its four ports in that time passes on that entry as established: the connection it opens would count toward
+		# neither ceiling. A SYN that meets an entry with 10 s or less left is dropped, in both directions. This rests on
+		# nft's 10 s for a closed connection staying under its time for every other state, 30 s and more: a SYN sent
+		# again on an answered opening after a lost answer meets its 60 s and passes.
+		iifname "$device" ct state established ct expiration <= 10s tcp flags & (syn | ack) == syn drop
 		# the kernel takes a connection's timeout policy from its first packet only
 		iifname "$device" ct timeout set "tunnel" accept
+		oifname "$device" ct state established ct expiration <= 10s tcp flags & (syn | ack) == syn drop
 		oifname "$device" ct state established,related accept
 $public_forward
 		oifname "$device" drop

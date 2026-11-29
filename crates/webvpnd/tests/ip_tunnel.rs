@@ -73,6 +73,8 @@ const UDP_SINK: u16 = 7002;
 const TCP_LISTENER: u16 = 7003;
 const UDP_SILENT: u16 = 7004;
 const TCP_SILENT: u16 = 7005;
+/// Where the test listens in the peer's network namespace, and resets the connection it accepts.
+const TCP_RESETTING: u16 = 7006;
 
 const ICMP: u8 = 1;
 const TCP: u8 = 6;
@@ -146,6 +148,24 @@ async fn tracked_life(state: &str, selected: &[&str]) -> u32 {
     .await
 }
 
+/// Waits until the host's connection tracking lists no TCP connection that `selected` names, in options of
+/// `conntrack -L`, and then for the ceilings to see them gone: a ceiling's count looks for connections that ended at
+/// most once a kernel tick, so one that ended in the tick of its last look still counts.
+async fn forgotten(selected: &[&str]) {
+    within(async {
+        loop {
+            let mut listed = Command::new("conntrack");
+            listed.args(["-L", "-p", "tcp"]).args(selected).stderr(Stdio::null());
+            if listed.output().await.unwrap().stdout.is_empty() {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    sleep(Duration::from_millis(50)).await;
+}
+
 /// Runs `script` with `sh` in the peer's network namespace.
 async fn on_peer(script: &str) {
     let status = Command::new("nsenter")
@@ -176,6 +196,27 @@ fn peer_socket(port: u16) -> UdpSocket {
         socket
     });
     UdpSocket::from_std(made.join().unwrap()).unwrap()
+}
+
+/// A TCP socket in the peer's network namespace, bound to `port`, which a socket closed there before may have held.
+fn peer_tcp(port: u16) -> tokio::net::TcpSocket {
+    let made = in_peer(move || {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind((Ipv4Addr::UNSPECIFIED, port).into()).unwrap();
+        socket
+    });
+    made.join().unwrap()
+}
+
+/// Closes `stream` with a reset, as a server that closes with a linger of 0 does.
+fn close_with_reset(stream: std::net::TcpStream) {
+    let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+    let size = std::mem::size_of::<libc::linger>() as libc::socklen_t;
+    let option = (&linger as *const libc::linger).cast();
+    // SAFETY: `stream` is an open socket, and `option` points to a linger of `size` bytes.
+    let set = unsafe { libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, option, size) };
+    assert_eq!(set, 0, "SO_LINGER is set");
 }
 
 /// Waits for a thread [`in_peer`] started.
@@ -650,6 +691,71 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
          attempt, and only the refused attempts are counted"
     );
 
+    // A connection the peer resets stays tracked as closed for nft's 10 s, which no ceiling counts. The listener stays,
+    // so that the connection's ports opened again would be answered if their SYN passed.
+    let silent = ["--orig-src", &them.to_string(), "--dport", &TCP_SILENT.to_string()];
+    forgotten(&silent).await;
+    let listener = in_peer(|| std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, TCP_RESETTING)).unwrap());
+    let listener = listener.join().unwrap();
+    let resetting = std::thread::spawn(move || {
+        close_with_reset(listener.accept().unwrap().0);
+        listener
+    });
+    let to_resetting = |(sequence, ack): (u32, u32), flags: u8| {
+        whole(them, PEER, TCP, &tcp_acking((them, 43000), (PEER, TCP_RESETTING), (sequence, ack), flags))
+    };
+    second.send(&to_resetting((5000, 0), 0x02)).await;
+    let answer = |p: &Packet| from_peer(p, TCP) && p.ports() == (TCP_RESETTING, 43000) && p.payload[13] == 0x12;
+    let syn_ack = second.expect("SYN and ACK", answer).await;
+    let theirs = u32::from_be_bytes(syn_ack.payload[4..8].try_into().unwrap());
+    second.send(&to_resetting((5001, theirs + 1), 0x10)).await;
+    let _listening = joined(resetting).await;
+    let reset = |p: &Packet| from_peer(p, TCP) && p.ports() == (TCP_RESETTING, 43000) && p.payload[13] & 0x04 != 0;
+    second.expect("the peer's reset", reset).await;
+    tracked_life("CLOSE", &["--orig-src", &them.to_string(), "--sport", "43000"]).await;
+    let silent_before = reached_silent().await;
+    let ports = 43100..43100 + FLOWS_PER_ADDRESS;
+    for port in ports.clone() {
+        second.send(&opening(port, 4000, 0x02)).await;
+    }
+    within(async {
+        while reached_silent().await < silent_before + u64::from(FLOWS_PER_ADDRESS) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let before = counted("flows_over_ceiling").await;
+    second.send(&to_resetting((6000, 0), 0x02)).await;
+    second.send(&opening(ports.end, 4000, 0x02)).await;
+    second.quiet("a connection the peer reset, opened again on its ports at a full ceiling").await;
+    assert_eq!(counted("flows_over_ceiling").await, before + 1, "the ceiling is full, and counts a new opening");
+    for port in ports {
+        second.send(&opening(port, 4001, 0x04)).await;
+    }
+    forgotten(&silent).await;
+    println!(
+        "ok 23: a connection the peer reset, opened again on its ports at a full ceiling while the host still \
+         tracks it, gets no answer"
+    );
+
+    // A SYN sent again after a lost answer meets the entry of an answered opening, which the host keeps nft's 60 s,
+    // and passes. The peer answers with SYN cookies, so it keeps no state, and does not send its answer again itself.
+    on_peer("echo 2 >/proc/sys/net/ipv4/tcp_syncookies").await;
+    let to_listener = |(sequence, ack): (u32, u32), flags: u8| {
+        whole(them, PEER, TCP, &tcp_acking((them, 43300), (PEER, TCP_LISTENER), (sequence, ack), flags))
+    };
+    let answer = |p: &Packet| from_peer(p, TCP) && p.ports() == (TCP_LISTENER, 43300) && p.payload[13] == 0x12;
+    second.send(&to_listener((7000, 0), 0x02)).await;
+    second.expect("SYN and ACK", answer).await;
+    second.send(&to_listener((7000, 0), 0x02)).await;
+    let syn_ack = second.expect("SYN and ACK to the SYN sent again", answer).await;
+    let theirs = u32::from_be_bytes(syn_ack.payload[4..8].try_into().unwrap());
+    second.send(&to_listener((7001, theirs + 1), 0x10)).await;
+    tracked_life("ESTABLISHED", &["--orig-src", &them.to_string(), "--sport", "43300"]).await;
+    second.send(&to_listener((7001, theirs + 1), 0x04)).await;
+    on_peer("echo 1 >/proc/sys/net/ipv4/tcp_syncookies").await;
+    println!("ok 24: a SYN sent again after its answer was lost gets an answer, and the connection opens");
+
     let sent_from = [me, them, held];
     let mut fresh = loop {
         let tunnel = session.tunnel().await;
@@ -661,7 +767,7 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     let address = fresh.address;
     // The peer fills the count of connections to the address's public ports, from as many source ports, and the
     // tunnel's own still pass. The reverse runs on the second tunnel, held open since check 7 left its address with no
-    // connection.
+    // connection, which checks 21, 23 and 24 leave closed.
     let before = (counted("flows_over_ceiling").await, counted("inbound_over_ceiling").await);
     let peers: Vec<_> = (0..=FLOWS_PER_ADDRESS).map(|_| peer_socket(0)).collect();
     for peer in &peers[..usize::from(FLOWS_PER_ADDRESS)] {
@@ -728,7 +834,8 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
 }
 
 /// The checks of the tunnels' public ports. Every tunnel address is held, so each is known: the tunnels at
-/// 13.0.0.3 and .4 took few connections to their public ports before, and stay far under that ceiling.
+/// 13.0.0.3 and .4 took few connections to their public ports before, and stay far under that ceiling, and the one at
+/// .2 took none.
 async fn public_ports(session: &mut Session) {
     let mut tunnels = Vec::new();
     for _ in 0..POOL.len() {
@@ -738,6 +845,7 @@ async fn public_ports(session: &mut Session) {
         tunnels.iter_mut().find(|held| held.as_ref().is_some_and(|tunnel| tunnel.address == address)).unwrap().take()
     };
     let (mut one, mut next, mut last) = (take(POOL[1]).unwrap(), take(POOL[2]).unwrap(), take(POOL[4]).unwrap());
+    let mut unused = take(POOL[0]).unwrap();
     let rest: Vec<_> = tunnels.into_iter().flatten().collect();
     assert_eq!((one.first_port, next.first_port, last.first_port), (30008, 30016, 30032));
     let me = one.address;
@@ -815,9 +923,45 @@ async fn public_ports(session: &mut Session) {
          from it then leaves on it, and the peer's answer to it reaches that tunnel"
     );
 
+    // A connection to a public port that the tunnel resets stays tracked as closed for nft's 10 s, which no ceiling
+    // counts.
+    let (address, public) = (unused.address, unused.first_port);
+    let socket = peer_tcp(0);
+    let from = socket.local_addr().unwrap().port();
+    let connecting = tokio::spawn(socket.connect((OUTSIDE, public).into()));
+    let opening = |p: &Packet| from_peer(p, TCP) && p.ports() == (from, public) && p.payload[13] & 0x12 == 0x02;
+    let syn = unused.expect("a SYN to a public port", opening).await;
+    let sequence = u32::from_be_bytes(syn.payload[4..8].try_into().unwrap());
+    let from_tunnel = |(sequence, ack): (u32, u32), flags: u8| {
+        whole(address, PEER, TCP, &tcp_acking((address, public), (PEER, from), (sequence, ack), flags))
+    };
+    unused.send(&from_tunnel((8000, sequence + 1), 0x12)).await;
+    let reset_peer = within(connecting).await.unwrap().expect("the peer's connection opens on the tunnel's answer");
+    unused.expect("the peer's ACK", |p| from_peer(p, TCP) && p.ports() == (from, public) && p.payload[13] & 0x10 != 0)
+        .await;
+    unused.send(&from_tunnel((8001, 0), 0x04)).await;
+    tracked_life("CLOSE", &["--reply-src", &address.to_string(), "--reply-port-src", &public.to_string()]).await;
+    drop(reset_peer);
+    // the count of the public ports sees the closed connection gone at its next look, a kernel tick on (see forgotten)
+    sleep(Duration::from_millis(50)).await;
+    let peers: Vec<_> = (0..=FLOWS_PER_ADDRESS).map(|_| peer_socket(0)).collect();
+    for peer in &peers[..usize::from(FLOWS_PER_ADDRESS)] {
+        to_public_port(&mut unused, peer).await;
+    }
+    let before = counted("inbound_over_ceiling").await;
+    let reopening = tokio::spawn(peer_tcp(from).connect((OUTSIDE, public).into()));
+    within(peers[usize::from(FLOWS_PER_ADDRESS)].send_to(b"in", (OUTSIDE, public))).await.unwrap();
+    unused.quiet("a connection the tunnel reset, opened again on its ports at a full ceiling").await;
+    reopening.abort();
+    assert_eq!(counted("inbound_over_ceiling").await, before + 1, "the ceiling is full, and counts a new datagram");
+    println!(
+        "ok 25: a connection to a public port that the tunnel reset, opened again on its ports at a full ceiling while \
+         the host still tracks it, does not reach the tunnel"
+    );
+
     // held open until here, so that its end reaches no check that waits for quiet
     drop(stream);
-    for tunnel in [one, next, last].into_iter().chain(rest) {
+    for tunnel in [one, next, last, unused].into_iter().chain(rest) {
         session.close(tunnel).await;
     }
 }
