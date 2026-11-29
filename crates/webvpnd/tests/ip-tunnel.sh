@@ -48,16 +48,21 @@ fi
 
 peer=
 relay=
+relay_2=
 captures=
-# What the host held when a check failed: the relay's log and counters, the connections the kernel tracks, the rules
+# What the host held when a check failed: the relays' logs and counters, the connections the kernel tracks, the rules
 # with their counters, the neighbours and the peer's sockets.
 evidence() {
 	echo "--- the relay's log"
 	cat "$work/relay.log" 2>/dev/null || true
-	echo "--- the relay's counters"
-	# the sleep keeps the request's side open: the relay drops a connection whose client closed its half
-	{ printf 'GET /metrics HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n' && sleep 1; } |
-		socat - TCP:127.0.0.1:8080 2>&1 | grep '^webvpn_' || true
+	echo "--- the second relay's log"
+	cat "$work/relay-2.log" 2>/dev/null || true
+	for port in 8080 8081; do
+		echo "--- the counters of the relay on HTTP port $port"
+		# the sleep keeps the request's side open: the relay drops a connection whose client closed its half
+		{ printf 'GET /metrics HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n' && sleep 1; } |
+			socat - TCP:127.0.0.1:$port 2>&1 | grep '^webvpn_' || true
+	done
 	echo "--- the connections the host tracks"
 	conntrack -L 2>&1 || true
 	echo "--- the host's rules"
@@ -74,11 +79,14 @@ finish() {
 	[ -z "$captures" ] || kill $captures 2>/dev/null || true
 	[ -z "$captures" ] || wait $captures 2>/dev/null || true
 	[ -z "$relay" ] || kill "$relay" 2>/dev/null || true
-	sh "$setup" down || status=1
-	if ip link show dev webvpn0 >/dev/null 2>&1 || nft list table inet webvpn_webvpn0 >/dev/null 2>&1; then
-		echo "the setup's down left something behind" >&2
-		status=1
-	fi
+	[ -z "$relay_2" ] || kill "$relay_2" 2>/dev/null || true
+	for device in webvpn0 webvpn1; do
+		WEBVPN_IP_DEVICE=$device sh "$setup" down || status=1
+		if ip link show dev $device >/dev/null 2>&1 || nft list table inet webvpn_$device >/dev/null 2>&1; then
+			echo "the setup's down left something behind" >&2
+			status=1
+		fi
+	done
 	[ -z "$peer" ] || kill "$peer" 2>/dev/null || true
 	exit "$status"
 }
@@ -175,7 +183,8 @@ echo "ok: a pool whose ceilings pass half of the connection table is refused"
 # The refusal names what helps: every tunnel address holds a block, so fewer public ports change nothing, and with none
 # the same pool and ceiling are taken. No relay runs yet, so down is safe.
 grep -q "or no public ports" "$work/refused" || { cat "$work/refused" >&2; exit 1; }
-WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=$((max / 10)) sh "$setup" up
+WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=$((max / 10)) WEBVPN_OWN_ADDRESSES=11.0.0.1 \
+	sh "$setup" up
 sh "$setup" down
 echo "ok: the same pool and ceiling with no public ports are taken"
 
@@ -242,8 +251,13 @@ if ! ip link show dev webvpn0 | grep -q ' qlen 4096$'; then
 fi
 echo "ok: the device queues 4096 packets toward the relay"
 
+# A second setup for a second relay on the same host, as during a rollout: another device, pool and range of public
+# ports, the same own address. Its five tunnel addresses hold 8 public ports each, 13.0.0.10 from 31000 on.
+WEBVPN_IP_DEVICE=webvpn1 WEBVPN_IP_POOL=13.0.0.8/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=8 \
+	WEBVPN_IP_PORTS=31000-31039 WEBVPN_OWN_ADDRESSES=11.0.0.1 sh "$setup" up
+
 if [ -n "${WEBVPN_TEST_CAPTURE:-}" ]; then
-	for at in host:webvpn0 host:out0 host:out1 peer:peer0 peer:peer1; do
+	for at in host:webvpn0 host:webvpn1 host:out0 host:out1 peer:peer0 peer:peer1; do
 		device=${at#*:}
 		log=$work/$device.capture
 		if [ "${at%:*}" = peer ]; then
@@ -281,18 +295,26 @@ for pool in 13.0.0.8/29 13.0.0.0/28; do
 done
 echo "ok: a relay given another pool than the device's does not start"
 
-# The test's one session holds all five tunnel addresses at once.
+# The test's one session holds all five tunnel addresses at once. Each relay is given the other's public ports, and
+# the second its own carrier and HTTP ports.
 env -i RUST_LOG=error WEBVPN_ADDRESS=127.0.0.1 WEBVPN_IP_DEVICE=webvpn0 WEBVPN_IP_POOL=13.0.0.0/29 \
-	WEBVPN_IP_PORTS=30000-30039 WEBVPN_OWN_ADDRESSES=11.0.0.1 WEBVPN_ALLOW_PRIVATE_TARGETS=true \
-	WEBVPN_MAX_TUNNELS_PER_SESSION=5 "$@" "$work/run/webvpnd" >"$work/relay.log" 2>&1 &
+	WEBVPN_IP_PORTS=30000-30039 WEBVPN_IP_OTHER_PORTS=31000-31039 WEBVPN_OWN_ADDRESSES=11.0.0.1 \
+	WEBVPN_ALLOW_PRIVATE_TARGETS=true WEBVPN_MAX_TUNNELS_PER_SESSION=5 "$@" "$work/run/webvpnd" \
+	>"$work/relay.log" 2>&1 &
 relay=$!
+env -i RUST_LOG=error WEBVPN_ADDRESS=127.0.0.1 WEBVPN_WEBTRANSPORT_PORT=4434 WEBVPN_WEBSOCKET_PORT=8444 \
+	WEBVPN_HTTP_PORT=8081 WEBVPN_IP_DEVICE=webvpn1 WEBVPN_IP_POOL=13.0.0.8/29 WEBVPN_IP_PORTS=31000-31039 \
+	WEBVPN_IP_OTHER_PORTS=30000-30039 WEBVPN_OWN_ADDRESSES=11.0.0.1 "$@" "$work/run/webvpnd" >"$work/relay-2.log" 2>&1 &
+relay_2=$!
 
-tries=0
-until socat -u OPEN:/dev/null TCP:127.0.0.1:8080 2>/dev/null; do
-	tries=$((tries + 1))
-	[ "$tries" -lt 50 ] || { echo "webvpnd did not start" >&2; exit 1; }
-	kill -0 "$relay" 2>/dev/null || { echo "webvpnd stopped" >&2; exit 1; }
-	sleep 0.1
+for port in 8080 8081; do
+	tries=0
+	until socat -u OPEN:/dev/null TCP:127.0.0.1:$port 2>/dev/null; do
+		tries=$((tries + 1))
+		[ "$tries" -lt 50 ] || { echo "webvpnd did not start" >&2; exit 1; }
+		kill -0 "$relay" 2>/dev/null && kill -0 "$relay_2" 2>/dev/null || { echo "webvpnd stopped" >&2; exit 1; }
+		sleep 0.1
+	done
 done
 
 WEBVPN_TEST_PEER_NETNS=/proc/$peer/ns/net WEBVPN_TEST_SINK=$work/sink "$WEBVPN_TEST_BINARY" --ignored --nocapture \

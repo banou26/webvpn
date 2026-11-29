@@ -10,6 +10,10 @@
 //! opens, and apart from those, 8 to its public ports. The relay's public address is 11.0.0.1, and its public ports are
 //! 30000 to 30039 in blocks of 8: 13.0.0.2 holds 30000 to 30007, up to 13.0.0.6, which holds 30032 to 30039.
 //!
+//! A second relay runs on the same host, as two relays run there during a rollout, with a second device and setup of
+//! its own: the pool 13.0.0.8/29, the public ports 31000 to 31039, and the same public address. Each relay is given the
+//! other's public ports.
+//!
 //! This test is the peer's UDP port 7001 itself, from a socket it makes in the peer's namespace, and answers each
 //! datagram there with the source address it came from. socat's forking responder left a datagram that closely
 //! followed another without an answer, about once in a hundred.
@@ -25,7 +29,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout, Instant};
-use webvpn_proto::{features, ip, ClientPacket, ErrorCode, Hello, RelayPacket};
+use webvpn_proto::{features, ip, ClientPacket, ErrorCode, Hello, RelayPacket, UdpPacket};
 use webvpn_server::webtransport::wtransport;
 use webvpn_server::webtransport::wtransport::tls::{Sha256Digest, Sha256DigestFmt};
 use webvpn_server::webtransport::wtransport::{Connection, Endpoint, RecvStream, SendStream};
@@ -37,6 +41,7 @@ const QUIET: Duration = Duration::from_millis(1500);
 const LOCALHOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const HTTP_PORT: u16 = 8080;
 const WEBTRANSPORT_PORT: u16 = 4433;
+const WEBSOCKET_PORT: u16 = 8443;
 
 const PEER: Ipv4Addr = Ipv4Addr::new(11, 0, 0, 2);
 /// The relay host's address as the peer sees it, which tunnels' packets are translated to.
@@ -69,6 +74,26 @@ const PUBLIC_PORTS: (u16, u16) = (30000, 30039);
 const PORTS_PER_TUNNEL: u16 = 8;
 /// Where the setup takes a port for a tunnel's TCP or UDP source port that is not one of its public ports.
 const PRIVATE_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
+/// The second relay's pool and public ports.
+const POOL_2: [Ipv4Addr; 5] = [
+    Ipv4Addr::new(13, 0, 0, 10),
+    Ipv4Addr::new(13, 0, 0, 11),
+    Ipv4Addr::new(13, 0, 0, 12),
+    Ipv4Addr::new(13, 0, 0, 13),
+    Ipv4Addr::new(13, 0, 0, 14),
+];
+const PUBLIC_PORTS_2: (u16, u16) = (31000, 31039);
+
+/// A relay tests/ip-tunnel.sh starts: the ports of its HTTP listener and of its WebTransport carrier, and its pool.
+#[derive(Clone, Copy)]
+struct Relay {
+    http: u16,
+    webtransport: u16,
+    pool: [Ipv4Addr; 5],
+}
+
+const RELAY: Relay = Relay { http: HTTP_PORT, webtransport: WEBTRANSPORT_PORT, pool: POOL };
+const RELAY_2: Relay = Relay { http: 8081, webtransport: 4434, pool: POOL_2 };
 
 const UDP_WHO: u16 = 7001;
 const UDP_SINK: u16 = 7002;
@@ -90,9 +115,9 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is set by tests/ip-tunnel.sh"))
 }
 
-/// `GET path` on the relay's HTTP listener: the body.
-async fn http(path: &str) -> String {
-    let mut stream = within(TcpStream::connect((LOCALHOST, HTTP_PORT))).await.unwrap();
+/// `GET path` on the HTTP listener on `port`: the body.
+async fn http(port: u16, path: &str) -> String {
+    let mut stream = within(TcpStream::connect((LOCALHOST, port))).await.unwrap();
     let request = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
     within(stream.write_all(request.as_bytes())).await.unwrap();
     let mut answer = String::new();
@@ -100,12 +125,22 @@ async fn http(path: &str) -> String {
     answer.split_once("\r\n\r\n").expect("a whole answer").1.to_owned()
 }
 
-/// The relay's count of tunnel packets dropped for `reason`.
-async fn dropped(reason: &str) -> u64 {
-    let line = format!("webvpn_ip_dropped_total{{reason=\"{reason}\"}} ");
-    let metrics = http("/metrics").await;
+/// The value of the series `series`, labels included, among the first relay's metrics.
+async fn metric(series: &str) -> u64 {
+    let line = format!("{series} ");
+    let metrics = http(HTTP_PORT, "/metrics").await;
     let count = metrics.lines().find_map(|text| text.strip_prefix(line.as_str()));
     count.unwrap_or_else(|| panic!("no {line:?} in the metrics")).parse().unwrap()
+}
+
+/// The relay's count of tunnel packets dropped for `reason`.
+async fn dropped(reason: &str) -> u64 {
+    metric(&format!("webvpn_ip_dropped_total{{reason=\"{reason}\"}}")).await
+}
+
+/// The bytes the relay metered `direction`, `up` or `down`, of tunnels and sockets together.
+async fn metered(direction: &str) -> u64 {
+    metric(&format!("webvpn_bandwidth_bytes_total{{direction=\"{direction}\"}}")).await
 }
 
 /// The packets the setup's counter `name` counted.
@@ -232,10 +267,11 @@ async fn joined<T>(thread: std::thread::JoinHandle<T>) -> T {
     thread.join().unwrap()
 }
 
-/// The public ports the relay gives a tunnel at `address`: its first port and how many.
+/// The public ports a relay gives a tunnel at `address`, of either pool: its first port and how many.
 fn block(address: Ipv4Addr) -> (u16, u16) {
-    let k = u16::from(address.octets()[3]) - 2;
-    (PUBLIC_PORTS.0 + k * PORTS_PER_TUNNEL, PORTS_PER_TUNNEL)
+    let (pool, first) = if POOL_2.contains(&address) { (POOL_2, PUBLIC_PORTS_2.0) } else { (POOL, PUBLIC_PORTS.0) };
+    let k = pool.iter().position(|&held| held == address).expect("an address of a pool") as u16;
+    (first + k * PORTS_PER_TUNNEL, PORTS_PER_TUNNEL)
 }
 
 /// Sends a datagram from `peer` to the tunnel's first public port, and waits for it on the tunnel.
@@ -244,6 +280,91 @@ async fn to_public_port(tunnel: &mut Tunnel, peer: &UdpSocket) {
     within(peer.send_to(b"in", (OUTSIDE, public))).await.unwrap();
     let arrived = |p: &Packet| from_peer(p, UDP) && p.target == address && p.ports() == (from, public);
     tunnel.expect("a datagram to a public port under its ceiling", arrived).await;
+}
+
+/// From `from` to the public ports of `to` at the host's own address: a datagram from the port `udp.0` to `udp.1` and
+/// its answer, then a TCP connection from `tcp.0` to `tcp.1` with data both ways, which `from` then resets. `to` sees
+/// each come from the own address, from the same port when it is one of `from`'s public ports and from a port of
+/// [`PRIVATE_PORTS`] when not, and `from` sees the answers come from `to`'s ports. Gives the bytes of the packets sent,
+/// each of which arrives once.
+async fn reach(from: &mut Tunnel, to: &mut Tunnel, udp: (u16, u16), tcp: (u16, u16)) -> usize {
+    let (source, target) = (from.address, to.address);
+    let block = from.first_port..from.first_port + PORTS_PER_TUNNEL;
+    let seen_from = |port: u16, seen: u16| {
+        if block.contains(&port) { seen == port } else { PRIVATE_PORTS.contains(&seen) }
+    };
+    let to_target = |p: &Packet, protocol: u8, port: u16| {
+        p.source == OUTSIDE && p.target == target && p.protocol == protocol && p.whole() && p.ports().1 == port
+    };
+    let back = |p: &Packet, protocol: u8, ports: (u16, u16)| {
+        p.source == OUTSIDE && p.target == source && p.protocol == protocol && p.whole() && p.ports() == ports
+    };
+
+    let datagram = udp_packet((source, udp.0), (OUTSIDE, udp.1), b"over");
+    from.send(&datagram).await;
+    let arrived = to.expect("a datagram from another tunnel", |p| to_target(p, UDP, udp.1)).await;
+    let seen = arrived.ports().0;
+    assert!(seen_from(udp.0, seen) && arrived.payload[8..] == *b"over", "from {udp:?}: {arrived:?}");
+    let answer = udp_packet((target, udp.1), (OUTSIDE, seen), b"back");
+    to.send(&answer).await;
+    let answered = from.expect("the answer to it", |p| back(p, UDP, (udp.1, udp.0))).await;
+    assert_eq!(&answered.payload[8..], b"back");
+
+    let segment = |(address, port): (Ipv4Addr, u16), to: u16, numbers: (u32, u32), flags: u8, data: &[u8]| {
+        whole(address, OUTSIDE, TCP, &tcp_carrying((address, port), (OUTSIDE, to), numbers, flags, data))
+    };
+    let syn = segment((source, tcp.0), tcp.1, (9000, 0), 0x02, b"");
+    from.send(&syn).await;
+    let opening = to.expect("a SYN from another tunnel", |p| to_target(p, TCP, tcp.1) && p.payload[13] == 0x02).await;
+    let seen = opening.ports().0;
+    assert!(seen_from(tcp.0, seen), "from {tcp:?}: {opening:?}");
+    let syn_ack = segment((target, tcp.1), seen, (3000, 9001), 0x12, b"");
+    to.send(&syn_ack).await;
+    from.expect("its SYN and ACK", |p| back(p, TCP, (tcp.1, tcp.0)) && p.payload[13] == 0x12).await;
+    let ping = segment((source, tcp.0), tcp.1, (9001, 3001), 0x18, b"ping");
+    from.send(&ping).await;
+    let data = to.expect("the sender's data", |p| to_target(p, TCP, tcp.1) && !tcp_data(p).is_empty()).await;
+    assert_eq!((data.ports().0, tcp_data(&data)), (seen, &b"ping"[..]));
+    let pong = segment((target, tcp.1), seen, (3001, 9005), 0x18, b"pong");
+    to.send(&pong).await;
+    let data = from.expect("the receiver's data", |p| back(p, TCP, (tcp.1, tcp.0)) && !tcp_data(p).is_empty()).await;
+    assert_eq!(tcp_data(&data), b"pong");
+    let reset = segment((source, tcp.0), tcp.1, (9005, 0), 0x04, b"");
+    from.send(&reset).await;
+    to.expect("the sender's reset", |p| to_target(p, TCP, tcp.1) && p.payload[13] & 0x04 != 0).await;
+    [datagram, answer, syn, syn_ack, ping, pong, reset].iter().map(Vec::len).sum()
+}
+
+/// Asks `session`'s relay for a TCP connection to the public port `port` of `tunnel` at the host's own address, plays
+/// the tunnel's end of it, and carries bytes both ways on it. The tunnel sees it come from the own address. Gives the
+/// socket, left open, and its stream.
+async fn connect_to_tunnel(session: &mut Session, tunnel: &mut Tunnel, port: u16) -> (u32, (SendStream, RecvStream)) {
+    let (address, remote) = (tunnel.address, SocketAddr::from((OUTSIDE, port)));
+    let id = session.next_id;
+    session.next_id += 1;
+    session.send(ClientPacket::TcpConnect { id, remote }).await;
+    let opening = |p: &Packet| p.source == OUTSIDE && p.protocol == TCP && p.ports().1 == port && p.payload[13] == 0x02;
+    let syn = tunnel.expect("the host's SYN", opening).await;
+    let (from, sequence) = (syn.ports().0, u32::from_be_bytes(syn.payload[4..8].try_into().unwrap()));
+    let segment = |numbers: (u32, u32), flags: u8, data: &[u8]| {
+        whole(address, OUTSIDE, TCP, &tcp_carrying((address, port), (OUTSIDE, from), numbers, flags, data))
+    };
+    tunnel.send(&segment((5000, sequence + 1), 0x12, b"")).await;
+    let opened = session.next().await;
+    let RelayPacket::Socket { id: answered, socket, remote: told, .. } = opened else { panic!("{opened:?}") };
+    assert_eq!((answered, told), (id, Some(remote)));
+    let (mut send, mut recv) = session.socket_stream(socket).await;
+    within(send.write_all(b"to the tunnel")).await.unwrap();
+    let on_it = |p: &Packet| p.source == OUTSIDE && p.target == address && p.ports() == (from, port);
+    let data = tunnel.expect("the client's bytes", |p| on_it(p) && !tcp_data(p).is_empty()).await;
+    assert_eq!(tcp_data(&data), b"to the tunnel");
+    tunnel.send(&segment((5001, sequence + 14), 0x18, b"from the tunnel")).await;
+    let mut back = [0; 15];
+    within(recv.read_exact(&mut back)).await.unwrap();
+    assert_eq!(&back, b"from the tunnel");
+    // the host's acknowledgment, after which nothing of this connection is on its way to the tunnel
+    tunnel.expect("the host's acknowledgment", |p| on_it(p) && p.payload[8..12] == 5016u32.to_be_bytes()).await;
+    (socket, (send, recv))
 }
 
 /// Answers each datagram on the peer's [`UDP_WHO`] with the source address it came from.
@@ -257,8 +378,9 @@ fn answer_who() {
     });
 }
 
-/// A session with the relay, over WebTransport on its self-signed certificate.
+/// A session with a relay, over WebTransport on its self-signed certificate.
 struct Session {
+    relay: Relay,
     connection: Connection,
     control: SendStream,
     replies: RecvStream,
@@ -267,17 +389,17 @@ struct Session {
 }
 
 impl Session {
-    async fn open() -> Self {
-        let hash = Sha256Digest::from_str_fmt(&http("/cert-hash").await, Sha256DigestFmt::BytesArray).unwrap();
+    async fn open(relay: Relay) -> Self {
+        let hash = Sha256Digest::from_str_fmt(&http(relay.http, "/cert-hash").await, Sha256DigestFmt::BytesArray);
         let config = wtransport::ClientConfig::builder()
             .with_bind_address((LOCALHOST, 0).into())
-            .with_server_certificate_hashes([hash])
+            .with_server_certificate_hashes([hash.unwrap()])
             .build();
         let endpoint = Endpoint::client(config).unwrap();
-        let url = format!("https://127.0.0.1:{WEBTRANSPORT_PORT}/");
+        let url = format!("https://127.0.0.1:{}/", relay.webtransport);
         let connection = within(endpoint.connect(url)).await.unwrap();
         let (control, replies) = within(connection.accept_bi()).await.unwrap();
-        let mut session = Self { connection, control, replies, buf: Vec::new(), next_id: 1 };
+        let mut session = Self { relay, connection, control, replies, buf: Vec::new(), next_id: 1 };
         let RelayPacket::Hello(hello) = session.next().await else { panic!("the relay did not start with its hello") };
         assert_eq!(hello.features & features::IP, features::IP, "the relay offers IP tunnels");
         session.send(ClientPacket::Hello(Hello::new(0, "ip tunnel test"))).await;
@@ -314,7 +436,7 @@ impl Session {
         };
         assert_eq!((answered, mtu, ipv6), (id, 1500, None));
         let address = ipv4.expect("an IPv4 address");
-        assert!(POOL.contains(&address), "{address} is not one of the pool's");
+        assert!(self.relay.pool.contains(&address), "{address} is not one of the pool's");
         let public = (ports > 0).then_some(OUTSIDE);
         assert_eq!((public_ipv4, first_port, ports), (public, block(address).0, block(address).1), "{address}");
         let (send, mut recv) = within(self.connection.accept_bi()).await.unwrap();
@@ -335,6 +457,30 @@ impl Session {
             }
         });
         Tunnel { socket, address, first_port, send, packets }
+    }
+
+    /// The stream the relay opened for the socket `socket`, past the socket's number it starts with.
+    async fn socket_stream(&mut self, socket: u32) -> (SendStream, RecvStream) {
+        let (send, mut recv) = within(self.connection.accept_bi()).await.unwrap();
+        let mut named = [0; 4];
+        within(recv.read_exact(&mut named)).await.unwrap();
+        assert_eq!(u32::from_be_bytes(named), socket);
+        (send, recv)
+    }
+
+    /// Sends `request`, made with the next id, and gives the relay's answer to it, which must be the next packet on the
+    /// control stream.
+    async fn ask(&mut self, request: impl FnOnce(u32) -> ClientPacket) -> RelayPacket {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send(request(id)).await;
+        let answer = self.next().await;
+        let answered = match answer {
+            RelayPacket::Ok { id } | RelayPacket::Error { id, .. } | RelayPacket::Socket { id, .. } => id,
+            _ => panic!("{answer:?} answers no request"),
+        };
+        assert_eq!(answered, id, "{answer:?}");
+        answer
     }
 
     async fn close(&mut self, tunnel: Tunnel) {
@@ -502,7 +648,18 @@ fn tcp(source: (Ipv4Addr, u16), target: (Ipv4Addr, u16), sequence: u32, flags: u
 }
 
 /// A TCP segment with its sequence and acknowledgment numbers.
-fn tcp_acking(source: (Ipv4Addr, u16), target: (Ipv4Addr, u16), (sequence, ack): (u32, u32), flags: u8) -> Vec<u8> {
+fn tcp_acking(source: (Ipv4Addr, u16), target: (Ipv4Addr, u16), numbers: (u32, u32), flags: u8) -> Vec<u8> {
+    tcp_carrying(source, target, numbers, flags, &[])
+}
+
+/// A TCP segment with its sequence and acknowledgment numbers, and `data`.
+fn tcp_carrying(
+    source: (Ipv4Addr, u16),
+    target: (Ipv4Addr, u16),
+    (sequence, ack): (u32, u32),
+    flags: u8,
+    data: &[u8],
+) -> Vec<u8> {
     let mut segment = Vec::new();
     segment.extend_from_slice(&source.1.to_be_bytes());
     segment.extend_from_slice(&target.1.to_be_bytes());
@@ -511,9 +668,15 @@ fn tcp_acking(source: (Ipv4Addr, u16), target: (Ipv4Addr, u16), (sequence, ack):
     segment.extend_from_slice(&[5 << 4, flags]);
     segment.extend_from_slice(&64240u16.to_be_bytes());
     segment.extend_from_slice(&[0, 0, 0, 0]);
+    segment.extend_from_slice(data);
     let sum = checksum(&[&pseudo(source.0, target.0, TCP, segment.len()), &segment]);
     segment[16..18].copy_from_slice(&sum.to_be_bytes());
     segment
+}
+
+/// The data a TCP segment carries, past its header and options.
+fn tcp_data(packet: &Packet) -> &[u8] {
+    &packet.payload[usize::from(packet.payload[12] >> 4) * 4..]
 }
 
 fn udp_packet(source: (Ipv4Addr, u16), target: (Ipv4Addr, u16), data: &[u8]) -> Vec<u8> {
@@ -528,7 +691,7 @@ fn from_peer(packet: &Packet, protocol: u8) -> bool {
 #[ignore = "needs the network tests/ip-tunnel.sh builds"]
 async fn tunnels_reach_a_real_network_and_take_only_answers() {
     answer_who();
-    let mut session = Session::open().await;
+    let mut session = Session::open(RELAY).await;
     let mut first = session.tunnel().await;
     let me = first.address;
 
@@ -811,6 +974,7 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     session.close(fresh).await;
 
     public_ports(&mut session).await;
+    own_address(&mut session).await;
 
     let mut last = session.tunnel().await;
     let address = last.address;
@@ -897,12 +1061,19 @@ async fn public_ports(session: &mut Session) {
     assert_eq!(dropped("unasked").await, before, "the host's rules drop them before the relay");
     println!("ok 16: a port past the range reaches no tunnel, and a public port is reached only by the host's address");
 
-    let before = dropped("refused").await;
-    one.send(&udp_packet((me, 40016), (OUTSIDE, 30016), b"own")).await;
-    one.send(&udp_packet((me, 40017), (OUTSIDE_2, 30016), b"host")).await;
-    next.quiet("a datagram from another tunnel to its public port").await;
-    assert_eq!(dropped("refused").await, before + 1, "the relay drops the one to its own address");
-    println!("ok 17: a tunnel does not reach another tunnel's public port");
+    // from the last tunnel, and not `one`, whose address still holds the ceiling of connections it opened in check 11
+    let before = (dropped("refused").await, metered("up").await, metered("down").await);
+    let kept = last.first_port + 2;
+    let sent = reach(&mut last, &mut next, (40017, 30017), (kept, 30018)).await;
+    let (up, down) = (metered("up").await, metered("down").await);
+    assert_eq!((up, down), (before.1 + sent as u64, before.2 + sent as u64), "each packet is metered once each way");
+    last.send(&udp_packet((last.address, 40017), (OUTSIDE_2, 30016), b"host")).await;
+    next.quiet("a datagram from another tunnel to its public port at the host's other address").await;
+    assert_eq!(dropped("refused").await, before.0);
+    println!(
+        "ok 17: a tunnel reaches another tunnel's public port at the host's own address, UDP and TCP both ways, seen \
+         from that address and metered once each way, and not at the host's other address"
+    );
 
     // `next` sends from a port of the last tunnel's block, and not `one`, whose address still holds the ceiling of
     // connections it opened in check 11
@@ -1004,6 +1175,155 @@ async fn public_ports(session: &mut Session) {
     // held open until here, so that its end reaches no check that waits for quiet
     drop(stream);
     for tunnel in [one, next, last, unused].into_iter().chain(rest) {
+        session.close(tunnel).await;
+    }
+}
+
+/// What the setup's ceilings dropped: connections of the tunnels' own, then connections to their public ports.
+async fn ceilings() -> (u64, u64) {
+    (counted("flows_over_ceiling").await, counted("inbound_over_ceiling").await)
+}
+
+/// Sends a datagram from `from`'s port `port` to a public port of `to` at the host's own address, a connection of its
+/// own toward both ceilings, and checks whether it arrives.
+async fn counted_toward(from: &mut Tunnel, to: &mut Tunnel, port: u16, arrives: bool) {
+    let target = to.first_port + port % PORTS_PER_TUNNEL;
+    from.send(&udp_packet((from.address, port), (OUTSIDE, target), b"counted")).await;
+    if arrives {
+        let arrived = |p: &Packet| p.source == OUTSIDE && p.protocol == UDP && p.ports().1 == target;
+        to.expect("a datagram from another tunnel under both ceilings", arrived).await;
+    } else {
+        to.quiet("a datagram from another tunnel past a ceiling").await;
+    }
+}
+
+/// The checks of the tunnels' public ports at the host's own address, from the host, from the first relay's other
+/// tunnels and from the second relay's. Every tunnel address of the first relay is held again, and the host forgets
+/// their connections first, so that each ceiling counts from nothing.
+async fn own_address(session: &mut Session) {
+    let mut tunnels = Vec::new();
+    for _ in 0..POOL.len() {
+        tunnels.push(session.tunnel().await);
+    }
+    tunnels.sort_by_key(|tunnel| tunnel.address);
+    let Ok([mut a, mut b, mut c, mut d, mut e]) = <[Tunnel; 5]>::try_from(tunnels) else { panic!("five tunnels") };
+    for side in ["--orig-src", "--reply-src"] {
+        for address in POOL {
+            within(Command::new("conntrack").args(["-D", side, &address.to_string()]).output()).await.unwrap();
+        }
+    }
+    // the ceilings see them gone at their next look (see forgotten)
+    sleep(Duration::from_millis(50)).await;
+
+    // held open to the end: one of the connections b's public ports take in check 32
+    let (ports_of_b, ports_of_c) = (b.first_port, c.first_port);
+    let (connected, connected_stream) = connect_to_tunnel(session, &mut b, ports_of_b).await;
+    println!(
+        "ok 29: a client's TCP connection to the host's own address on a tunnel's public port reaches the tunnel, from \
+         that address, and carries bytes both ways"
+    );
+
+    let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+    let bound = session.ask(|id| ClientPacket::UdpBind { id, local: any }).await;
+    let RelayPacket::Socket { socket: udp, local: udp_local, .. } = bound else { panic!("{bound:?}") };
+    let (mut upload, mut download) = session.socket_stream(udp).await;
+    let public = SocketAddr::from((OUTSIDE, ports_of_b + 1));
+    let refused = session.ask(|id| ClientPacket::UdpConnect { id, socket: udp, remote: public }).await;
+    assert!(matches!(refused, RelayPacket::Error { code: ErrorCode::REFUSED, .. }), "{refused:?}");
+    let up = metered("up").await;
+    let mut frames = udp.to_be_bytes().to_vec();
+    for remote in [public, SocketAddr::from((PEER, UDP_WHO))] {
+        UdpPacket { socket: udp, remote: Some(remote), data: b"who" }.encode_framed(&mut frames);
+    }
+    within(upload.write_all(&frames)).await.unwrap();
+    // the relay sends a socket's datagrams in order, so the first was handled once the peer answers the second
+    let mut length = [0; 4];
+    within(download.read_exact(&mut length)).await.unwrap();
+    let mut frame = vec![0; u32::from_be_bytes(length) as usize];
+    within(download.read_exact(&mut frame)).await.unwrap();
+    assert_eq!(UdpPacket::decode(&frame).unwrap().remote, Some(SocketAddr::from((PEER, UDP_WHO))));
+    b.quiet("a client's datagram to a public port at the host's own address").await;
+    assert_eq!(metered("up").await, up + 3, "the relay sent the datagram to the peer only");
+    println!(
+        "ok 30: a client's UDP socket is refused a connection to a tunnel's public port at the host's own address, and \
+         its datagram there is dropped"
+    );
+
+    let listening = session.ask(|id| ClientPacket::TcpListen { id, local: any }).await;
+    let RelayPacket::Socket { socket: listener, local: listened, .. } = listening else { panic!("{listening:?}") };
+    let before = dropped("refused").await;
+    let ports = [WEBTRANSPORT_PORT, WEBSOCKET_PORT, HTTP_PORT, listened.port(), udp_local.port()];
+    for port in ports {
+        c.send(&whole(c.address, OUTSIDE, TCP, &tcp((c.address, 40031), (OUTSIDE, port), 1000, 0x02))).await;
+        c.send(&udp_packet((c.address, 40031), (OUTSIDE, port), b"host")).await;
+    }
+    c.quiet("an answer from the host").await;
+    assert_eq!(dropped("refused").await, before + 2 * ports.len() as u64, "the relay drops each");
+    let received = timeout(Duration::from_millis(10), download.read_u8()).await;
+    assert!(received.is_err(), "the client's UDP socket received a datagram from a tunnel");
+    // the listener accepted nothing: the answer to its close is the next packet on the control stream
+    let unlistened = session.ask(|id| ClientPacket::TcpUnlisten { id, socket: listener }).await;
+    let closed = session.ask(|id| ClientPacket::UdpClose { id, socket: udp }).await;
+    assert!(matches!((&unlistened, &closed), (RelayPacket::Ok { .. }, RelayPacket::Ok { .. })), "{unlistened:?}");
+    drop((upload, download));
+    println!(
+        "ok 31: a tunnel's SYN and datagram to the host's own address on the relay's carrier and HTTP ports, and on \
+         the ports of a client's listener and UDP socket, are dropped and counted, and nothing answers or arrives"
+    );
+
+    // b's public ports hold the client's connection: a and d fill their count, and the next, from a, is dropped and
+    // counted there. a's own count then fills with connections to e's, and its next is dropped and counted there.
+    let before = ceilings().await;
+    for port in 44000..44004 {
+        counted_toward(&mut a, &mut b, port, true).await;
+    }
+    for port in 44010..44013 {
+        counted_toward(&mut d, &mut b, port, true).await;
+    }
+    counted_toward(&mut a, &mut b, 44004, false).await;
+    assert_eq!(ceilings().await, (before.0, before.1 + 1), "the count of the receiver's public ports drops it");
+    for port in 44005..44009 {
+        counted_toward(&mut a, &mut e, port, true).await;
+    }
+    counted_toward(&mut a, &mut e, 44009, false).await;
+    assert_eq!(ceilings().await, (before.0 + 1, before.1 + 1), "the sender's own count drops it");
+    println!(
+        "ok 32: connections from other tunnels and from the host fill the count of a tunnel's public ports, \
+         connections to other tunnels fill the sender's own, and the next of either is dropped and counted"
+    );
+
+    let mut other = Session::open(RELAY_2).await;
+    let mut y = other.tunnel().await;
+    // c's ceilings are free: the relay passed none of its packets of check 31
+    let ports_of_y = y.first_port;
+    reach(&mut c, &mut y, (45000, ports_of_y), (ports_of_c + 1, ports_of_y + 1)).await;
+    reach(&mut y, &mut c, (ports_of_y + 2, ports_of_c + 2), (45001, ports_of_c + 3)).await;
+    let (at_c, at_y) = (c.address, y.address);
+    c.send(&udp_packet((at_c, 45002), (at_y, 5000), b"private")).await;
+    c.send(&whole(at_c, at_y, TCP, &tcp((at_c, 45003), (at_y, 5001), 1000, 0x02))).await;
+    y.send(&udp_packet((at_y, 45002), (at_c, 5000), b"private")).await;
+    y.send(&whole(at_y, at_c, TCP, &tcp((at_y, 45003), (at_c, 5001), 1000, 0x02))).await;
+    y.quiet("a packet from a tunnel of the other relay to the tunnel's own address").await;
+    c.quiet("a packet from a tunnel of the other relay to the tunnel's own address").await;
+    println!(
+        "ok 33: a tunnel of each of two relays of one host reaches a public port of the other's tunnel at the host's \
+         own address, UDP and TCP both ways, and not that tunnel's own address"
+    );
+
+    let (theirs, theirs_stream) = connect_to_tunnel(&mut other, &mut c, ports_of_c + 4).await;
+    let (ours, ours_stream) = connect_to_tunnel(session, &mut y, ports_of_y + 3).await;
+    println!(
+        "ok 34: a client of each of two relays of one host reaches a tunnel of the other through a TCP connection to \
+         the host's own address on the tunnel's public port"
+    );
+
+    for socket in [connected, ours] {
+        assert!(matches!(session.ask(|id| ClientPacket::TcpClose { id, socket }).await, RelayPacket::Ok { .. }));
+    }
+    assert!(matches!(other.ask(|id| ClientPacket::TcpClose { id, socket: theirs }).await, RelayPacket::Ok { .. }));
+    drop((connected_stream, ours_stream, theirs_stream));
+    other.close(y).await;
+    for tunnel in [a, b, c, d, e] {
         session.close(tunnel).await;
     }
 }
