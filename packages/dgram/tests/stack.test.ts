@@ -1,6 +1,7 @@
 import type { Socket } from 'node:dgram'
 
-import { describe, expect, it } from 'vite-plus/test'
+import { ErrorCode } from '@webvpn/client'
+import { describe, expect, it, vi } from 'vite-plus/test'
 
 import { at, CLIENT, CLIENT_PUBLIC, FIRST_PORT, internet, SITE } from '../../client/tests/stack/internet'
 import { createDgram } from '../src'
@@ -56,6 +57,25 @@ describe('dgram on a stack over a tunnel', () => {
       expect((await echoed)[0].byteLength).toBe(size)
     }
     expect(from).toEqual([`${CLIENT_PUBLIC}:${FIRST_PORT}`, `${CLIENT_PUBLIC}:${FIRST_PORT}`])
+    socket.close()
+  })
+
+  it('takes the buffer size, broadcast and multicast TTL and loopback options, and joins no group', async () => {
+    const { client } = await internet()
+    const socket = createDgram(client).createSocket('udp4')
+    const errors: Error[] = []
+    socket.on('error', (error) => errors.push(error))
+    await new Promise<void>((resolve) => socket.bind(0, resolve))
+    socket.setRecvBufferSize(1 << 20)
+    socket.setSendBufferSize(1 << 19)
+    socket.setMulticastTTL(1)
+    socket.setMulticastLoopback(true)
+    socket.setBroadcast(true)
+    // the options are set in the order they are called, so the membership's error comes after any of theirs
+    socket.addMembership('239.1.2.3')
+    await vi.waitFor(() => expect(errors).not.toEqual([]))
+    expect(errors).toMatchObject([{ code: ErrorCode.UNSUPPORTED }])
+    expect([socket.getRecvBufferSize(), socket.getSendBufferSize()]).toEqual([1 << 20, 1 << 19])
     socket.close()
   })
 

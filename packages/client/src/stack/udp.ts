@@ -11,6 +11,12 @@ import { changes, stackError } from './engine'
 const same = (one: Address, other: Address) =>
   one.port === other.port && one.ip.byteLength === other.ip.byteLength && one.ip.every((byte, at) => byte === other.ip[at])
 
+// taken without effect, so that code which sets them on every socket goes on: a socket's buffers are fixed, and the
+// stack neither broadcasts nor multicasts. Joining a multicast group is refused.
+const WITHOUT_EFFECT = new Set<string>([
+  'sendBufferSize', 'recvBufferSize', 'broadcast', 'multicastTtlV4', 'multicastLoopV4', 'multicastLoopV6',
+])
+
 /**
  * Binds a UDP socket on `port` of the stack, or on a free private port for 0, and gives it as a session's `UdpSocket`
  * whose local address is `ip` with the port it got. Datagrams wait for the reader in the stack's receive buffer,
@@ -91,7 +97,9 @@ export const stackUdpBind = (engine: Engine, port: number, ip: Uint8Array, buffe
     disconnect: async () => { peer = undefined },
     setOption: async (option) => {
       if (done) throw engine.ended() ?? stackError(ErrorCode.UNKNOWN_SOCKET)
-      const code = option.type === 'ttl' ? calls.udp_ttl(id, option.value) : -ErrorCode.UNSUPPORTED
+      const code = option.type === 'ttl' ? calls.udp_ttl(id, option.value)
+        : WITHOUT_EFFECT.has(option.type) ? 0
+        : -ErrorCode.UNSUPPORTED
       if (code < 0) throw stackError(-code)
     },
     closed,

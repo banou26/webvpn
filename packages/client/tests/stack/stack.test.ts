@@ -549,12 +549,29 @@ describe('UDP over a tunnel', () => {
     await socket.setOption({ type: 'ttl', value: 8 })
     await writer.write({ remote: at(SITE, 7), data: bytes('then') })
     await vi.waitFor(() => expect(datagrams).toEqual([{ ttl: 64, length: 5 }, { ttl: 8, length: 4 }]))
-    expect(await outcome(socket.setOption({ type: 'broadcast', value: true }))).toMatchObject({ code: ErrorCode.UNSUPPORTED })
     // the MTU of 1500 less the IP and UDP headers
     expect([socket.maxPayload?.(at(SITE, 7)), socket.maxPayload?.(at(SITE_V6, 7))]).toEqual([1472, 1452])
     await writer.write({ remote: at(SITE, 7), data: new Uint8Array(1473) })
     await writer.write({ remote: at(SITE, 7), data: new Uint8Array(1472) })
     await vi.waitFor(() => expect(datagrams.slice(2)).toEqual([{ ttl: 8, length: 1472 }]))
+  })
+
+  it('takes the buffer sizes, broadcast and multicast TTL and loop without effect, and joins no group', async () => {
+    const { client } = await internet()
+    const socket = await client.udpBind(ANY)
+    for (const option of [
+      { type: 'sendBufferSize', value: 1 << 20 },
+      { type: 'recvBufferSize', value: 1 << 20 },
+      { type: 'broadcast', value: true },
+      { type: 'multicastTtlV4', value: 1 },
+      { type: 'multicastLoopV4', value: true },
+      { type: 'multicastLoopV6', value: true },
+    ] as const) {
+      expect(await outcome(socket.setOption(option)), option.type).toBeUndefined()
+    }
+    const group = at('239.1.2.3', 0).ip
+    const join = socket.setOption({ type: 'addMembershipV4', group, interface: new Uint8Array(4) })
+    expect(await outcome(join)).toMatchObject({ code: ErrorCode.UNSUPPORTED })
   })
 })
 
