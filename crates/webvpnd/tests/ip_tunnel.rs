@@ -678,6 +678,11 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     to_public_port(&mut second, &peers[0]).await;
     fresh.send(&udp_packet((address, 41000 + FLOWS_PER_ADDRESS), (PEER, UDP_WHO), b"who")).await;
     within(peers[usize::from(FLOWS_PER_ADDRESS)].send_to(b"in", (OUTSIDE, fresh.first_port))).await.unwrap();
+    // sent again on a flow the host tracks, right after the refused one, it passes and is the only packet to arrive
+    within(peers[0].send_to(b"in", (OUTSIDE, fresh.first_port))).await.unwrap();
+    let again = fresh.expect("a datagram sent again to a public port at its ceiling", |_| true).await;
+    let from = peers[0].local_addr().unwrap().port();
+    assert_eq!((again.source, again.ports()), (PEER, (from, fresh.first_port)), "{again:?}");
     fresh.quiet("an answer or a datagram to a public port past its ceiling").await;
     let after = (counted("flows_over_ceiling").await, counted("inbound_over_ceiling").await);
     assert_eq!(after, (before.0 + 1, before.1 + 1), "each ceiling counts the packet it dropped");
