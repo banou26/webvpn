@@ -17,9 +17,11 @@
 # exists, with its owner. A new device name makes a second device and table beside the first. down leaves the
 # connections the kernel tracks for the pool, which no ceiling counts any more, for up to the node's timeouts, 5 days
 # for an open TCP connection: conntrack -D --orig-src ADDRESS and conntrack -D --reply-src ADDRESS clear those of a
-# tunnel address. To change a setting, run down, then up, with the relay stopped. Run down only with the relay
-# stopped: a relay whose device went away refuses every new tunnel until it restarts, even once up made the device
-# again. Set with variables:
+# tunnel address. To change a setting, run down, then up, with the relay stopped. Going back to an earlier version of
+# this script starts with down as well: an earlier version may leave the device in the interface group (see
+# WEBVPN_OWN_ADDRESSES) under rules that let other setups' tunnels reach its tunnels at every address of the host. Run
+# down only with the relay stopped: a relay whose device went away refuses every new tunnel until it restarts, even
+# once up made the device again. Set with variables:
 #
 #   WEBVPN_IP_DEVICE   the TUN device's name, as the relay is given it. Default: webvpn0
 #   WEBVPN_IP_POOL     the device's IPv4 network, as the relay is given it, such as 198.18.0.0/28. Required for up.
@@ -159,7 +161,7 @@ a lower ceiling or no public ports, or raise nf_conntrack_max"
 	# 500 lost the bursts servers send toward a busy tunnel: 124 to 1587 packets in each 16 s of downloads (measured
 	# 2026-11-28), which the relay never sees to count. Full, the queue takes about 8.5 MB of kernel memory at 1500
 	# bytes a packet, which no container's memory limit counts.
-	ip link set dev "$device" mtu "$mtu" txqueuelen 4096 group "$device_group" up
+	ip link set dev "$device" mtu "$mtu" txqueuelen 4096 up
 	# only when it is off: where it is on already, the step then needs no more than the right to change the network
 	[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || echo 1 >/proc/sys/net/ipv4/ip_forward
 
@@ -261,8 +263,8 @@ EOF
 	# connection that holds it, which then gets the node's timeout, 5 days by default, at its next packet: a table
 	# that holds the same rules stays, and its comment says which they are.
 	sum=$(printf %s "$rules" | cksum)
-	nft list table inet "$table" 2>/dev/null | grep -qF "comment \"$sum\"" && return 0
-	nft -f - <<EOF
+	if ! nft list table inet "$table" 2>/dev/null | grep -qF "comment \"$sum\""; then
+		nft -f - <<EOF
 table inet $table {}
 delete table inet $table
 table inet $table {
@@ -270,6 +272,10 @@ table inet $table {
 $rules
 }
 EOF
+	fi
+	# only once its table holds the rules for it: the rules of every setup of the host take the packets of a device of
+	# the group as a tunnel's
+	ip link set dev "$device" group "$device_group"
 }
 
 # Sets public_map, public_count, public_forward, public_prerouting and keep to the rules of WEBVPN_IP_PORTS, empty

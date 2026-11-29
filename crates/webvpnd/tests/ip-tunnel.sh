@@ -223,6 +223,21 @@ in_group() {
 	! ip link show dev webvpn0 | grep -q ' group default '
 }
 
+# An up that nft refuses, here for an own address that is no address, leaves the device out of the interface group:
+# the rules of every setup of the host would take its packets as a tunnel's.
+if WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_PORTS=30000-30039 WEBVPN_OWN_ADDRESSES=1.2.3.4.5 \
+	sh "$setup" up 2>"$work/refused"; then
+	echo "the setup took an own address that is no address" >&2
+	exit 1
+fi
+if ip link show dev webvpn0 >/dev/null 2>&1 && in_group; then
+	ip link show dev webvpn0 >&2
+	echo "an up that nft refused left the device in the interface group" >&2
+	exit 1
+fi
+sh "$setup" down
+echo "ok: an up that nft refuses leaves the device out of the interface group"
+
 # An up with another pool first: the next up takes its address away, so the relay below reads the test's pool.
 WEBVPN_IP_POOL=13.0.0.0/28 WEBVPN_IP_USER=1 WEBVPN_OWN_ADDRESSES=11.0.0.1 sh "$setup" up
 [ "$(reach_rules)" = 0 ] && ! in_group ||
@@ -256,13 +271,15 @@ WEBVPN_IP_DEVICE=webvpn0 WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_F
 echo "ok: an up with public ports and an own address loads the reach rules"
 
 # Running up again with the same values keeps the table, and with it what the ceilings count and the timeout policy of
-# the connections the kernel tracks. A table loaded again has another handle.
+# the connections the kernel tracks. A table loaded again has another handle. It puts the device back in the group.
 loaded=$(nft -a list table inet webvpn_webvpn0 | head -1)
+ip link set dev webvpn0 group default
 WEBVPN_IP_DEVICE=webvpn0 WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=8 \
 	WEBVPN_IP_PORTS=30000-30039 WEBVPN_OWN_ADDRESSES=11.0.0.1 sh "$setup" up
 [ "$(nft -a list table inet webvpn_webvpn0 | head -1)" = "$loaded" ] ||
 	{ echo "running up again with the same values loaded the table again" >&2; exit 1; }
-echo "ok: running up again with the same values keeps the table"
+in_group || { echo "running up again with the same values left the device out of the interface group" >&2; exit 1; }
+echo "ok: running up again with the same values keeps the table, and puts the device back in the interface group"
 
 # A full set lets a new connection pass uncounted, and an element whose count fell to 0 takes room until the kernel
 # frees it. The pool has 5 tunnel addresses, and each holds public ports.
