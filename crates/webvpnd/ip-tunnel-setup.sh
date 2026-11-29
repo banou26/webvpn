@@ -36,7 +36,9 @@
 #                      pools and ceilings so that together they stay under half. A TCP connection stops counting once
 #                      it closes. The kernel keeps it for the node's TIME_WAIT timeout
 #                      (nf_conntrack_tcp_timeout_time_wait, 2 minutes by default), as it keeps every closed connection
-#                      on the node. So an address that opens and closes connections fast holds more.
+#                      on the node. So an address that opens and closes connections fast holds more. The packets each
+#                      ceiling drops are counted, for all addresses together, in the table's counters flows_over_ceiling
+#                      and inbound_over_ceiling: nft list counters table inet webvpn_webvpn0, for the default device.
 #   WEBVPN_IP_PORTS    the tunnels' public ports, as the relay is given them: a range written first-last, such as
 #                      20000-29999. Unset, tunnels have none. The pool's k-th tunnel address, from 0 at the pool's
 #                      second host address, holds the ports first + k * size to first + (k + 1) * size - 1, and up
@@ -138,6 +140,9 @@ a lower ceiling or no public ports, or raise nf_conntrack_max"
 		flags dynamic
 	}
 
+	counter flows_over_ceiling {
+	}
+
 	# established: as long as the relay keeps a quiet open TCP flow (TCP_OPEN_LIFE in crates/webvpn-server/src/flow.rs),
 	# where the node's default is 5 days: a closed tunnel's connections count toward the ceilings of the next tunnel at
 	# its address. syn_sent, the time of a connection whose SYN got no answer yet, starts over at each SYN sent again.
@@ -164,7 +169,7 @@ $public_map
 		# until tunnels have IPv6 addresses. The relay sends no IPv6 packet until then, so no test reaches this rule
 		iifname "$device" meta nfproto ipv6 drop
 		iifname "$device" ip daddr @reserved drop
-		iifname "$device" ct state new add @flows { ip saddr ct count over $flows } drop
+		iifname "$device" ct state new add @flows { ip saddr ct count over $flows } counter name flows_over_ceiling drop
 		# the masquerade below translates no packet connection tracking calls invalid: it would leave with the pool's
 		# address as its source
 		iifname "$device" ct state invalid drop
@@ -262,10 +267,14 @@ pool smaller or the range larger, so that every address holds a block"
 		size $((2 * holders))
 		flags dynamic
 	}
+
+	counter inbound_over_ceiling {
+	}
 "
 	# a count of their own: anyone can open these, and in the tunnel's count they would stop its own connections
 	public_forward="
-		oifname \"$device\" ct status dnat ct state new add @inbound { ip daddr ct count over $flows } drop
+		oifname \"$device\" ct status dnat ct state new add @inbound { ip daddr ct count over $flows } \\
+			counter name inbound_over_ceiling drop
 		oifname \"$device\" ct status dnat ct state new ct timeout set \"tunnel\" accept"
 	public_prerouting="	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;

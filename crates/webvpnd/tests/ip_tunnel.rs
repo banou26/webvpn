@@ -103,6 +103,14 @@ async fn dropped(reason: &str) -> u64 {
     count.unwrap_or_else(|| panic!("no {line:?} in the metrics")).parse().unwrap()
 }
 
+/// The packets the setup's counter `name` counted.
+async fn counted(name: &str) -> u64 {
+    let listed = within(Command::new("nft").args(["list", "counter", "inet", "webvpn_webvpn0", name]).output()).await;
+    let text = String::from_utf8_lossy(&listed.unwrap().stdout).into_owned();
+    let count = text.split_whitespace().skip_while(|&word| word != "packets").nth(1);
+    count.unwrap_or_else(|| panic!("no counter {name} in the setup's table")).parse().unwrap()
+}
+
 /// The seconds the host's connection tracking still keeps the TCP connection that `selected` names, in options of
 /// `conntrack -L`, in `state`, such as `ESTABLISHED`. Waits until it is in that state.
 async fn tracked_life(state: &str, selected: &[&str]) -> u32 {
@@ -618,12 +626,15 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
         }
     }
     to_public_port(&mut second, &peers[0]).await;
+    let before = (counted("flows_over_ceiling").await, counted("inbound_over_ceiling").await);
     fresh.send(&udp_packet((address, 41000 + FLOWS_PER_ADDRESS), (PEER, UDP_WHO), b"who")).await;
     within(peers[usize::from(FLOWS_PER_ADDRESS)].send_to(b"in", (OUTSIDE, fresh.first_port))).await.unwrap();
     fresh.quiet("an answer or a datagram to a public port past its ceiling").await;
+    let after = (counted("flows_over_ceiling").await, counted("inbound_over_ceiling").await);
+    assert_eq!(after, (before.0 + 1, before.1 + 1), "each ceiling counts the packet it dropped");
     println!(
         "ok 11: an address takes {FLOWS_PER_ADDRESS} connections to its public ports and {FLOWS_PER_ADDRESS} of its \
-         own, either count full leaves the other open, and the next of either does not pass"
+         own, either count full leaves the other open, and the next of either does not pass and is counted"
     );
     session.close(second).await;
 
