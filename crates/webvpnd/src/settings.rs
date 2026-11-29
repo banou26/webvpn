@@ -235,7 +235,7 @@ impl<F: Fn(&str) -> Result<String, VarError>> Vars<F> {
         let per_tunnel = self.or(per_tunnel, 8u16)?;
         let Some(range) = self.get(name)? else { return Ok(None) };
         let Some((first, last)) = port_range(&range) else {
-            bail!("{name} does not parse: write a range of ports from 1 to 65535 as first-last, such as 20000-29999");
+            bail!("{name} does not parse: write a range of ports from 1 to 65535 as first-last, such as 20000-20103");
         };
         if per_tunnel == 0 || u32::from(per_tunnel) > u32::from(last - first) + 1 {
             bail!("{} is 0 or more than the ports of {name}", IP_TUNNEL_VARIABLES[5]);

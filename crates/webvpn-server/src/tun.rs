@@ -72,11 +72,10 @@ impl Ipv4Pool {
 ///
 /// The k-th tunnel address of the network, counting from 0 at the network's second host address (the device holds
 /// the first), holds the k-th block: the ports from `first + k * per_tunnel` to `first + (k + 1) * per_tunnel - 1`.
-/// [`TunForwarder::open`] refuses a network with more tunnel addresses than blocks, so every address holds one. The
-/// setup step maps the same blocks on the node, so a TCP or UDP packet to one of the node's own addresses on a port of
-/// a block reaches the address that holds it, on the same port. It maps no block past the last tunnel address's, so
-/// the forwarder's [`public_ports`](Forwarder::public_ports) end there, before `last` when the range holds more
-/// blocks than the network has tunnel addresses.
+/// [`TunForwarder::open`] refuses a range that does not end with the last tunnel address's block, so every address
+/// holds one and every port of the range is in an address's block. The setup step maps the same blocks on the node,
+/// so a TCP or UDP packet to one of the node's own addresses on a port of the range reaches the address that holds
+/// it, on the same port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PortBlocks {
     pub first: u16,
@@ -85,13 +84,6 @@ pub struct PortBlocks {
 }
 
 impl PortBlocks {
-    /// These blocks as the setup step maps them for `ipv4`, which has no more tunnel addresses than blocks: one for
-    /// each tunnel address, so `last` becomes the last port of the last address's block.
-    fn mapped(self, ipv4: Ipv4Pool) -> Self {
-        let last = u32::from(self.first) + (ipv4.size() - 3) * u32::from(self.per_tunnel) - 1;
-        Self { last: last as u16, ..self }
-    }
-
     /// The block of the k-th tunnel address, as its first port and how many, or `(0, 0)` when it holds none.
     fn block(&self, k: u32) -> (u16, u16) {
         let first = u64::from(self.first) + u64::from(k) * u64::from(self.per_tunnel);
@@ -166,11 +158,11 @@ struct Tunnels {
 
 impl TunForwarder {
     /// Opens the TUN device named `device`, whose network is `ipv4`, and starts reading it. With `ports`, each tunnel
-    /// is given the public ports of its address's block, and [`public_ports`](Forwarder::public_ports) are the ports
-    /// of the blocks the network's tunnel addresses hold, the ones the setup step maps.
+    /// is given the public ports of its address's block, and [`public_ports`](Forwarder::public_ports) are the range.
     ///
     /// An error says what to check: `ports` reach 49152, where a client's stack takes the ports of its own
-    /// connections, `ipv4` has more tunnel addresses than `ports` has blocks, the device does not exist, belongs to
+    /// connections, `ipv4` has more tunnel addresses than `ports` has blocks, `ports` run past the block of the last
+    /// tunnel address (the error names the port the range must end at), the device does not exist, belongs to
     /// another user or is not a TUN device, `/dev/net/tun` is missing or cannot be opened, the device's MTU is under
     /// 1280, or its IPv4 address is not the first host address of `ipv4` with its prefix length. It names the device
     /// and never an address.
@@ -198,8 +190,19 @@ impl TunForwarder {
                     ),
                 ));
             }
+            // the setup step maps no port past the last address's block, and another relay of the host is given this
+            // range as ports the host sends to tunnels
+            let end = u32::from(first) + addresses * u32::from(per_tunnel) - 1;
+            if u32::from(last) != end {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "the public ports run past the block of the pool's last tunnel address, and no rule maps \
+                         those: end the range at {end}"
+                    ),
+                ));
+            }
         }
-        let ports = ports.map(|blocks| blocks.mapped(ipv4));
         let name =
             CString::new(device).ok().filter(|name| name.as_bytes().len() < libc::IFNAMSIZ).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, format!("{device:?} is not a network device's name"))
@@ -508,16 +511,20 @@ mod tests {
     }
 
     #[test]
-    fn the_public_ports_end_with_the_block_of_the_last_tunnel_address() {
-        // a /29 holds 5 tunnel addresses, so the setup maps 5 blocks of 8, from 30000 to 30039
-        let blocks = PortBlocks { first: 30000, last: 30099, per_tunnel: 8 };
-        assert_eq!(blocks.mapped(pool("198.18.0.0/29")), PortBlocks { last: 30039, ..blocks });
-        let exact = PortBlocks { last: 30039, ..blocks };
-        assert_eq!(exact.mapped(pool("198.18.0.0/29")), exact);
-        let wide = PortBlocks { first: 20000, last: 29999, per_tunnel: 8 };
-        assert_eq!(wide.mapped(pool("198.18.0.0/28")), PortBlocks { last: 20103, ..wide });
-        let one = PortBlocks { first: 40000, last: 49151, per_tunnel: 1 };
-        assert_eq!(one.mapped(pool("198.18.0.0/30")), PortBlocks { last: 40000, ..one });
+    fn a_range_that_runs_past_the_block_of_the_last_tunnel_address_is_refused_with_its_last_port() {
+        // a /29 holds 5 tunnel addresses, so 5 blocks of 8 from 30000 end at 30039
+        for last in [30040, 30046, 30047, 30099] {
+            let blocks = Some(PortBlocks { first: 30000, last, per_tunnel: 8 });
+            let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/29"), blocks).err().unwrap().to_string();
+            assert!(error.contains("end the range at 30039"), "{last}: {error}");
+            assert!(!error.contains("198.18"), "{error}");
+        }
+        let one = Some(PortBlocks { first: 40000, last: 40001, per_tunnel: 1 });
+        let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/30"), one).err().unwrap().to_string();
+        assert!(error.contains("end the range at 40000"), "{error}");
+        let exact = Some(PortBlocks { first: 30000, last: 30039, per_tunnel: 8 });
+        let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/29"), exact).err().unwrap().to_string();
+        assert!(error.contains("does not exist"), "a range that ends with the last block is taken: {error}");
     }
 
     #[test]
@@ -533,6 +540,7 @@ mod tests {
         let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/16"), blocks).err().unwrap().to_string();
         assert!(error.contains("65533") && error.contains("1250"), "{error}");
         assert!(!error.contains("198.18"), "{error}");
+        let blocks = Some(PortBlocks { first: 20000, last: 28167, per_tunnel: 8 });
         let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/22"), blocks).err().unwrap().to_string();
         assert!(error.contains("does not exist"), "a pool the blocks cover is taken: {error}");
     }
@@ -544,7 +552,8 @@ mod tests {
             let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/28"), blocks).err().unwrap().to_string();
             assert!(error.contains("under 49152"), "{last}: {error}");
         }
-        let blocks = Some(PortBlocks { first: 40000, last: 49151, per_tunnel: 8 });
+        // the 13 tunnel addresses of a /28 hold 104 ports
+        let blocks = Some(PortBlocks { first: 49048, last: 49151, per_tunnel: 8 });
         let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/28"), blocks).err().unwrap().to_string();
         assert!(error.contains("does not exist"), "a range under 49152 is taken: {error}");
     }
