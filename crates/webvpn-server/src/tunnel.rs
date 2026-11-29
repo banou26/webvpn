@@ -11,10 +11,10 @@ use tokio::time::{timeout, Instant};
 use webvpn_proto::{ip, ClientPacket, ErrorCode, RelayPacket};
 
 use crate::flow::{Flows, MAX_FLOWS};
-use crate::hairpin::Hairpin;
 use crate::metrics::Counter;
 use crate::packet;
 use crate::policy::{Direction, Proto, Refusal, Session};
+use crate::relay::Shared;
 use crate::session::{error, SessionHandle};
 use crate::tcp::{DRAIN_FIRST_QUIET, DRAIN_QUIET};
 use crate::transport::{open_ip_bi_with_prefix, SendHalf, Transport};
@@ -54,10 +54,18 @@ pub trait Forwarder: Send + Sync + 'static {
     }
 }
 
-/// Refuses to bind a UDP socket or a listener on one of the ports the host sends to IP tunnels: the forwarder's public
-/// ports, and those of the host's other relays.
-pub(crate) fn check_bind(hairpin: &Hairpin, local: SocketAddr) -> Result<(), Refusal> {
-    if hairpin.is_public(local.port()) {
+/// The source ports the host gives a tunnel's TCP and UDP connections that do not leave from one of the tunnel's
+/// public ports, above the host's local port range (32768 to 60999 by default). The host keeps a free source port
+/// without looking at its sockets, so a tunnel that writes first to a peer from a port a socket of the host holds would
+/// take that peer's packets to it: the relay binds no client's socket here while the host has tunnels.
+pub(crate) const TRANSLATED_PORTS: RangeInclusive<u16> = 61000..=65535;
+
+/// Refuses to bind a UDP socket or a listener on one of the ports the host sends to IP tunnels, the forwarder's public
+/// ports and those of the host's other relays, and on a port of [`TRANSLATED_PORTS`] on a relay with a forwarder or
+/// told of other relays' public ports. Port 0 always passes.
+pub(crate) fn check_bind(relay: &Shared, local: SocketAddr) -> Result<(), Refusal> {
+    let tunnels = relay.config.forwarder.is_some() || !relay.config.other_public_ports.is_empty();
+    if relay.hairpin.is_public(local.port()) || (tunnels && TRANSLATED_PORTS.contains(&local.port())) {
         return Err(Refusal::new(ErrorCode::ADDRESS_IN_USE, "the port is one of the relay's IP tunnels'"));
     }
     Ok(())
@@ -727,12 +735,35 @@ mod tests {
         assert!(matches!(harness.control.next().await, Some(RelayPacket::Socket { id: 3, .. })), "any free port binds");
 
         for outside in [PUBLIC_PORTS - 1, PUBLIC_PORTS + 8] {
-            assert!(check_bind(&harness.relay.hairpin, local(outside)).is_ok(), "{outside}");
+            assert!(check_bind(&harness.relay, local(outside)).is_ok(), "{outside}");
         }
         let without = start(Config::default(), None, Auth::None, false).await;
-        assert!(check_bind(&without.relay.hairpin, local(PUBLIC_PORTS)).is_ok(), "a relay with no forwarder binds any");
+        assert!(check_bind(&without.relay, local(PUBLIC_PORTS)).is_ok(), "a relay with no forwarder binds any");
         let none = start(Config::default(), Some(TestForwarder::new(MTU, 2)), Auth::None, false).await;
-        assert!(check_bind(&none.relay.hairpin, local(PUBLIC_PORTS)).is_ok(), "so does one whose tunnels have none");
+        assert!(check_bind(&none.relay, local(PUBLIC_PORTS)).is_ok(), "so does one whose tunnels have none");
+    }
+
+    #[tokio::test]
+    async fn no_socket_is_bound_on_a_port_the_tunnels_connections_leave_from_while_the_host_has_tunnels() {
+        let local = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let others = PUBLIC_PORTS..=PUBLIC_PORTS + 7;
+        let other = Config { other_public_ports: vec![others], ..Config::default() };
+        // a forwarder whose tunnels have no public port, and a relay told only of another relay's public ports
+        for (config, forwarder) in [(Config::default(), Some(TestForwarder::new(MTU, 1))), (other, None)] {
+            let mut harness = start(config, forwarder, Auth::None, false).await;
+            let listen = ClientPacket::TcpListen { id: 1, local: local(61000) };
+            assert_eq!(code(&harness.ask(listen).await), (1, ErrorCode::ADDRESS_IN_USE));
+            let bind = ClientPacket::UdpBind { id: 2, local: local(65535) };
+            assert_eq!(code(&harness.ask(bind).await), (2, ErrorCode::ADDRESS_IN_USE));
+            // under the span, and port 0, which the system takes from its local port range
+            let bind = ClientPacket::TcpListen { id: 3, local: local(60999) };
+            assert!(matches!(harness.ask(bind).await, RelayPacket::Socket { id: 3, .. }));
+            let bind = ClientPacket::UdpBind { id: 4, local: local(0) };
+            assert!(matches!(harness.ask(bind).await, RelayPacket::Socket { id: 4, .. }));
+        }
+        let mut without = start(Config::default(), None, Auth::None, false).await;
+        let bind = ClientPacket::UdpBind { id: 1, local: local(61000) };
+        assert!(matches!(without.ask(bind).await, RelayPacket::Socket { id: 1, .. }), "a relay with no tunnels binds");
     }
 
     #[tokio::test]

@@ -38,7 +38,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
         bail!("a UDP socket's first request is not its bind");
     };
     let allowed = session.policy.check_bind(Proto::Udp, local);
-    if let Err(refusal) = allowed.and_then(|()| crate::tunnel::check_bind(&session.relay.hairpin, local)) {
+    if let Err(refusal) = allowed.and_then(|()| crate::tunnel::check_bind(&session.relay, local)) {
         session.release(socket);
         session.reply(error(id, refusal)).await;
         bail!("a UDP bind was refused");
