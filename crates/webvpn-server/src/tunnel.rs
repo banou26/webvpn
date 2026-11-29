@@ -36,7 +36,8 @@ pub trait Forwarder: Send + Sync + 'static {
     fn send(&self, packet: &[u8]);
 
     /// The ports the forwarder's network sends to tunnels, from the first to the last, when it gives tunnels public
-    /// ports. The relay binds no socket of its own there: what anyone sends to such a port reaches a tunnel.
+    /// ports. The relay binds no socket of its own there: what anyone sends to such a port reaches a tunnel. A tunnel
+    /// with public ports sends TCP and UDP from none of them but its own: the relay drops its packet from another.
     fn public_ports(&self) -> Option<RangeInclusive<u16>> {
         None
     }
@@ -188,6 +189,19 @@ async fn run<T: Transport, S: Session>(
     let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
     let (queue, mut queued) = mpsc::unbounded_channel();
     let flows = Mutex::new(Flows::new(MAX_FLOWS, end.first_port, end.ports));
+    // A tunnel with public ports sends TCP and UDP from no other tunnel's: the forwarder's network keeps a free source
+    // port toward a peer, so the peer's packets to that port would reach this tunnel and not the one that holds it.
+    let public_ports = forwarder.public_ports().filter(|_| end.ports > 0);
+    let own_ports = end.first_port..=end.first_port.saturating_add(end.ports.saturating_sub(1));
+    let foreign_port = |proto: Proto, header: &packet::Header| {
+        let Some(public_ports) = &public_ports else { return false };
+        if !matches!(proto, Proto::Tcp | Proto::Udp) {
+            return false;
+        }
+        // `packet::check` passes a TCP or UDP packet only with its ports, the source port first
+        let port = u16::from_be_bytes([header.upper[0], header.upper[1]]);
+        public_ports.contains(&port) && !own_ports.contains(&port)
+    };
 
     let mut from_forwarder = Box::pin(async {
         while let Some(packet) = end.packets.recv().await {
@@ -262,7 +276,7 @@ async fn run<T: Transport, S: Session>(
             // The relay's own addresses are never asked about (see `Session::check_egress`), and a tunnel reaches no
             // socket bound on them.
             let own = session.relay.hairpin.own_route(proto, target).is_some();
-            if own || session.policy.check_egress(proto, target).is_err() {
+            if own || foreign_port(proto, &header) || session.policy.check_egress(proto, target).is_err() {
                 metrics.count(Counter::IpDroppedRefused);
                 continue;
             }
@@ -629,6 +643,35 @@ mod tests {
         // the peer's next packet belongs to the flow it began
         assert!(harness.forwarder.deliver(0, udp_toward(0, PUBLIC_PORTS + 3)));
         assert_eq!(tunnel.next().await, udp_toward(0, PUBLIC_PORTS + 3));
+    }
+
+    #[tokio::test]
+    async fn a_packet_from_another_tunnel_s_public_port_is_dropped_as_refused() {
+        let mut harness = with_ports(Config::default()).await;
+        let mut tunnel = harness.open(1, 0).await;
+        // the second tunnel's block holds the one port the policy refuses, so that tunnel has no public port
+        let mut without = harness.open(2, 1).await;
+        assert_eq!((tunnel.public, without.public), ((Some(OWN), PUBLIC_PORTS, 4), (None, 0, 0)));
+
+        // from the second tunnel's block, in UDP and in TCP
+        for (protocol, port) in [(UDP, PUBLIC_PORTS + 4), (TCP, PUBLIC_PORTS + 7)] {
+            tunnel.send(&v4(CLIENT_V4, SITE, protocol, 0, &[], &ports_back(port))).await;
+        }
+        // from its own block, from a port past the forwarder's, and with no port
+        let own = v4(CLIENT_V4, SITE, UDP, 0, &[], &ports_back(PUBLIC_PORTS + 3));
+        let past = v4(CLIENT_V4, SITE, UDP, 0, &[], &ports_back(PUBLIC_PORTS + 8));
+        let echo = v4(CLIENT_V4, SITE, ICMP, 0, &[], &icmp(8, 1, &[]));
+        for passing in [&own, &past, &echo] {
+            tunnel.send(passing).await;
+        }
+        assert_eq!(harness.forwarder.sent(3).await, [own, past, echo]);
+        assert_eq!(harness.count(Counter::IpDroppedRefused), 2);
+
+        // a tunnel with no public port sends from any port, as before
+        let unchecked = v4(TestForwarder::addresses(1).0, SITE, UDP, 0, &[], &ports_back(PUBLIC_PORTS));
+        without.send(&unchecked).await;
+        assert_eq!(harness.forwarder.sent(4).await[3], unchecked);
+        assert_eq!(harness.count(Counter::IpDroppedRefused), 2);
     }
 
     #[tokio::test]
