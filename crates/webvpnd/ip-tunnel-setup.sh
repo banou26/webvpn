@@ -52,15 +52,11 @@
 #                      tunnels to one of the node's addresses on one of those ports goes to the address that holds it,
 #                      on the same port. Those connections count toward a ceiling of WEBVPN_IP_FLOWS_PER_ADDRESS of
 #                      their own, apart from the tunnel's own. up refuses a range that overlaps the node's local port
-#                      range: keep it clear of every port something on the node uses.
-#                      A tunnel's TCP or UDP packet leaves the node from its own source port when that is one of the
-#                      tunnel's public ports, and from any other port as a port of 49152 to 65535, the same one when it
-#                      is free there: the node would otherwise keep a free port, and pick any other for a connection
-#                      that collides with another, so that a tunnel could take another tunnel's public port toward a
-#                      peer, whose packets to that port would then reach it. The relay refuses a range that reaches
-#                      49152, where a client's stack takes the ports of its own connections, which up does not check:
-#                      the relay drops a tunnel's packet from another tunnel's public port, so a connection from a
-#                      private port in the range would time out.
+#                      range: keep it clear of every port something on the node uses. A tunnel's TCP or UDP packet from
+#                      one of its own public ports leaves the node from that port, and from any other as below. The
+#                      relay refuses a range that reaches 49152, where a client's stack takes the ports of its own
+#                      connections, which up does not check: the relay drops a tunnel's packet from another tunnel's
+#                      public port, so a connection from a private port in the range would time out.
 #   WEBVPN_IP_PORTS_PER_TUNNEL
 #                      the size of a block, as the relay is given it. Default: 8
 #   WEBVPN_OWN_ADDRESSES
@@ -72,20 +68,36 @@
 #                      client among them, reaches it too. The relay decides which of a tunnel's packets to its own
 #                      addresses it sends on, and the node turns them around: the tunnel reached sees the address
 #                      dialed, with the sender's port when that is one of the sender's public ports, and otherwise a
-#                      port of 49152 to 65535, or the port of the program's socket. A connection from a tunnel counts
+#                      port of 61000 to 65535, or the port of the program's socket. A connection from a tunnel counts
 #                      toward the sender's own ceiling, and every one toward the receiver's ceiling of connections to
 #                      its public ports. The addresses must be outside the reserved destinations, which these rules
-#                      check against the address a tunnel wrote. Nothing from a device opens a connection to the node
-#                      itself: it takes from a device only TCP that answers a connection one of its programs opened to
-#                      a public port, and maps no UDP of its programs. The device joins the interface group 1597, the
-#                      same for every setup of the host: a tunnel's connection that any table maps leaves only by a
-#                      device of that group, so keep every other device out of it. Without public ports or an IPv4
-#                      address here, up loads none of these rules, and the device leaves the group.
+#                      check against the address a tunnel wrote. An ICMP error a tunnel writes goes on as part of the
+#                      connection it quotes, to where that connection's translation leads: these rules let none into a
+#                      tunnel or to a reserved address. Nothing from a device opens a connection to the node itself: it
+#                      takes from a device only TCP that answers a connection one of its programs opened to a public
+#                      port, and maps no UDP of its programs. Once its table is loaded, the device joins the interface
+#                      group 1597, the same for every setup of the host: a tunnel's connection that any table maps
+#                      leaves only by a device of that group, so keep every other device out of it. Without public
+#                      ports or an IPv4 address here, up loads none of these rules, and the device leaves the group.
+#
+# In every setup, a tunnel's TCP or UDP source port that is not one of its public ports leaves the node as a port of
+# 61000 to 65535: the same one when it is in that span and no connection the node tracks holds it toward the same peer
+# address and port, and another port of the span otherwise. The kernel keeps a free source port without looking at the
+# node's sockets, so a tunnel that wrote first to a peer from a port a program of the node holds would take the packets
+# that peer then sends to that port, and from another tunnel's public port, that tunnel's. The span lies above the
+# node's local port range (net.ipv4.ip_local_port_range), where the node gives its own sockets their ports, and up
+# refuses a local port range that reaches 61000. Keep programs that bind a fixed port, such as a VPN between hosts, out
+# of the span as well. No public port lies there, since the relay refuses public ports from 49152 up. All the tunnels
+# of the host share the span's 4536 ports toward one peer address and port.
 #
 # up loads one nftables table of its own, named after the device, which needs a kernel with connection tracking timeout
 # policies (CONFIG_NF_CONNTRACK_TIMEOUT). The table's comment needs kernel 5.10 and nft 0.9.7 or later. It does not
 # assume it is the only firewall on the host: another table that drops forwarded packets still drops the tunnels'
-# packets, and has to let them through.
+# packets, and has to let them through. Its address translation runs at the priorities -101, in prerouting and output,
+# and 99, in postrouting, one ahead of other programs' at the usual dstnat and srcnat, so that another table's rules at
+# those priorities do not override it; it translates only its own pool's connections and its own public ports. A table
+# that runs earlier still translates first, and the forward rules then judge where its packets go. The table drops the
+# packets from the device that connection tracking does not follow, which another table may make.
 
 set -eu
 
@@ -407,8 +419,8 @@ reach_rules() {
 		type nat hook prerouting priority -101; policy accept;
 		iifgroup != $group fib daddr type local ip protocol { tcp, udp } dnat ip to th dport map @public
 		# A tunnel, of this setup or of another with these rules, reaches a public port at the own addresses only. At
-		# the host's other addresses, and at a port of the range that no block holds, its packet stays the host's, and
-		# the input chain drops it.
+		# the host's other addresses, and at a port no block holds, its packet stays the host's, and the input chain
+		# drops it.
 		iifgroup $group ip daddr { $own } ip protocol { tcp, udp } dnat ip to th dport map @public
 	}
 "
