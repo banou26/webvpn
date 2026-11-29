@@ -20,8 +20,8 @@ const STREAM_MS = 30_000
 // stops as closed by the relay. A relay that ends a tunnel on its own drops the stream, then sends the notice on the
 // control stream, behind any reply queued there. Over the WebSocket both ride one connection in order, so the notice
 // comes soon after; over WebTransport they ride two streams, and a lost packet of the control stream holds the notice
-// back until QUIC sends it again, a few round trips later and longer with each loss in a row. A relay whose task for
-// the tunnel failed drops the stream and sends no notice at all.
+// back until QUIC sends it again, a few round trips later and longer with each loss in a row. A relay of an earlier
+// release whose task for the tunnel failed drops the stream and sends no notice at all.
 const NOTICE_MS = 5000
 
 /**
@@ -34,8 +34,8 @@ const NOTICE_MS = 5000
  * so it can be transferred to a worker. The tunnel's stream is read only as `readable` is, so a reader that stops
  * makes the relay drop the newest packets, as a link would. Cancelling `readable` closes the tunnel. The tunnel stops
  * at its own `close()`, at the relay's `Closed` notice, or when the session ends: `readable` ends then, and `closed`
- * resolves with which of the three it was. When the relay's stream ends and neither its notice nor the session's end
- * follows within 5 seconds, the tunnel stops as at a notice with the code `OTHER`.
+ * resolves with which of the three it was. When `readable` reaches the end of the relay's stream and neither its
+ * notice nor the session's end follows within 5 seconds, the tunnel stops as at a notice with the code `OTHER`.
  */
 export type IpTunnel = {
   /** The tunnel's id in its session. */
