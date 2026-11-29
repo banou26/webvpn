@@ -133,6 +133,8 @@ export const stackTcpSocket = (engine: Engine, id: number, local: Address, remot
       const code = option.type === 'noDelay' ? calls.tcp_option(id, 0, +option.value)
         : option.type === 'ttl' ? calls.tcp_option(id, 1, option.value)
         : option.type === 'keepAlive' ? calls.tcp_option(id, option.enabled ? 2 : 3, option.initialDelaySeconds)
+        // taken without effect, as on a UDP socket: a socket's buffers are fixed when it is made
+        : option.type === 'sendBufferSize' || option.type === 'recvBufferSize' ? 0
         : -ErrorCode.UNSUPPORTED
       kick()
       if (code < 0) throw stackError(-code)

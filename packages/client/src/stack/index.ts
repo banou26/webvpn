@@ -64,9 +64,9 @@ export type StackOptions = {
  * tunnel has one, and a private port otherwise, which only answers reach; its local address says which. Another port
  * must be a public one on a tunnel that has some, or it rejects with `ADDRESS_NOT_AVAILABLE`. A name is looked up by
  * the resolver in `StackOptions`, through the tunnel, and a connect by name takes its first A record, or its first AAAA
- * record on a tunnel without IPv4. Each socket's buffers are fixed when it is made: a TCP socket's `sendBufferSize` and
- * `recvBufferSize` options reject with `UNSUPPORTED`, and a UDP socket takes them, and its broadcast, multicast TTL and
- * multicast loopback options, without effect, but refuses to join a multicast group with `UNSUPPORTED`. A UDP datagram
+ * record on a tunnel without IPv4. Each socket's buffers are fixed when it is made: a TCP or UDP socket takes the
+ * `sendBufferSize` and `recvBufferSize` options without effect, and a UDP socket takes its broadcast, multicast TTL
+ * and multicast loopback options the same way, but refuses to join a multicast group with `UNSUPPORTED`. A UDP datagram
  * must fit the tunnel's MTU, since the stack does not fragment: a longer one is dropped, and the socket's `maxPayload`
  * tells the longest.
  *

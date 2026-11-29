@@ -43,6 +43,25 @@ describe('net on a stack over a tunnel', () => {
     expect([socket.bytesRead, socket.bytesWritten]).toEqual([19, 19])
   })
 
+  it('takes the buffer sizes without an error', async () => {
+    const { client, site } = await internet()
+    await echo(site, 7)
+    const socket = createNet(client).connect(7, SITE)
+    await once(socket, 'connect')
+    const errors: Error[] = []
+    socket.on('error', (error) => errors.push(error))
+    // `@types/node` 25 does not describe the buffer sizes this package adds
+    const sized = socket as unknown as {
+      setSendBufferSize: (size: number) => void,
+      setRecvBufferSize: (size: number) => void,
+    }
+    sized.setSendBufferSize(1 << 20)
+    sized.setRecvBufferSize(1 << 20)
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(errors).toEqual([])
+    socket.destroy()
+  })
+
   it('fails a connect to a closed port with Node\'s ECONNREFUSED', async () => {
     const { client } = await internet()
     const socket = createNet(client).connect(81, SITE)

@@ -376,11 +376,11 @@ describe('TCP over a tunnel', () => {
     }
   })
 
-  it('answers UNSUPPORTED for the buffer sizes', async () => {
+  it('takes the buffer sizes without effect', async () => {
     const { client, site } = await internet()
     const { socket } = await connect(client, site)
-    expect(await outcome(socket.setOption({ type: 'sendBufferSize', value: 1 }))).toMatchObject({ code: ErrorCode.UNSUPPORTED })
-    expect(await outcome(socket.setOption({ type: 'recvBufferSize', value: 1 }))).toMatchObject({ code: ErrorCode.UNSUPPORTED })
+    expect(await outcome(socket.setOption({ type: 'sendBufferSize', value: 1 }))).toBeUndefined()
+    expect(await outcome(socket.setOption({ type: 'recvBufferSize', value: 1 }))).toBeUndefined()
   })
 })
 
