@@ -2,11 +2,12 @@ import type { Carrier, Duplex } from '../src/context'
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
-import { concat, readU32, u32, WebVpnError } from '../src/context'
+import { concat, noop, readU32, u32, WebVpnError } from '../src/context'
 import {
   CloseCode,
   CONTROL_STREAM,
   decodeClientPacket,
+  decodeIpFrame,
   decodeMuxFrame,
   encodeIpFrame,
   encodeMuxFrame,
@@ -18,6 +19,7 @@ import {
   MuxStreamType,
 } from '../src/protocol'
 import { openSession } from '../src/session'
+import { openStack } from '../src/stack'
 import { webSocketCarrier } from '../src/websocket'
 import { settle } from './relay'
 
@@ -304,5 +306,35 @@ describe('an IP tunnel over the WebSocket mux', () => {
     // the mux fills the WebSocket's buffer to 1 MiB for the upload, and the tunnel counts it as its own queue
     expect(socket.bufferedAmount).toBeGreaterThanOrEqual(1024 * 1024)
     expect(tunnel.send(Uint8Array.of(0x45))).toBe(false)
+  })
+
+  it('carries a stack\'s resets at its close ahead of the stream\'s end, none while the queue is full', async () => {
+    // what the tunnel's stream carried from the close on: each packet as its reset flag and the TCP port it goes to
+    const carried: string[][] = []
+    for (const buffered of [0, 300 * 1024]) {
+      const socket = new FakeSocket()
+      const { tunnel } = await tunnelled(socket)
+      const stack = await openStack(tunnel)
+      // nothing answers, so both connections stay opening
+      const opening = [80, 81].map((port) => stack.tcpConnect({ ip: Uint8Array.of(203, 0, 113, 9), port }).catch(noop))
+      await settle()
+      const from = socket.sent.length
+      socket.bufferedAmount = buffered
+      const closing = stack.close()
+      await settle()
+      const asked = socket.frames(MuxKind.DATA, CONTROL_STREAM).at(-1)!
+      const { id } = decodeClientPacket(asked.payload)!.packet as { id: number }
+      socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket({ type: 'ok', id }))
+      await closing
+      await Promise.all(opening)
+      const frames = socket.sent.slice(from).filter(({ kind, stream }) => stream === 5 && kind !== MuxKind.CREDIT)
+      carried.push(frames.map(({ kind, payload }) => {
+        if (kind !== MuxKind.DATA) return kind === MuxKind.FIN ? 'end' : `frame ${kind}`
+        const packet = decodeIpFrame(payload)!.packet
+        const port = new DataView(packet.buffer, packet.byteOffset).getUint16(22)
+        return `${packet[33]! & 0x04 ? 'reset' : 'packet'} to ${port}`
+      }))
+    }
+    expect(carried).toEqual([['reset to 80', 'reset to 81', 'end'], ['end']])
   })
 })

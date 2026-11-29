@@ -93,8 +93,9 @@ export type Stack = Pick<Session, 'tcpConnect' | 'tcpListen' | 'lookup'> & {
   /**
    * Resets every TCP connection that is open or opening, the ones closed but not ended yet among them, then closes the
    * tunnel, and so every socket. The resets go out first, so that whatever tracks the connections on the way, such as
-   * the relay's host, lets go of them at once rather than when its own timeout ends. Rejects with the relay's refusal
-   * while the session lasts.
+   * the relay's host, lets go of them at once rather than when its own timeout ends. A reset that finds the tunnel's
+   * queue toward the relay full is dropped, as `send` drops any packet then, and its connection is let go of only at
+   * that timeout. Rejects with the relay's refusal while the session lasts.
    */
   close: () => Promise<void>,
 }
