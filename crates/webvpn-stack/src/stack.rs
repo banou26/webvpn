@@ -667,6 +667,26 @@ impl Stack {
         }
     }
 
+    /// Resets every TCP connection that is open or opening, the ones let go of and those a listener has not handed
+    /// over yet, as a stack about to close does, so that whatever tracks them on the way lets go of them at once. The
+    /// next `poll` sends the resets.
+    pub fn reset_all(&mut self) {
+        for entry in self.entries.values_mut() {
+            match &mut entry.kind {
+                Kind::Tcp(tcp) => {
+                    tcp.ended_here = true;
+                    self.sockets.get_mut::<tcp::Socket>(tcp.handle).abort();
+                }
+                Kind::Listener(listener) => {
+                    for &handle in &listener.waiting {
+                        self.sockets.get_mut::<tcp::Socket>(handle).abort();
+                    }
+                }
+                Kind::Udp { .. } => {}
+            }
+        }
+    }
+
     fn orphan(&mut self, handle: SocketHandle) {
         let state = self.sockets.get::<tcp::Socket>(handle).state();
         let tcp = Tcp {

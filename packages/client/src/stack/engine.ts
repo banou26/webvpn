@@ -49,6 +49,7 @@ type Calls = {
   stack_events: () => number,
   stack_public_port: (protocol: number) => number,
   stack_release: (id: number) => void,
+  stack_reset_all: () => void,
   tcp_connect: (receive: number, send: number) => number,
   tcp_listen: (port: number, backlog: number, receive: number, send: number) => number,
   tcp_accept: (listener: number) => number,
@@ -93,6 +94,11 @@ export type Engine = {
    * for a family the tunnel does not carry. `remote` is taken as `unmapped` gives it.
    */
   maxPayload: (remote: Address) => number | undefined,
+  /**
+   * Resets every TCP connection that is open or opening and sends the resets into the tunnel now, for a close of the
+   * tunnel that comes next and ends the stack. The sockets are not woken, so they end with that close, as without it.
+   */
+  resetAll: () => void,
 }
 
 /** Promises the next change of a socket, to every waiter at once. */
@@ -156,14 +162,18 @@ export const startEngine = async (tunnel: IpTunnel, connectTimeoutMs: number): P
   crypto.getRandomValues(setup.subarray(20, 28))
   calls.stack_open(tunnel.mtu, tunnel.firstPort, tunnel.ports, connectTimeoutMs, performance.now())
 
+  const send = () => {
+    for (let length = calls.stack_output(); length; length = calls.stack_output()) {
+      tunnel.send(buffer().slice(0, length))
+    }
+  }
+
   const poll = () => {
     kicked = false
     if (ended) return
     try {
       const delay = calls.stack_poll(performance.now())
-      for (let length = calls.stack_output(); length; length = calls.stack_output()) {
-        tunnel.send(buffer().slice(0, length))
-      }
+      send()
       const view = new DataView(calls.memory.buffer, at, calls.stack_events() * 4)
       const changed = Array.from({ length: view.byteLength / 4 }, (_, index) => view.getUint32(index * 4))
       clearTimeout(timer)
@@ -227,6 +237,16 @@ export const startEngine = async (tunnel: IpTunnel, connectTimeoutMs: number): P
     maxPayload: (remote) => {
       const v4 = unmapped(remote).ip.byteLength === 4
       return (v4 ? tunnel.ipv4 : tunnel.ipv6) ? tunnel.mtu - (v4 ? 28 : 48) : undefined
+    },
+    resetAll: () => {
+      if (ended) return
+      try {
+        calls.stack_reset_all()
+        calls.stack_poll(performance.now())
+        send()
+      } catch {
+        // a trap ended the stack and closed the tunnel already
+      }
     },
   }
 }

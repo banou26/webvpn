@@ -129,6 +129,11 @@ pub extern "C" fn stack_release(id: u32) {
 }
 
 #[no_mangle]
+pub extern "C" fn stack_reset_all() {
+    with((), |stack, _| stack.reset_all());
+}
+
+#[no_mangle]
 pub extern "C" fn tcp_connect(receive: u32, send: u32) -> i32 {
     with(code(ErrorCode::OTHER), |stack, buffer| {
         let Some((remote, _)) = read_address(buffer) else { return code(ErrorCode::OTHER) };

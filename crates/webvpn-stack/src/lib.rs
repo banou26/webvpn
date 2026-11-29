@@ -17,6 +17,7 @@
 //! - `stack_events() -> count`: the ids of the sockets that changed, as big-endian `u32`s in the buffer.
 //! - `stack_public_port(protocol) -> port`: a free public port, 0 for none; protocol 0 is TCP and 1 is UDP.
 //! - `stack_release(id)`: lets go of a socket or a listener, as [`Stack::release`] does.
+//! - `stack_reset_all()`: resets every TCP connection that is open or opening, as [`Stack::reset_all`] does.
 //! - `tcp_connect(receive, send) -> id`, to the address in the buffer, with buffers of those sizes in bytes.
 //! - `tcp_listen(port, backlog, receive, send) -> id` and `tcp_accept(listener) -> id`, 0 for none.
 //! - `tcp_state(id)`, as [`state_number`] numbers it, and `tcp_error(id)`, an `ErrorCode` or 0.

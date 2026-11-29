@@ -823,6 +823,32 @@ describe('the tunnel ending', () => {
     expect(await outcome(socket.readable.getReader().read())).toMatchObject({ message: 'the tunnel closed' })
   })
 
+  it('close() resets the connections that are open or opening before the tunnel closes', async () => {
+    const { client, site, pipe, clientTunnel } = await internet()
+    const { socket, peer } = await connect(client, site)
+    const seen: string[] = []
+    pipe.drop = (toward, packet) => {
+      if (toward !== 'site' || packet[9] !== 6) return false
+      const port = new DataView(packet.buffer, packet.byteOffset).getUint16(22)
+      if (packet[33]! & 0x04) seen.push(`reset to ${port}`)
+      // nothing answers a connect to port 9, which stays opening
+      return port === 9
+    }
+    const opening = outcome(client.tcpConnect(at(SITE, 9)))
+    await wait(50)
+    const close = clientTunnel.tunnel.close
+    clientTunnel.tunnel.close = () => {
+      seen.push('tunnel closed')
+      return close()
+    }
+    const read = outcome(peer.readable.getReader().read())
+    await client.close()
+    expect([seen.slice(0, -1).sort(), seen.at(-1)]).toEqual([['reset to 80', 'reset to 9'], 'tunnel closed'])
+    expect(await read).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+    expect(await opening).toMatchObject({ code: ErrorCode.OTHER, message: 'the tunnel closed' })
+    expect(await outcome(socket.readable.getReader().read())).toMatchObject({ message: 'the tunnel closed' })
+  })
+
   it('ends the stack and closes the tunnel when a call into the module throws, and calls it no more', async () => {
     const instantiate = WebAssembly.instantiate.bind(WebAssembly)
     let broken = false

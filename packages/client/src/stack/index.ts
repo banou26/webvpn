@@ -88,7 +88,12 @@ export type Stack = Pick<Session, 'tcpConnect' | 'tcpListen' | 'lookup'> & {
   udpBind: (local: Address, options?: { private?: boolean }) => Promise<UdpSocket>,
   /** Resolves once the tunnel stopped, with who stopped it. Never rejects. */
   closed: Promise<ClosedBy>,
-  /** Closes the tunnel, and so every socket. Rejects with the relay's refusal while the session lasts. */
+  /**
+   * Resets every TCP connection that is open or opening, the ones closed but not ended yet among them, then closes the
+   * tunnel, and so every socket. The resets go out first, so that whatever tracks the connections on the way, such as
+   * the relay's host, lets go of them at once rather than when its own timeout ends. Rejects with the relay's refusal
+   * while the session lasts.
+   */
   close: () => Promise<void>,
 }
 
@@ -132,7 +137,10 @@ export const openStack = async (tunnel: IpTunnel, options: StackOptions = {}): P
 
   return {
     closed: tunnel.closed,
-    close: () => tunnel.close(),
+    close: () => {
+      engine.resetAll()
+      return tunnel.close()
+    },
     tcpConnect: async (target) => {
       if (!('name' in target)) return stackConnect(engine, target, tcp)
       const v4 = Boolean(tunnel.ipv4)
