@@ -43,11 +43,12 @@ pub(crate) async fn listen<T: Transport, S: Session>(
         }
     };
     // after the listener, so the record drops before the system frees the port
-    let _on_record = session.relay.hairpin.register(Proto::Tcp, bound);
+    let on_record = session.relay.hairpin.register(Proto::Tcp, bound);
     let local = session.relay.hairpin.public_spelling(bound);
     session.reply(RelayPacket::Socket { id, socket, local, remote: None }).await;
 
     let mut unlisten = None;
+    let mut closed = None;
     let mut pending: Option<RegisterSocket> = None;
     loop {
         tokio::select! {
@@ -67,8 +68,7 @@ pub(crate) async fn listen<T: Transport, S: Session>(
                 }
                 Err(failure) => {
                     warn!(socket, "a listener stopped accepting: {failure}");
-                    session.release(socket);
-                    session.reply(RelayPacket::Closed { socket, code: Refusal::from_io(&failure).code }).await;
+                    closed = Some(Refusal::from_io(&failure).code);
                     break;
                 }
             },
@@ -78,9 +78,15 @@ pub(crate) async fn listen<T: Transport, S: Session>(
             },
         }
     }
+    // The port is free before the client is told the listener ended, so it may listen on it again at once.
+    drop(on_record);
+    drop(listener);
     session.release(socket);
     if let Some(id) = unlisten {
         session.reply(RelayPacket::Ok { id }).await;
+    }
+    if let Some(code) = closed {
+        session.reply(RelayPacket::Closed { socket, code }).await;
     }
     session.answer_left(&mut requests).await;
     Ok(())
@@ -173,6 +179,31 @@ mod tests {
         within(listening.task).await.unwrap().unwrap();
         assert_eq!(hairpin.own_route(Proto::Tcp, local).unwrap().unwrap_err().code, ErrorCode::REFUSED);
         TcpListener::bind(("127.0.0.1", local.port())).await.expect("the port is free again");
+    }
+
+    #[tokio::test]
+    async fn a_listener_s_port_and_record_are_free_once_its_unlisten_is_answered() {
+        let first = listening(local(), "127.0.0.1:0").await;
+        let wanted = port(&first.answer);
+        // The reply queue is full once the first unlisten is answered, so the task then waits to answer the second.
+        while first.session.replies.capacity() > 1 {
+            first.session.replies.try_send(RelayPacket::Draining).unwrap();
+        }
+        for id in [2, 3] {
+            first.requests.send(ClientPacket::TcpUnlisten { id, socket: LISTENER }).await.unwrap();
+        }
+        within(async {
+            while first.session.replies.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+
+        let again = listening(local(), &format!("127.0.0.1:{wanted}")).await;
+        assert_eq!(port(&again.answer), wanted);
+        let route = first.session.relay.hairpin.own_route(Proto::Tcp, SocketAddr::new(PUBLIC, wanted)).unwrap();
+        assert_eq!(route.unwrap_err().code, ErrorCode::REFUSED);
+        assert!(!first.task.is_finished(), "the first listener's task still waits on the client");
     }
 
     #[tokio::test]
