@@ -24,7 +24,7 @@ const RESOLVER_V6: Address = { ip: parseIp('2606:4700:4700::1111')!, port: 53 }
  * connection ends, a minute at most. The stack uses freed memory again but gives none back to the page until it
  * closes, so 100 sockets open at once hold about 64 MiB over WebTransport. A connect, a listen or a bind whose buffers
  * the page's memory cannot hold, with 1 MiB more for the stack's own use, rejects with `CAPACITY`, and the other
- * sockets go on.
+ * sockets go on. So does a connect or a listen whose TCP receive buffer is over 1 GiB, the largest window TCP offers.
  */
 export type StackOptions = {
   /** The DNS resolver `lookup` asks through the tunnel: 1.1.1.1 port 53, or 2606:4700:4700::1111 on a tunnel without IPv4. */

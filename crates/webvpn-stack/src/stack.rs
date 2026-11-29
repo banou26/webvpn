@@ -28,6 +28,8 @@ const UDP_MIN_SLOTS: usize = 16;
 // fail softly: a copy of each packet in and out, a place in the socket set, an event. A WebAssembly memory never
 // shrinks, so the room this probe makes and gives back stays free for them.
 const HEADROOM_BYTES: usize = 1024 * 1024;
+// the largest window TCP's scaling offers: smoltcp panics on a larger receive buffer, once it was allocated
+const MAX_TCP_RECEIVE_BYTES: usize = 1 << 30;
 const UNSEEN: (u8, usize, usize) = (u8::MAX, 0, 0);
 
 const TCP: u8 = 6;
@@ -294,6 +296,9 @@ fn headroom() -> Result<()> {
 }
 
 fn tcp_socket(buffers: Buffers) -> Result<tcp::Socket<'static>> {
+    if buffers.receive > MAX_TCP_RECEIVE_BYTES {
+        return Err(ErrorCode::CAPACITY);
+    }
     let mut socket = tcp::Socket::new(
         tcp::SocketBuffer::new(filled(buffers.receive, 0)?),
         tcp::SocketBuffer::new(filled(buffers.send, 0)?),
@@ -431,8 +436,8 @@ impl Stack {
 
     /// Connects to `remote` from a free private port. Fails with `NETWORK_UNREACHABLE` when the tunnel has no address
     /// of the remote's family, with `ADDRESS_IN_USE` when no private port is free, and with `CAPACITY` when the
-    /// memory cannot hold the buffers and 1 MiB more. Whether the connection is made shows in `tcp_state` and
-    /// `tcp_error`.
+    /// memory cannot hold the buffers and 1 MiB more, or the receive buffer is over 1 GiB. Whether the connection is
+    /// made shows in `tcp_state` and `tcp_error`.
     pub fn tcp_connect(&mut self, remote: SocketAddr, buffers: Buffers) -> Result<u32> {
         if !self.has_family(remote) {
             return Err(ErrorCode::NETWORK_UNREACHABLE);
@@ -461,7 +466,8 @@ impl Stack {
     /// `tcp_accept` at once, each on a socket of its own; one more is refused with a reset. A connection is handed
     /// over once it is established, and one the peer has not finished opening 10 seconds after its SYN is reset and
     /// gives its place back. Fails with `ADDRESS_IN_USE` when the port has a listener, with `ADDRESS_NOT_AVAILABLE`
-    /// for port 0, and with `CAPACITY` when the memory cannot hold the buffers of `backlog` sockets and 1 MiB more.
+    /// for port 0, and with `CAPACITY` when the memory cannot hold the buffers of `backlog` sockets and 1 MiB more, or
+    /// the receive buffer is over 1 GiB.
     pub fn tcp_listen(&mut self, port: u16, backlog: usize, buffers: Buffers) -> Result<u32> {
         if port == 0 {
             return Err(ErrorCode::ADDRESS_NOT_AVAILABLE);

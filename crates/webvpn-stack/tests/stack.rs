@@ -787,6 +787,17 @@ fn buffers_too_large_to_allocate_refuse_the_socket_and_the_stack_goes_on() {
 }
 
 #[test]
+fn a_tcp_receive_buffer_over_1_gib_refuses_the_socket_and_the_stack_goes_on() {
+    let mut net = Net::new();
+    let (client, site) = net.connect(80);
+    let over = Buffers { receive: (1 << 30) + 1, send: 1024 };
+    assert_eq!(net.client.tcp_connect(SocketAddr::new(SITE.into(), 81), over), Err(ErrorCode::CAPACITY));
+    assert_eq!(net.client.tcp_listen(FIRST_PORT, 1, over), Err(ErrorCode::CAPACITY));
+    let data = pattern(100_000);
+    assert_eq!(transfer(&mut net, Toward::Site, (client, site), &data, 5000), data);
+}
+
+#[test]
 fn every_change_is_told_once_as_an_event() {
     let mut net = Net::new();
     let (client, site) = net.connect(80);
