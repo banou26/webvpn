@@ -43,13 +43,14 @@
 #                      ceiling drops are counted, for all addresses together, in the table's counters flows_over_ceiling
 #                      and inbound_over_ceiling: nft list counters table inet webvpn_webvpn0, for the default device.
 #   WEBVPN_IP_PORTS    the tunnels' public ports, as the relay is given them: a range written first-last, such as
-#                      20000-29999. Unset, tunnels have none. The pool's k-th tunnel address, from 0 at the pool's
-#                      second host address, holds the ports first + k * size to first + (k + 1) * size - 1, and up
-#                      refuses, as the relay does, a pool with more tunnel addresses than blocks. A TCP or UDP packet
-#                      from outside the tunnels to one of the node's addresses on one of those ports goes to the
-#                      address that holds it, on the same port. Those connections count toward a ceiling of
-#                      WEBVPN_IP_FLOWS_PER_ADDRESS of their own, apart from the tunnel's own. up refuses a range that
-#                      overlaps the node's local port range: keep it clear of every port something on the node uses.
+#                      20000-20103 for the 13 tunnel addresses of a /28 pool. Unset, tunnels have none. The pool's k-th
+#                      tunnel address, from 0 at the pool's second host address, holds the ports first + k * size to
+#                      first + (k + 1) * size - 1, and the range ends at the last address's block, first + addresses *
+#                      size - 1: up refuses, as the relay does, any other end. A TCP or UDP packet from outside the
+#                      tunnels to one of the node's addresses on one of those ports goes to the address that holds it,
+#                      on the same port. Those connections count toward a ceiling of WEBVPN_IP_FLOWS_PER_ADDRESS of
+#                      their own, apart from the tunnel's own. up refuses a range that overlaps the node's local port
+#                      range: keep it clear of every port something on the node uses.
 #                      A tunnel's TCP or UDP packet leaves the node from its own source port when that is one of the
 #                      tunnel's public ports, and from any other port as a port of 49152 to 65535, the same one when it
 #                      is free there: the node would otherwise keep a free port, and pick any other for a connection
@@ -294,6 +295,9 @@ public_ports() {
 	[ "$blocks" -ge "$addresses" ] ||
 		fail "WEBVPN_IP_POOL holds $addresses tunnel addresses and WEBVPN_IP_PORTS only $blocks blocks: make the \
 pool smaller or the range larger, so that every address holds a block"
+	[ "$end" -eq $((first + addresses * size - 1)) ] ||
+		fail "WEBVPN_IP_PORTS runs past the block of the pool's last tunnel address, and no rule would map those \
+ports: end it at $((first + addresses * size - 1))"
 	# a datagram nobody asked for, to a socket the node bound there, would reach a tunnel
 	[ "$first" -gt "$high" ] || [ "$end" -lt "$low" ] ||
 		fail "WEBVPN_IP_PORTS overlaps the node's local port range, $low-$high: move it clear of that range"

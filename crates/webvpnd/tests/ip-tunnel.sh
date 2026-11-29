@@ -170,6 +170,17 @@ grep -q "every address holds a block" "$work/refused" || { cat "$work/refused" >
 	{ echo "the refused setup left something" >&2; exit 1; }
 echo "ok: a pool with more tunnel addresses than blocks of public ports is refused"
 
+# A range that runs past the block of the pool's last tunnel address is refused, and nothing is made: no rule would map
+# its last ports. The pool's five addresses hold 30000 to 30039.
+if WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_PORTS=30000-30047 sh "$setup" up 2>"$work/refused"; then
+	echo "the setup took a range of public ports past the last block" >&2
+	exit 1
+fi
+grep -q "end it at 30039" "$work/refused" || { cat "$work/refused" >&2; exit 1; }
+! ip link show dev webvpn0 >/dev/null 2>&1 && ! nft list table inet webvpn_webvpn0 >/dev/null 2>&1 ||
+	{ echo "the refused setup left something" >&2; exit 1; }
+echo "ok: a range of public ports past the block of the pool's last tunnel address is refused"
+
 # A pool the relay refuses, with no tunnel address, is refused, and nothing is made.
 if WEBVPN_IP_POOL=13.0.0.0/31 WEBVPN_IP_USER=1 sh "$setup" up 2>"$work/refused"; then
 	echo "the setup took a pool with no tunnel address" >&2
