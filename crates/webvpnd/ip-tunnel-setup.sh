@@ -88,8 +88,9 @@ set -eu
 
 device=${WEBVPN_IP_DEVICE:-webvpn0}
 table=webvpn_$(printf %s "$device" | tr -c 'A-Za-z0-9_' '_')
-# where a tunnel's source ports that are not its public ones go: no public port lies there (see WEBVPN_IP_PORTS)
-private_ports=49152-65535
+# where a tunnel's source ports that are not its public ones go: above the node's local port range, where the node
+# gives no socket a port, and no public port lies (see WEBVPN_IP_PORTS)
+private_ports=61000-65535
 # the interface group of the devices that tunnels reach each other through, fixed so that every setup of a host agrees
 group=1597
 
@@ -120,6 +121,13 @@ up() {
 	address=${network%.*}.$((last + 1))
 	# every address of the network but its own, the device's and the broadcast one
 	addresses=$(((1 << (32 - prefix)) - 3))
+	# through cat: dash reads a file a byte at a time, and a sysctl file gives a read past its start nothing
+	local_ports=$(cat /proc/sys/net/ipv4/ip_local_port_range)
+	low=${local_ports%%[!0-9]*}
+	high=${local_ports##*[!0-9]}
+	[ "$high" -lt "${private_ports%-*}" ] ||
+		fail "the node's local port range, $low-$high, reaches ${private_ports%-*}, where tunnels' connections take \
+their ports: end it at $((${private_ports%-*} - 1)) or lower"
 	own_addresses
 	public_ports
 	reach_rules
@@ -234,7 +242,12 @@ $reach_output
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
 $reach_postrouting
-$public_postrouting
+		# A tunnel's TCP or UDP source port that is not one of its public ports leaves as a port where no public port
+		# lies and the node gives no socket a port. The kernel keeps a free source port, without looking at the node's
+		# sockets, and picks any other for a connection that collides with another: anywhere else, a tunnel that wrote
+		# first to a peer from a port a program of the node holds, or from another tunnel's public port, would take the
+		# packets that peer sends to that port.
+		ip saddr $pool oifname != "$device" meta l4proto { tcp, udp } $keep masquerade to :$private_ports
 		ip saddr $pool oifname != "$device" masquerade
 	}
 EOF
@@ -254,10 +267,10 @@ $rules
 EOF
 }
 
-# Sets public_map, public_count, public_forward, public_prerouting and public_postrouting to the rules of
-# WEBVPN_IP_PORTS, empty when it is unset, and holders to the tunnel addresses that hold ports.
+# Sets public_map, public_count, public_forward, public_prerouting and keep to the rules of WEBVPN_IP_PORTS, empty
+# when it is unset, and holders to the tunnel addresses that hold ports.
 public_ports() {
-	public_map= public_count= public_forward= public_prerouting= public_postrouting= holders=0
+	public_map= public_count= public_forward= public_prerouting= keep= holders=0
 	range=${WEBVPN_IP_PORTS:-}
 	[ -n "$range" ] || return 0
 	size=${WEBVPN_IP_PORTS_PER_TUNNEL:-8}
@@ -277,10 +290,6 @@ public_ports() {
 	[ "$blocks" -ge "$addresses" ] ||
 		fail "WEBVPN_IP_POOL holds $addresses tunnel addresses and WEBVPN_IP_PORTS only $blocks blocks: make the \
 pool smaller or the range larger, so that every address holds a block"
-	# through cat: dash reads a file a byte at a time, and a sysctl file gives a read past its start nothing
-	local_ports=$(cat /proc/sys/net/ipv4/ip_local_port_range)
-	low=${local_ports%%[!0-9]*}
-	high=${local_ports##*[!0-9]}
 	# a datagram nobody asked for, to a socket the node bound there, would reach a tunnel
 	[ "$first" -gt "$high" ] || [ "$end" -lt "$low" ] ||
 		fail "WEBVPN_IP_PORTS overlaps the node's local port range, $low-$high: move it clear of that range"
@@ -336,12 +345,8 @@ pool smaller or the range larger, so that every address holds a block"
 		iifname != \"$device\" fib daddr type local ip protocol { tcp, udp } dnat ip to th dport map @public
 	}
 "
-	public_postrouting="
-		# A tunnel's source port that is not one of its public ports leaves as a port where no public port lies. The
-		# kernel keeps a free source port, and picks any other for a connection that collides with another: so a tunnel
-		# could take another's public port toward a peer, whose packets to that port would then reach the wrong tunnel.
-		ip saddr $pool oifname != \"$device\" meta l4proto { tcp, udp } \\
-			ip saddr . th sport != @blocks masquerade to :$private_ports"
+	# a tunnel's own public ports leave as themselves
+	keep="ip saddr . th sport != @blocks"
 }
 
 # Sets own to the IPv4 addresses of WEBVPN_OWN_ADDRESSES, the relay's own setting, as a list nft takes.

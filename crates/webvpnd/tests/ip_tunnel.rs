@@ -73,7 +73,7 @@ const POOL: [Ipv4Addr; 5] = [
 const PUBLIC_PORTS: (u16, u16) = (30000, 30039);
 const PORTS_PER_TUNNEL: u16 = 8;
 /// Where the setup takes a port for a tunnel's TCP or UDP source port that is not one of its public ports.
-const PRIVATE_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
+const PRIVATE_PORTS: std::ops::RangeInclusive<u16> = 61000..=65535;
 /// The second relay's pool and public ports.
 const POOL_2: [Ipv4Addr; 5] = [
     Ipv4Addr::new(13, 0, 0, 10),
@@ -809,7 +809,7 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
 
     let held = third.address;
     // from a port the host keeps toward the peer, so that the peer's answer to it reaches the relay
-    third.send(&udp_packet((held, 50008), (PEER, UDP_SILENT), b"earlier holder")).await;
+    third.send(&udp_packet((held, 61008), (PEER, UDP_SILENT), b"earlier holder")).await;
     sleep(Duration::from_millis(200)).await;
     session.close(third).await;
     let mut later = loop {
@@ -820,10 +820,10 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
         session.close(tunnel).await;
     };
     let before = dropped("unasked").await;
-    on_peer(&format!("printf unasked | socat -u - UDP-SENDTO:{held}:50008,sourceport={UDP_SILENT}")).await;
+    on_peer(&format!("printf unasked | socat -u - UDP-SENDTO:{held}:61008,sourceport={UDP_SILENT}")).await;
     later.quiet("a datagram straight to the address").await;
     assert_eq!(dropped("unasked").await, before, "the host's rules drop it before the relay");
-    on_peer(&format!("printf unasked | socat -u - UDP-SENDTO:{OUTSIDE}:50008,sourceport={UDP_SILENT}")).await;
+    on_peer(&format!("printf unasked | socat -u - UDP-SENDTO:{OUTSIDE}:61008,sourceport={UDP_SILENT}")).await;
     later.quiet("an answer to the earlier holder").await;
     assert_eq!(dropped("unasked").await, before + 1, "the relay drops the earlier holder's answer");
     println!(
@@ -1146,11 +1146,12 @@ async fn public_ports(session: &mut Session) {
     let peer = peer_socket(0);
     let at = (PEER, peer.local_addr().unwrap().port());
     let mut seen = [0; 16];
-    next.send(&udp_packet((next.address, 40026), at, b"private")).await;
+    // from a port of the host's local port range, which a program of the host may hold
+    next.send(&udp_packet((next.address, 50026), at, b"private")).await;
     let (_, from) = within(peer.recv_from(&mut seen)).await.unwrap();
     assert!(from.ip() == OUTSIDE && PRIVATE_PORTS.contains(&from.port()), "the peer saw {from}");
     within(peer.send_to(b"back", from)).await.unwrap();
-    next.expect("the peer's answer", |p| from_peer(p, UDP) && p.ports() == (at.1, 40026)).await;
+    next.expect("the peer's answer", |p| from_peer(p, UDP) && p.ports() == (at.1, 50026)).await;
     println!(
         "ok 26: a datagram from a port under {} that is not one of the tunnel's public ports leaves from a port of {} \
          to {}, and the peer's answer reaches the tunnel",
@@ -1159,13 +1160,13 @@ async fn public_ports(session: &mut Session) {
         PRIVATE_PORTS.end()
     );
 
-    next.send(&udp_packet((next.address, 50027), at, b"kept")).await;
+    next.send(&udp_packet((next.address, 61027), at, b"kept")).await;
     let (_, from) = within(peer.recv_from(&mut seen)).await.unwrap();
-    assert_eq!(from, SocketAddr::from((OUTSIDE, 50027)), "the port is kept");
+    assert_eq!(from, SocketAddr::from((OUTSIDE, 61027)), "the port is kept");
     println!("ok 27: a datagram from a port of {} and more leaves from that port", PRIVATE_PORTS.start());
 
-    // Four times: a port taken from all of 1024 to 65535 would be one of PRIVATE_PORTS one time in four.
-    for port in 50028..50032 {
+    // Four times: a port taken from all of 1024 to 65535 would be one of PRIVATE_PORTS one time in fourteen.
+    for port in 61028..61032 {
         next.send(&udp_packet((next.address, port), at, b"first")).await;
         let (_, first) = within(peer.recv_from(&mut seen)).await.unwrap();
         assert_eq!(first, SocketAddr::from((OUTSIDE, port)), "the first keeps the port");

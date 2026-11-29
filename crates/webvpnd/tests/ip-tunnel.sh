@@ -145,6 +145,20 @@ grep -q "overlaps the node's local port range" "$work/refused" || { cat "$work/r
 ! ip link show dev webvpn0 >/dev/null 2>&1 || { echo "the refused setup made the device" >&2; exit 1; }
 echo "ok: public ports in the local port range are refused"
 
+# A local port range that reaches 61000, where tunnels' connections take their ports, is refused also with no public
+# ports, and nothing is made. The range is a setting of this network namespace.
+local_ports=$(cat /proc/sys/net/ipv4/ip_local_port_range)
+echo "32768 61000" >/proc/sys/net/ipv4/ip_local_port_range
+if WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 sh "$setup" up 2>"$work/refused"; then
+	echo "the setup took a local port range that reaches 61000" >&2
+	exit 1
+fi
+echo "$local_ports" >/proc/sys/net/ipv4/ip_local_port_range
+grep -q "reaches 61000" "$work/refused" || { cat "$work/refused" >&2; exit 1; }
+! ip link show dev webvpn0 >/dev/null 2>&1 && ! nft list table inet webvpn_webvpn0 >/dev/null 2>&1 ||
+	{ echo "the refused setup left something" >&2; exit 1; }
+echo "ok: a local port range that reaches 61000 is refused"
+
 # A pool with more tunnel addresses than blocks of public ports is refused, and nothing is made: its five addresses
 # would need 40 ports.
 if WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_PORTS=30000-30031 sh "$setup" up 2>"$work/refused"; then
@@ -203,6 +217,12 @@ WEBVPN_IP_POOL=13.0.0.0/28 WEBVPN_IP_USER=1 WEBVPN_OWN_ADDRESSES=11.0.0.1 sh "$s
 [ "$(reach_rules)" = 0 ] && ! in_group ||
 	{ nft list table inet webvpn_webvpn0 >&2; echo "an up with no public ports loaded the reach rules" >&2; exit 1; }
 echo "ok: an up with an own address and no public ports leaves the reach rules out"
+nft list chain inet webvpn_webvpn0 postrouting | grep -q 'masquerade to :61000-65535' || {
+	nft list chain inet webvpn_webvpn0 postrouting >&2
+	echo "an up with no public ports lets tunnels keep source ports under 61000" >&2
+	exit 1
+}
+echo "ok: an up with no public ports gives tunnels' connections source ports of 61000 to 65535"
 
 # The pool is a public network, outside the setup's reserved destinations, so that only the rule that drops packets
 # from the device to the device keeps one tunnel from another (check 7). Each of the five tunnel addresses holds 8
