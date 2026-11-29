@@ -193,7 +193,8 @@ echo "ok: a pool with no tunnel address is refused"
 
 # A pool whose tunnels could take more than half of the kernel's connection table is refused, and nothing is made. Its
 # five addresses at this ceiling take half at most: the connections to their public ports, which count apart, take it
-# past.
+# past. Connection tracking may be a module that nothing loaded yet, and its size is read before any up loads it.
+conntrack -L >/dev/null 2>&1 || true
 max=$(cat /proc/sys/net/netfilter/nf_conntrack_max)
 if WEBVPN_IP_POOL=13.0.0.0/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=$((max / 10)) WEBVPN_IP_PORTS=30000-30039 \
 	sh "$setup" up 2>"$work/refused"; then
@@ -306,16 +307,29 @@ fi
 echo "ok: the device queues 4096 packets toward the relay"
 
 # A second setup for a second relay on the same host, as during a rollout: another device, pool and range of public
-# ports, the same own address. Its five tunnel addresses hold 8 public ports each, 13.0.0.10 from 31000 on.
-WEBVPN_IP_DEVICE=webvpn1 WEBVPN_IP_POOL=13.0.0.8/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=8 \
+# ports, the same own address. Its pool is a reserved network, as relays' pools usually are, so that the checks between
+# the relays show the reserved destinations keep no tunnel from another's public port. Its five tunnel addresses hold 8
+# public ports each, 198.18.0.10 from 31000 on.
+WEBVPN_IP_DEVICE=webvpn1 WEBVPN_IP_POOL=198.18.0.8/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=8 \
 	WEBVPN_IP_PORTS=31000-31039 WEBVPN_OWN_ADDRESSES=11.0.0.1 sh "$setup" up
 
 # Another firewall on the host, made after both setups, translates addresses at the usual priorities: it maps a public
 # port at the own address on to a port of the host, for packets from outside and for the host's own TCP connections,
 # and masquerades everything that leaves by out0. The setups' rules go first and decide for their pools and public
-# ports (checks 14, 26, 29 and 32).
+# ports (checks 14, 26, 29 and 32). It also takes a tunnel's datagram from port 40011 out of connection tracking, and,
+# ahead of the setups, maps a tunnel's datagram to port 7010 of any address on to the peer's sink at its private
+# address, as a container platform maps a port of the host on to a private address. The setup keeps both from leaving
+# (check 10).
 nft -f - <<'EOF'
 table ip other_firewall {
+	chain raw {
+		type filter hook prerouting priority -300; policy accept;
+		iifname "webvpn0" udp sport 40011 notrack
+	}
+	chain mapping {
+		type nat hook prerouting priority -110; policy accept;
+		iifname "webvpn0" udp dport 7010 dnat to 10.0.0.2:7002
+	}
 	chain prerouting {
 		type nat hook prerouting priority -100; policy accept;
 		ip daddr 11.0.0.1 udp dport 30010 dnat to 11.0.0.1:7012
@@ -378,7 +392,7 @@ env -i RUST_LOG=error WEBVPN_ADDRESS=127.0.0.1 WEBVPN_IP_DEVICE=webvpn0 WEBVPN_I
 	>"$work/relay.log" 2>&1 &
 relay=$!
 env -i RUST_LOG=error WEBVPN_ADDRESS=127.0.0.1 WEBVPN_WEBTRANSPORT_PORT=4434 WEBVPN_WEBSOCKET_PORT=8444 \
-	WEBVPN_HTTP_PORT=8081 WEBVPN_IP_DEVICE=webvpn1 WEBVPN_IP_POOL=13.0.0.8/29 WEBVPN_IP_PORTS=31000-31039 \
+	WEBVPN_HTTP_PORT=8081 WEBVPN_IP_DEVICE=webvpn1 WEBVPN_IP_POOL=198.18.0.8/29 WEBVPN_IP_PORTS=31000-31039 \
 	WEBVPN_IP_OTHER_PORTS=30000-30039 WEBVPN_OWN_ADDRESSES=11.0.0.1 "$@" "$work/run/webvpnd" >"$work/relay-2.log" 2>&1 &
 relay_2=$!
 

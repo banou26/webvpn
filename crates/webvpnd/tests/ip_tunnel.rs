@@ -11,8 +11,8 @@
 //! 30000 to 30039 in blocks of 8: 13.0.0.2 holds 30000 to 30007, up to 13.0.0.6, which holds 30032 to 30039.
 //!
 //! A second relay runs on the same host, as two relays run there during a rollout, with a second device and setup of
-//! its own: the pool 13.0.0.8/29, the public ports 31000 to 31039, and the same public address. Each relay is given the
-//! other's public ports.
+//! its own: the pool 198.18.0.8/29, a reserved network as relays' pools usually are, the public ports 31000 to 31039,
+//! and the same public address. Each relay is given the other's public ports.
 //!
 //! This test is the peer's UDP port 7001 itself, from a socket it makes in the peer's namespace, and answers each
 //! datagram there with the source address it came from. socat's forking responder left a datagram that closely
@@ -76,11 +76,11 @@ const PORTS_PER_TUNNEL: u16 = 8;
 const PRIVATE_PORTS: std::ops::RangeInclusive<u16> = 61000..=65535;
 /// The second relay's pool and public ports.
 const POOL_2: [Ipv4Addr; 5] = [
-    Ipv4Addr::new(13, 0, 0, 10),
-    Ipv4Addr::new(13, 0, 0, 11),
-    Ipv4Addr::new(13, 0, 0, 12),
-    Ipv4Addr::new(13, 0, 0, 13),
-    Ipv4Addr::new(13, 0, 0, 14),
+    Ipv4Addr::new(198, 18, 0, 10),
+    Ipv4Addr::new(198, 18, 0, 11),
+    Ipv4Addr::new(198, 18, 0, 12),
+    Ipv4Addr::new(198, 18, 0, 13),
+    Ipv4Addr::new(198, 18, 0, 14),
 ];
 const PUBLIC_PORTS_2: (u16, u16) = (31000, 31039);
 
@@ -836,9 +836,20 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     within(host.recv(&mut [0; 64])).await.expect("the peer is reached at its private address");
     let before = dropped("refused").await;
     later.send(&whole(held, PRIVATE, ICMP, &icmp_echo(0x1010, 1, b"private"))).await;
+    // Another firewall of tests/ip-tunnel.sh takes the first datagram out of connection tracking, so that it would
+    // leave with the tunnel's address, and maps the second, to a public address no one holds, on to the peer's sink
+    // at its private address.
+    later.send(&udp_packet((held, 40011), (PRIVATE, UDP_WHO), b"untracked")).await;
+    later.send(&udp_packet((held, 40010), (Ipv4Addr::new(11, 0, 0, 3), 7010), b"mapped")).await;
     later.quiet("an echo reply from a reserved destination").await;
     assert_eq!(dropped("refused").await, before, "the relay lets private targets through: the host's rules drop it");
-    println!("ok 10: a private destination outside the pool, which the peer answers, is not reached");
+    on_peer("nft list chain ip peer from_pool | grep -q 'counter packets 0 '").await;
+    let sink = std::fs::read(env("WEBVPN_TEST_SINK")).unwrap_or_default();
+    assert!(sink.is_empty(), "the datagram mapped to a private address reached it: {sink:?}");
+    println!(
+        "ok 10: a private destination outside the pool, which the peer answers, is not reached, also when another \
+         firewall takes the packet out of connection tracking or maps a public destination to it"
+    );
     session.close(later).await;
 
     // The second tunnel's address holds no connection since check 7, and the openings' resets leave it so.
@@ -977,9 +988,14 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     // the relay's own public address, OUTSIDE, the relay drops itself
     fresh.send(&whole(address, OUTSIDE_2, ICMP, &icmp_echo(0x1212, 1, b"host"))).await;
     fresh.send(&whole(address, OUTSIDE_2, TCP, &tcp((address, 40012), (OUTSIDE_2, HTTP_PORT), 1000, 0x02))).await;
+    // a segment of no connection the host opened: the host's TCP would answer it with a reset
+    let ack = tcp_acking((address, 40013), (OUTSIDE_2, HTTP_PORT), (1000, 1), 0x10);
+    fresh.send(&whole(address, OUTSIDE_2, TCP, &ack)).await;
     fresh.quiet("an answer from the relay's host").await;
     assert_eq!(dropped("refused").await, before, "the relay sends them on: the host's rules drop them");
-    println!("ok 12: an echo request and a TCP SYN to the host's own address get no answer");
+    println!(
+        "ok 12: an echo request, a TCP SYN and a TCP segment of no connection to the host's address get no answer"
+    );
     session.close(fresh).await;
 
     public_ports(&mut session).await;
@@ -1313,11 +1329,13 @@ async fn own_address(session: &mut Session) {
     c.send(&whole(at_c, at_y, TCP, &tcp((at_c, 45003), (at_y, 5001), 1000, 0x02))).await;
     y.send(&udp_packet((at_y, 45002), (at_c, 5000), b"private")).await;
     y.send(&whole(at_y, at_c, TCP, &tcp((at_y, 45003), (at_c, 5001), 1000, 0x02))).await;
-    y.quiet("a packet from a tunnel of the other relay to the tunnel's own address").await;
-    c.quiet("a packet from a tunnel of the other relay to the tunnel's own address").await;
+    c.send(&udp_packet((at_c, 45004), (OUTSIDE_2, ports_of_y + 4), b"other address")).await;
+    y.send(&udp_packet((at_y, 45004), (OUTSIDE_2, ports_of_c + 5), b"other address")).await;
+    let what = "a packet from a tunnel of the other relay to the tunnel's own address or to the host's other address";
+    tokio::join!(y.quiet(what), c.quiet(what));
     println!(
         "ok 33: a tunnel of each of two relays of one host reaches a public port of the other's tunnel at the host's \
-         own address, UDP and TCP both ways, and not that tunnel's own address"
+         own address, UDP and TCP both ways, and not at the host's other address, nor that tunnel's own address"
     );
 
     let (theirs, theirs_stream) = connect_to_tunnel(&mut other, &mut c, ports_of_c + 4).await;
