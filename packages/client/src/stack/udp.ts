@@ -21,7 +21,8 @@ const WITHOUT_EFFECT = new Set<string>([
  * Binds a UDP socket on `port` of the stack, or on a free private port for 0, and gives it as a session's `UdpSocket`
  * whose local address is `ip` with the port it got. Datagrams wait for the reader in the stack's receive buffer,
  * and one that finds it full is dropped; a send never waits, and one that finds the send buffer full, or that
- * `maxPayload` refuses, is dropped. An IPv4 address in its IPv6 form is taken as IPv4, to send to and to connect to.
+ * `maxPayload` refuses, is dropped. A connect to a family the tunnel does not carry rejects with `NETWORK_UNREACHABLE`,
+ * as a session's does. An IPv4 address in its IPv6 form is taken as IPv4, to send to and to connect to.
  */
 export const stackUdpBind = (engine: Engine, port: number, ip: Uint8Array, buffers: Buffers): UdpSocket => {
   const { calls, kick } = engine
@@ -95,7 +96,10 @@ export const stackUdpBind = (engine: Engine, port: number, ip: Uint8Array, buffe
     maxPayload: engine.maxPayload,
     readable,
     writable,
-    connect: async (remote) => { peer = unmapped(remote) },
+    connect: async (remote) => {
+      if (engine.maxPayload(remote) === undefined) throw stackError(ErrorCode.NETWORK_UNREACHABLE)
+      peer = unmapped(remote)
+    },
     disconnect: async () => { peer = undefined },
     setOption: async (option) => {
       if (done) throw engine.ended() ?? stackError(ErrorCode.UNKNOWN_SOCKET)

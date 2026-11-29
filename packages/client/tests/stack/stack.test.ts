@@ -702,6 +702,13 @@ describe('names over a tunnel', () => {
     expect(performance.now() - start).toBeLessThan(800)
     expect(count()).toBe(2)
   })
+
+  it('gives up with LOOKUP_FAILED at once when the tunnel does not carry the resolver\'s family', async () => {
+    const { client } = await internet({ ipv6: false, client: { resolver: at(SITE_V6, 53), lookupTimeoutMs: 2000 } })
+    const start = performance.now()
+    expect(await outcome(client.lookup(QUERY))).toMatchObject({ code: ErrorCode.LOOKUP_FAILED })
+    expect(performance.now() - start).toBeLessThan(500)
+  })
 })
 
 describe('a tunnel that loses packets', () => {

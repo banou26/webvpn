@@ -101,6 +101,17 @@ describe('dgram on a stack over a tunnel', () => {
     socket.close()
   })
 
+  it('fails a connect to a family the tunnel has not with ENETUNREACH, and stays unconnected', async () => {
+    const { client } = await internet({ ipv6: false })
+    const socket = createDgram(client).createSocket('udp6')
+    const error = new Promise<Error>((resolve) => socket.once('error', resolve))
+    socket.connect(7, '2001:db8::1')
+    const unreachable = { message: 'connect ENETUNREACH 2001:db8::1:7', errno: -101, syscall: 'connect', port: 7 }
+    expect(await error).toMatchObject({ ...unreachable, code: 'ENETUNREACH', address: '2001:db8::1' })
+    expect(() => socket.remoteAddress()).toThrow(expect.objectContaining({ code: 'ERR_SOCKET_DGRAM_NOT_CONNECTED' }))
+    socket.close()
+  })
+
   it('takes the buffer size, broadcast and multicast TTL and loopback options, and joins no group', async () => {
     const { client } = await internet()
     const socket = createDgram(client).createSocket('udp4')

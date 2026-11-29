@@ -7,13 +7,14 @@ const CODES: Partial<Record<number, keyof typeof ERRNOS>> = {
   [ErrorCode.REFUSED]: 'EACCES',
   [ErrorCode.ADDRESS_IN_USE]: 'EADDRINUSE',
   [ErrorCode.ADDRESS_NOT_AVAILABLE]: 'EADDRNOTAVAIL',
+  [ErrorCode.NETWORK_UNREACHABLE]: 'ENETUNREACH',
 }
 
 /**
  * What a bind, a connect or a send fails with, as Node 26.12.1 gives it on Linux (measured 2026-11-27): an address in
  * use, a port the system keeps for itself or a peer it refuses, an address that is not the host's, a datagram too
- * big. A send on a connected socket names no address. A send to a family the host has no route for fails with
- * ENETUNREACH (Node 24.22.3 on a Linux host with IPv4 alone, measured 2026-11-29).
+ * big. A send on a connected socket names no address. A send or a connect to a family the host has no route for fails
+ * with ENETUNREACH (Node 24.22.3 on a Linux host with IPv4 alone, measured 2026-11-29).
  */
 export const systemError = (syscall: 'bind' | 'connect' | 'send', code: keyof typeof ERRNOS, address?: string, port?: number) =>
   Object.assign(

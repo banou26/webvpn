@@ -91,7 +91,8 @@ const overTcp = async (engine: Engine, resolver: Address, query: Uint8Array, dea
  * `isPublic`, asks once more when no answer came in the first part of `timeoutMs`, and asks again over TCP when the
  * answer is truncated. The message goes with a random id, and only an answer with that id, the answer bit and the
  * same question is taken; the caller gets it back with its own id. Rejects with `LOOKUP_FAILED` when no answer came
- * within `timeoutMs`, as a relay whose resolver does not answer.
+ * within `timeoutMs`, as a relay whose resolver does not answer, and at once when the tunnel does not carry the
+ * resolver's family.
  */
 export const stackLookup = async (
   engine: Engine,
@@ -115,7 +116,9 @@ export const stackLookup = async (
   const writer = socket.writable.getWriter()
   let read = reader.read()
   try {
-    await socket.connect(resolver)
+    await socket.connect(resolver).catch(() => {
+      throw new WebVpnError(ErrorCode.LOOKUP_FAILED, 'the tunnel does not carry the resolver\'s family')
+    })
     for (const until of [start + timeoutMs * RETRY_SHARE, deadline]) {
       await writer.write({ data: sent })
       for (;;) {
