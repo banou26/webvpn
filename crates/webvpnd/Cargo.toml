@@ -10,8 +10,8 @@ keywords = ["webvpn", "webtransport", "websocket", "relay", "proxy"]
 categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
-webvpn-proto = { path = "../webvpn-proto", version = "0.2.0" }
-webvpn-server = { path = "../webvpn-server", version = "0.2.0" }
+webvpn-proto = { path = "../webvpn-proto", version = "0.2.1" }
+webvpn-server = { path = "../webvpn-server", version = "0.2.1" }
 anyhow = "1"
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio"] }
 rlimit = "0.10"
@@ -20,7 +20,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-webvpn-server = { path = "../webvpn-server", version = "0.2.0", features = ["tun"] }
+webvpn-server = { path = "../webvpn-server", version = "0.2.1", features = ["tun"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2.191"
