@@ -256,8 +256,10 @@ pub(crate) const PUBLIC_PORTS: u16 = 30000;
 /// and lets a test deliver packets to a tunnel or end it.
 pub(crate) struct TestForwarder {
     pub mtu: u16,
-    /// The public ports each tunnel is given: tunnel `index` holds this many from `PUBLIC_PORTS + index * ports` on.
+    /// The public ports each tunnel is given: tunnel `index` holds this many from `first_port + index * ports` on.
     pub ports: u16,
+    /// The first public port, `PUBLIC_PORTS` unless a test sets another.
+    pub first_port: u16,
     max_tunnels: usize,
     ends: std::sync::Mutex<Vec<mpsc::Sender<Vec<u8>>>>,
     sent: std::sync::Mutex<Vec<Vec<u8>>>,
@@ -269,6 +271,7 @@ impl TestForwarder {
         Self {
             mtu,
             ports: 0,
+            first_port: PUBLIC_PORTS,
             max_tunnels,
             ends: Default::default(),
             sent: Default::default(),
@@ -341,7 +344,7 @@ impl Forwarder for TestForwarder {
 
     fn public_ports(&self) -> Option<std::ops::RangeInclusive<u16>> {
         let count = self.max_tunnels as u16 * self.ports;
-        (count > 0).then(|| PUBLIC_PORTS..=PUBLIC_PORTS + count - 1)
+        (count > 0).then(|| self.first_port..=self.first_port + count - 1)
     }
 
     fn attach(&self) -> Result<TunnelEnd, Refusal> {
@@ -356,7 +359,7 @@ impl Forwarder for TestForwarder {
             None => ends.push(sender),
         }
         let (ipv4, ipv6) = Self::addresses(free);
-        let first_port = PUBLIC_PORTS.wrapping_add(free as u16 * self.ports);
+        let first_port = self.first_port.wrapping_add(free as u16 * self.ports);
         Ok(TunnelEnd { ipv4: Some(ipv4), ipv6: Some(ipv6), first_port, ports: self.ports, packets })
     }
 

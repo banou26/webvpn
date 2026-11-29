@@ -747,16 +747,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_client_of_the_same_relay_does_not_reach_a_tunnel_s_public_port() {
-        let mut harness = with_ports(Config::default()).await;
-        let tunnel = harness.open(1, 0).await;
-        assert_eq!(tunnel.public, (Some(OWN), PUBLIC_PORTS, 4));
-        let remote = SocketAddr::from((OWN, PUBLIC_PORTS));
-        assert_eq!(code(&harness.ask(ClientPacket::TcpConnect { id: 2, remote }).await), (2, ErrorCode::REFUSED));
+    async fn a_client_of_the_relay_reaches_a_public_port_over_tcp_through_the_host_and_not_over_udp() {
+        // The relay's own address is 127.0.0.1, and a listener of the test holds a public port there, as the host's map
+        // would take the connection on to the tunnel that holds the port.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let public = listener.local_addr().unwrap();
+        let mut forwarder = TestForwarder::new(MTU, 1);
+        (forwarder.first_port, forwarder.ports) = (public.port(), 1);
+        let config = Config { own_addresses: vec![public.ip()], ..Config::default() };
+        let mut harness = start(config, Some(forwarder), Auth::None, false).await;
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), public.port()));
+        for (id, remote) in [(1, public), (2, mapped)] {
+            let answer = harness.ask(ClientPacket::TcpConnect { id, remote }).await;
+            let RelayPacket::Socket { socket, remote: told, .. } = answer else { panic!("{remote}: {answer:?}") };
+            assert_eq!(told, Some(public));
+            let (mut accepted, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+            let stream = harness.client.next_stream().await;
+            let (mut download, mut upload) = (stream.recv, stream.send.expect("a stream both ways"));
+            let mut head = [0; 4];
+            timeout(WAIT, download.read_exact(&mut head)).await.unwrap().unwrap();
+            assert_eq!(u32::from_be_bytes(head), socket);
+            upload.write_all(b"to the tunnel").await.unwrap();
+            let mut inbound = [0; 13];
+            timeout(WAIT, accepted.read_exact(&mut inbound)).await.unwrap().unwrap();
+            accepted.write_all(b"from it").await.unwrap();
+            let mut outbound = [0; 7];
+            timeout(WAIT, download.read_exact(&mut outbound)).await.unwrap().unwrap();
+            assert_eq!((&inbound, &outbound), (b"to the tunnel", b"from it"));
+        }
         let bind = ClientPacket::UdpBind { id: 3, local: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)) };
         let RelayPacket::Socket { socket, .. } = harness.ask(bind).await else { panic!("the socket is bound") };
-        let connect = ClientPacket::UdpConnect { id: 4, socket, remote };
-        assert_eq!(code(&harness.ask(connect).await), (4, ErrorCode::REFUSED));
+        for (id, remote) in [(4, public), (5, mapped)] {
+            let connect = ClientPacket::UdpConnect { id, socket, remote };
+            assert_eq!(code(&harness.ask(connect).await), (id, ErrorCode::REFUSED));
+        }
     }
 
     #[tokio::test]

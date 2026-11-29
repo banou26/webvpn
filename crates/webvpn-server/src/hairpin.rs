@@ -1,6 +1,6 @@
 //! The relay's own addresses. A client that dials one of them means a socket another session bound on this relay,
-//! so the connection is turned to that socket's loopback address, and an address a socket reports is spelled as the
-//! public one its peer knows.
+//! so the connection is turned to that socket's loopback address, or over TCP on one of the host's public ports the IP
+//! tunnel the host sends that port to. An address a socket reports is spelled as the public one its peer knows.
 
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
@@ -45,14 +45,16 @@ pub(crate) struct Lease {
 /// Where the bytes for a destination go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Route {
-    /// The destination itself, or the loopback address of a socket bound on this relay.
+    /// The destination itself, the IPv4 spelling of an own address on a public port, or the loopback address of a
+    /// socket bound on this relay.
     pub dial: SocketAddr,
     /// Set when `dial` is a socket bound on this relay.
     pub lease: Option<Lease>,
 }
 
 // Public, so the policy would let a dial to one through, yet it reaches this host: only a port a session bound is
-// routed there, onto that socket.
+// routed there, onto that socket, and a TCP connection on one of the host's public ports, which the host sends on to
+// a tunnel.
 struct Own {
     addresses: Vec<IpAddr>,
     // each kernel address's on-link prefix, widened to its /64 when longer: the relay may hold or gain any address in it
@@ -113,13 +115,15 @@ impl Hairpin {
     }
 
     /// `None` when `target` is not one of the relay's own addresses, which leaves it to the policy. Otherwise the
-    /// route to the socket bound on that port, or a refusal when no session holds it. An address on one of the
-    /// relay's own IPv6 links that is not its own is refused too: another host there, the router included, or an
-    /// address the relay may take next.
+    /// route to the socket bound on that port; for a TCP connection to an own IPv4 address, in any spelling, on one of
+    /// the host's public ports, the route to that address itself with no lease, which the host sends on to the IP
+    /// tunnel that holds the port; or a refusal, for UDP on a public port too. An address on one of the relay's own
+    /// IPv6 links that is not its own is refused too: another host there, the router included, or an address the
+    /// relay may take next.
     pub fn own_route(&self, proto: Proto, target: SocketAddr) -> Option<Result<Route, Refusal>> {
         let own = self.own.read().unwrap();
         if is_own(target.ip(), &own.addresses) {
-            let route = self.hairpin_target(proto, target);
+            let route = self.hairpin_target(proto, target).or_else(|| self.public_target(proto, target));
             return Some(
                 route.ok_or_else(|| Refusal::new(ErrorCode::REFUSED, "no session on the relay holds that port")),
             );
@@ -136,6 +140,13 @@ impl Hairpin {
         let (ip, owner) = hairpin_route(ports.held.get(&(proto, original.port()))?, original)?;
         let lease = Lease { proto, port: original.port(), owner };
         Some(Route { dial: SocketAddr::new(ip, original.port()), lease: Some(lease) })
+    }
+
+    fn public_target(&self, proto: Proto, original: SocketAddr) -> Option<Route> {
+        // the IPv4 spelling, since another one (6to4 for one) would be routed elsewhere
+        let IpAddr::V4(ip) = unembed(original.ip()) else { return None };
+        let dial = SocketAddr::from((ip, original.port()));
+        (proto == Proto::Tcp && self.is_public(original.port())).then_some(Route { dial, lease: None })
     }
 
     /// Puts the address a session's socket is bound to on record, so a dial onto an own address at that port reaches
@@ -242,11 +253,14 @@ fn on_link(ip: Ipv6Addr, net: Ipv6Addr, length: u8) -> bool {
 }
 
 fn is_own(ip: IpAddr, own: &[IpAddr]) -> bool {
-    let unembed = |ip: IpAddr| match ip {
+    own.iter().any(|&own| unembed(own) == unembed(ip))
+}
+
+fn unembed(ip: IpAddr) -> IpAddr {
+    match ip {
         IpAddr::V6(v6) => embedded_v4(v6).map_or(ip, IpAddr::V4),
         v4 => v4,
-    };
-    own.iter().any(|&own| unembed(own) == unembed(ip))
+    }
 }
 
 // Exact-family bindings outrank cross-family ones, the newest binding wins within a tier, and a tier holding routes
@@ -388,6 +402,32 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         drop(tcp);
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41001"), REFUSED);
         drop(udp);
+    }
+
+    #[test]
+    fn a_tcp_connection_to_an_own_ipv4_address_on_a_public_port_goes_to_that_address_through_the_host() {
+        let hairpin = Hairpin::new(vec![ip("203.0.113.7"), ip("2001:db8::1")], vec![30000..=30007, 31000..=31039]);
+        for target in ["203.0.113.7:30000", "[::ffff:203.0.113.7]:30007", "[2002:cb00:7107::1]:31039"] {
+            let route = hairpin.own_route(Proto::Tcp, sa(target)).unwrap().unwrap();
+            let port = sa(target).port();
+            assert_eq!((route.dial, route.lease), (SocketAddr::from(([203, 0, 113, 7], port)), None), "{target}");
+        }
+        for (proto, target) in [
+            (Proto::Udp, "203.0.113.7:30000"),
+            (Proto::Udp, "[::ffff:203.0.113.7]:31000"),
+            (Proto::Other(47), "203.0.113.7:30000"),
+            (Proto::Tcp, "[2001:db8::1]:30000"),
+            (Proto::Tcp, "203.0.113.7:29999"),
+            (Proto::Tcp, "203.0.113.7:30008"),
+            (Proto::Tcp, "203.0.113.7:31040"),
+        ] {
+            assert_eq!(dial(&hairpin, proto, target), REFUSED, "{proto:?} {target}");
+        }
+        assert_eq!(dial(&hairpin, Proto::Tcp, "198.51.100.1:30000"), None, "not an own address");
+        // a port a session holds still leads to its socket
+        let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41001"));
+        assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41001"), Some(Ok(sa("127.0.0.1:41001"))));
+        assert_eq!(dial(&relay(&["203.0.113.7"], ""), Proto::Tcp, "203.0.113.7:30000"), REFUSED, "no public ports");
     }
 
     #[test]

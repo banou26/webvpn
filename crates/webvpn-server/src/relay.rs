@@ -40,7 +40,9 @@ pub struct Config {
     /// Sockets one session may hold at once.
     pub max_sockets_per_session: usize,
     /// The relay's own public addresses. A connection to one of them goes to the socket another session bound on
-    /// that port, and is refused when there is none.
+    /// that port, and is refused when there is none. A TCP connection to an IPv4 one on one of the host's public
+    /// ports, the forwarder's or [`other_public_ports`](Self::other_public_ports), goes to that address itself, which
+    /// the host sends on to the IP tunnel that holds the port; a UDP socket's there is refused.
     pub own_addresses: Vec<IpAddr>,
     /// Sessions the relay holds in setup at once, from the client's arrival to its hello. A client that arrives
     /// while that many are setting up is turned away at once: the WebSocket listener drops its connection before
