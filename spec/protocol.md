@@ -250,10 +250,11 @@ ends it as after `TcpClose`: over WebTransport with a reset of code 0, over the 
   is not IPv4 or IPv6, whose header is cut short, whose own length is not `length`, that is longer than `mtu`, whose
   source is not an address the relay gave this tunnel, that is an ICMP error that does not quote a packet sent to that
   address, that carries an IPv4 source route or an IPv6 type 0 routing header, that is an IPv4 TCP or UDP packet from
-  one of the relay's public ports that is not one of this tunnel's, on a tunnel with public ports, or whose
-  destination the relay's rules refuse. A relay applies its egress rules to a packet's destination exactly as to a
-  socket's, with one difference: a packet to one of the relay's own addresses is dropped, since a tunnel does not
-  reach the sockets other sessions bound on the relay.
+  one of the relay's public ports, or of another relay of its host, that is not one of this tunnel's, on a tunnel with
+  public ports, or whose destination the relay's rules refuse. A relay applies its egress rules to a packet's
+  destination exactly as to a socket's, with one difference: it decides itself about a packet to one of its own
+  addresses. Such a packet never reaches the sockets other sessions bound on the relay. It reaches another tunnel's
+  public port only on a relay that lets it, as below, and is dropped otherwise.
 - **Toward the client.** The relay sends only what answers the tunnel: a packet of a flow the client sent on before
   (the same protocol, the same peer address and, where the packet holds them, the same ports or echo identifier),
   and an ICMP error about a packet the tunnel sent. Whatever else arrives for the tunnel's addresses is dropped, so
@@ -263,11 +264,16 @@ ends it as after `TcpClose`: over WebTransport with a reset of code 0, over the 
   then names the relay's public address, as others dial it (`public ipv4`, `public ipv6`, all zero bytes for a
   family it has none of), and `ports` ports from `first port` on. A TCP or UDP packet that anyone sends to that
   address on one of those ports reaches the tunnel's own address on the same port, and begins a flow as a packet
-  from the client does. A client of the same relay does not reach them: its `TcpConnect` or `UdpConnect` there is
-  answered `REFUSED`, and its datagram or its tunnel's packet there is dropped. The ports are the tunnel's for as
-  long as it lives. A relay's public ports are all under 49152, so a client that sends TCP and UDP only from its own
-  public ports and from 49152 to 65535 is never dropped for its source port. A tunnel with `ports` 0 has none and is
-  reached only by answers.
+  from the client does. Whether the relay's own clients reach them is the relay's choice. A relay that keeps them
+  out answers their `TcpConnect` or `UdpConnect` there `REFUSED`, and drops their datagrams and their tunnels'
+  packets there. A relay that lets some through sends them from its public address, so that the tunnel never learns
+  another client's tunnel address. The relay of this repository, on a host set up for it, lets a client's
+  `TcpConnect` and another tunnel's TCP and UDP packets reach them at its public IPv4 address, from that address: a
+  tunnel's packet from one of its own public ports keeps that port, and one from any other port comes from a port of
+  49152 to 65535. It answers `UdpConnect` there `REFUSED`, and drops a client's datagram there. The ports are the
+  tunnel's for as long as it lives. A relay's public ports are all under 49152, so a client that sends TCP and UDP
+  only from its own public ports and from 49152 to 65535 is never dropped for its source port. A tunnel with `ports` 0
+  has none and is reached only by answers.
 - **Flows.** A relay bounds the flows one tunnel holds, and forgets a flow that stays silent: after no less than two
   minutes, and for an open TCP connection after no less than two hours. A program that needs a quiet flow kept
   sends on it more often than that. A new flow that finds the bound reached pushes out first the flows only their

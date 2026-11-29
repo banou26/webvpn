@@ -24,7 +24,7 @@ level (`info` by default).
 | `WEBVPN_HTTP_ADDRESS` | `127.0.0.1` | The address of the plain HTTP listener. |
 | `WEBVPN_HTTP_PORT` | `8080` | The port of the plain HTTP listener: `/health`, `/ready` (503 once the relay is stopping), `/metrics` in the Prometheus format, and `/cert-hash`, the SHA-256 of the certificate for `serverCertificateHashes`. |
 | `WEBVPN_CERT`, `WEBVPN_KEY` | none | The paths of a PEM certificate chain and of its private key. Set both or neither. Both carriers use them, and the files are read again every 60 seconds, so a renewed certificate is served without closing a session. With neither, the relay makes a self-signed certificate at start, which a browser takes only by its hash and for 14 days at most. |
-| `WEBVPN_OWN_ADDRESSES` | none | The relay's own public addresses. A client that connects to one of them reaches a socket another client bound on the relay, or is refused. |
+| `WEBVPN_OWN_ADDRESSES` | none | The relay's own public addresses. A client that connects to one of them reaches a socket another client bound on the relay, or is refused. With IP tunnels, a TCP connection to an IPv4 one on a tunnel's public port reaches that tunnel instead. |
 | `WEBVPN_WATCH_OWN_IPV6` | `false` | Reads the relay's own global IPv6 addresses from the system every second, and treats them as own addresses. Linux only: on another system the setting does nothing. |
 | `WEBVPN_LISTEN` | `true` | Lets clients listen for inbound TCP connections. |
 | `WEBVPN_DNS_UPSTREAM` | none | The DNS over HTTPS endpoint (RFC 8484) that answers the clients' name lookups. Unset, the relay looks up no names. |
@@ -40,6 +40,7 @@ level (`info` by default).
 | `WEBVPN_MAX_TUNNELS_PER_SESSION` | `1` | The IP tunnels one session may hold at once, at least 1. Each is also one of its sockets. Linux only. |
 | `WEBVPN_IP_PORTS` | none | The tunnels' public ports, a range written `first-last` such as `20000-29999`, which the setup step maps with the same setting. Each tunnel address holds its block of them (see `ip-tunnel-setup.sh`), and a pool with more tunnel addresses than blocks stops the program at start. Needs an IPv4 address in `WEBVPN_OWN_ADDRESSES`, which tunnels are told as the public one. Refused when it holds `WEBVPN_WEBTRANSPORT_PORT`, `WEBVPN_WEBSOCKET_PORT` or `WEBVPN_HTTP_PORT`, or starts under `WEBVPN_MIN_BIND_PORT`. Unset, tunnels have none. Linux only. |
 | `WEBVPN_IP_PORTS_PER_TUNNEL` | `8` | The size of a tunnel address's block of public ports, the same as the setup step's. Linux only. |
+| `WEBVPN_IP_OTHER_PORTS` | none | The public ports of the other relays on the same host, as during a rollout: ranges written `first-last` and separated by commas, such as `31000-31039`, each the other relay's `WEBVPN_IP_PORTS`. The relay binds no client socket there, drops a tunnel's packet from one of them, and lets its users reach the other relay's tunnels there at the own address. Refused when a range overlaps `WEBVPN_IP_PORTS` or reaches 49152. Linux only. |
 | `WEBVPN_DRAIN_SECONDS` | `5` | On SIGTERM or SIGINT the relay takes no new session and tells the open ones it is stopping. They keep their sockets this long, then the relay closes them and the program exits with code 0. |
 
 ## IP tunnels
