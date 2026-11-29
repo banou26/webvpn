@@ -1050,10 +1050,17 @@ mod tests {
         }
         assert_eq!(udp.ttl().unwrap(), 7);
         assert!(!udp.multicast_loop_v4().unwrap());
-        // Linux doubles the size it is given, and reports that; macOS 27.2.1 reports the size given (2026-11-28).
+        // Linux cuts the size it is given to the system's ceiling, then doubles it and reports that; macOS 27.2.1
+        // reports the size given (2026-11-28).
         let sizes = [SockRef::from(&udp).send_buffer_size().unwrap(), SockRef::from(&udp).recv_buffer_size().unwrap()];
-        let factor = if cfg!(target_os = "linux") { 2 } else { 1 };
-        assert_eq!(sizes, [factor * MAX_CLIENT_SOCKET_BUFFER_BYTES; 2]);
+        let expected = |ceiling: &str| match cfg!(target_os = "linux") {
+            true => {
+                let ceiling = std::fs::read_to_string(format!("/proc/sys/net/core/{ceiling}")).unwrap();
+                2 * MAX_CLIENT_SOCKET_BUFFER_BYTES.min(ceiling.trim().parse().unwrap())
+            }
+            false => MAX_CLIENT_SOCKET_BUFFER_BYTES,
+        };
+        assert_eq!(sizes, [expected("wmem_max"), expected("rmem_max")]);
     }
 
     #[tokio::test]
