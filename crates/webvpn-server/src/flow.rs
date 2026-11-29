@@ -140,10 +140,14 @@ impl Flows {
     }
 
     /// Whether `packet`, from the forwarder, may reach the client of the tunnel given `ipv4` and `ipv6`: a whole packet
-    /// to one of those addresses that answers a flow the tunnel holds, or an ICMP error about a packet of one, or a TCP
-    /// or UDP packet to one of the public ports, which begins a flow as a packet from the client does. An answer
-    /// refreshes its flow; an error does not. A fragment after the first passes as an answer does, so a datagram to a
-    /// public port in fragments passes when its first fragment comes first.
+    /// to one of those addresses that answers a flow the tunnel holds, or an ICMP error about a packet of one, or a UDP
+    /// datagram or a TCP SYN without an ACK to one of the public ports, which begins a flow as a packet from the client
+    /// does. An answer refreshes its flow; an error does not. A fragment after the first passes as an answer does, so a
+    /// datagram to a public port in fragments passes when its first fragment comes first.
+    ///
+    /// Any other TCP segment to a public port that belongs to no live flow is dropped as unasked. A tunnel starts with
+    /// no flow, so of the connections open at the tunnel that held its address before, it sees nothing: their peers'
+    /// segments are dropped until those peers give up.
     pub(crate) fn admit(
         &mut self,
         packet: &[u8],
@@ -170,13 +174,17 @@ impl Flows {
                         touch(&mut self.peers, flow, entry, tcp_flags(&header), now);
                         true
                     }
-                    _ => match flow.ids {
-                        Ids::Ports { tunnel, .. } if self.is_public(tunnel) => {
-                            self.begin(flow, true, tcp_flags(&header), now).inbound = true;
-                            true
+                    _ => {
+                        let flags = tcp_flags(&header);
+                        let begins = flow.protocol == UDP || flags & (TCP_SYN | TCP_ACK) == TCP_SYN;
+                        match flow.ids {
+                            Ids::Ports { tunnel, .. } if begins && self.is_public(tunnel) => {
+                                self.begin(flow, true, flags, now).inbound = true;
+                                true
+                            }
+                            _ => false,
                         }
-                        _ => false,
-                    },
+                    }
                 },
             }
         };
@@ -743,6 +751,23 @@ mod tests {
                 assert_eq!(table.admit(&unasked), UNASKED, "{protocol} {outside}");
             }
         }
+    }
+
+    #[test]
+    fn a_tcp_segment_to_a_public_port_begins_a_flow_only_as_a_syn_without_an_ack() {
+        let mut table = Table::public(MAX_FLOWS, 30000, 8);
+        for flags in [TCP_ACK, TCP_SYN | TCP_ACK, TCP_RST, TCP_RST | TCP_ACK, TCP_FIN | TCP_ACK, 0] {
+            assert_eq!(table.admit(&down(TCP, &ports(50000, 30000, flags))), UNASKED, "flags {flags:#x}");
+        }
+        assert_eq!(table.flows.len(), 0);
+        assert_eq!(table.admit(&down(UDP, &ports(50000, 30001, 0))), Ok(()), "any datagram begins one");
+        assert_eq!(table.admit(&down(TCP, &ports(50000, 30000, TCP_SYN))), Ok(()));
+        table.send(&up(TCP, &ports(30000, 50000, TCP_SYN | TCP_ACK)));
+        assert_eq!(table.admit(&down(TCP, &ports(50000, 30000, TCP_ACK))), Ok(()));
+        // once its flow is forgotten, the connection's next segment begins nothing, and a new SYN does
+        let forgotten = TCP_OPEN_LIFE + MS;
+        assert_eq!(table.admit_at(forgotten, &down(TCP, &ports(50000, 30000, TCP_ACK))), UNASKED);
+        assert_eq!(table.admit_at(forgotten, &down(TCP, &ports(50000, 30000, TCP_SYN))), Ok(()));
     }
 
     #[test]

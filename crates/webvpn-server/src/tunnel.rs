@@ -902,6 +902,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_next_tunnel_at_an_address_takes_in_none_of_the_open_connections_of_the_one_before() {
+        let mut harness = with_ports(Config::default()).await;
+        let mut first = harness.open(1, 0).await;
+        // a connection the host turns around from the own address to the tunnel's public port, and its answers
+        let inbound = |flags| v4(OWN, CLIENT_V4, TCP, 0, &[], &segment(40001, PUBLIC_PORTS, flags));
+        let answer = |flags| v4(CLIENT_V4, OWN, TCP, 0, &[], &segment(PUBLIC_PORTS, 40001, flags));
+        assert!(harness.forwarder.deliver(0, inbound(SYN)));
+        assert_eq!(first.next().await, inbound(SYN));
+        first.send(&answer(SYN | ACK)).await;
+        assert!(harness.forwarder.deliver(0, inbound(ACK)));
+        assert_eq!(first.next().await, inbound(ACK));
+        let close = ClientPacket::IpClose { id: 2, socket: first.socket };
+        assert_eq!(harness.ask(close).await, RelayPacket::Ok { id: 2 });
+
+        let mut next = harness.open(3, 0).await;
+        assert!(harness.forwarder.deliver(0, inbound(ACK)));
+        eventually(|| harness.count(Counter::IpDroppedUnasked) == 1).await;
+        next.send(&answer(ACK)).await;
+        eventually(|| harness.count(Counter::IpDroppedRefused) == 1).await;
+        // a new connection to the port reaches it
+        assert!(harness.forwarder.deliver(0, inbound(SYN)));
+        assert_eq!(next.next().await, inbound(SYN));
+        assert_eq!(harness.forwarder.sent(1).await, [answer(SYN | ACK)]);
+    }
+
+    #[tokio::test]
     async fn a_tunnel_reaches_no_socket_of_the_host_at_the_own_address_and_nothing_there_but_a_public_port() {
         let own_v6 = "2001:db8::7".parse::<Ipv6Addr>().unwrap();
         let config = Config { own_addresses: vec![OWN.into(), own_v6.into()], ..Config::default() };
