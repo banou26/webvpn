@@ -4,6 +4,9 @@ The [WebVPN](https://webvpn.dev) client for a web page or a worker: real TCP con
 and name lookups, through a relay, as Web Streams. It runs over WebTransport, and over a WebSocket where WebTransport
 is missing or fails.
 
+It also opens IP tunnels (`session.ipOpen()`) on a relay that offers them, and runs TCP and UDP over a tunnel in a
+TCP/IP stack in the page: `import { openStack } from '@webvpn/client/stack'`.
+
 ## Use
 
 ```sh
