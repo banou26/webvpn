@@ -1336,8 +1336,8 @@ mod tests {
             panic!("the listen was not answered with its socket");
         };
 
-        // No TCP socket here drains after its answer: a reset never does, and a close does not once the client's upload
-        // ended, which the peer reading its end shows.
+        // No TCP socket here drains after its answer: a reset never does, and a close does not once the peer read the
+        // end of the client's upload.
         let mut held = Vec::new();
         for (id, reset) in [(10, false), (20, true)] {
             let mut peer = tokio::net::TcpStream::connect(listening).await.unwrap();

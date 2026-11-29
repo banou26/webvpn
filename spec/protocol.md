@@ -142,10 +142,9 @@ The relay names each socket with a `u32` id. Ids rise through a session and are 
 listeners, UDP sockets and [IP tunnels](#ip-tunnels) share them. A relay that runs out of ids refuses new sockets with `CAPACITY`.
 
 A socket counts toward the relay's limits until the answer to the request that closes it, or until `Closed`, so a
-client at a limit may open its next socket once it read either. A TCP socket closed with `TcpClose` while the client's
-side of its stream is still open counts longer: the relay first delivers to the peer the rest of what the client
-sends, for at most 5 seconds. A client that must open its next socket at once finishes its side of the stream before
-`TcpClose`, or sends `TcpReset`.
+client at a limit may open its next socket once it read either. A TCP socket closed with `TcpClose` counts until the
+relay has delivered to the peer what the client sent, at most 5 seconds after the answer. A client that must open its
+next socket at once sends `TcpReset`.
 
 For every TCP socket the relay opens one bidirectional stream whose first four bytes are the socket id. The stream and
 the reply that names the socket may arrive in either order, so a client holds a stream whose socket it does not know
