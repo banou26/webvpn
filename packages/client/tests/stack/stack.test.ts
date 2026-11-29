@@ -529,7 +529,7 @@ describe('UDP over a tunnel', () => {
     await socket.connect(mapped)
     const writer = socket.writable.getWriter()
     await writer.write({ remote: at(SITE_V6, 7), data: bytes('nowhere') })
-    await writer.write({ data: bytes('mapped') })
+    await writer.write({ remote: mapped, data: bytes('mapped') })
     const { remote, data } = await next(socket)
     expect([named(remote), text(data)]).toEqual([`${SITE}:7`, 'mapped'])
     expect(seen).toEqual([`${CLIENT_PUBLIC}:${socket.local.port}`])
