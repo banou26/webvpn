@@ -51,8 +51,9 @@ const PRIVATE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 const FLOWS_PER_ADDRESS: u16 = 8;
 /// The relay's life of a quiet open TCP flow, in seconds, after which the setup has the kernel forget it too.
 const TCP_OPEN_LIFE: u32 = 7440;
-/// How long, in seconds, the setup has the kernel keep a TCP connection whose SYN got no answer yet.
-const SYN_SENT_LIFE: u32 = 60;
+/// How long, in seconds, the kernel keeps a TCP connection whose SYN got no answer, from that SYN: nftables' own time,
+/// which the setup keeps.
+const SYN_SENT_LIFE: u32 = 120;
 /// The TUN device's own address, the pool's first host.
 const DEVICE: Ipv4Addr = Ipv4Addr::new(13, 0, 0, 1);
 const POOL: [Ipv4Addr; 5] = [
@@ -507,9 +508,21 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     println!("ok 3: a TCP SYN gets a SYN and ACK, and the host keeps the open connection no longer than the relay");
 
     first.send(&whole(me, PEER, TCP, &tcp((me, 40013), (PEER, TCP_SILENT), 3000, 0x02))).await;
-    let life = tracked_life("SYN_SENT", &["--orig-src", &me.to_string(), "--sport", "40013"]).await;
-    assert!(life <= SYN_SENT_LIFE, "the host keeps a TCP opening that gets no answer {life} s");
-    println!("ok 20: the host keeps a TCP opening that gets no answer no longer than {SYN_SENT_LIFE} s");
+    let opening = ["--orig-src", &me.to_string(), "--sport", "40013"];
+    let life = tracked_life("SYN_SENT", &opening).await;
+    assert!(life > SYN_SENT_LIFE - 5, "the host keeps a TCP opening that gets no answer only {life} s");
+    // as the page's stack resets an opening it gives up. The relay writes a tunnel's packets in order, so the host took
+    // the reset once the echo sent after it is answered.
+    first.send(&whole(me, PEER, TCP, &tcp((me, 40013), (PEER, TCP_SILENT), 3001, 0x04))).await;
+    first.send(&whole(me, PEER, ICMP, &icmp_echo(0x2020, 1, b"after the reset"))).await;
+    first.expect("echo reply", |p| from_peer(p, ICMP) && p.payload[0] == 0).await;
+    let listed = Command::new("conntrack").args(["-L", "-p", "tcp"]).args(opening).stderr(Stdio::null()).output();
+    let listed = within(listed).await.unwrap().stdout;
+    assert!(listed.is_empty(), "the host keeps an opening its opener reset: {}", String::from_utf8_lossy(&listed));
+    println!(
+        "ok 20: the host keeps a TCP opening that gets no answer {SYN_SENT_LIFE} s, and forgets it at once when its \
+         opener resets it"
+    );
 
     let expiring = ipv4(me, PEER, UDP, 1, (0x4343, 0, false), &udp((me, 40004), (PEER, UDP_WHO), b"ttl"));
     first.send(&expiring).await;

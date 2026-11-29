@@ -145,21 +145,18 @@ a lower ceiling or no public ports, or raise nf_conntrack_max"
 
 	# established: as long as the relay keeps a quiet open TCP flow (TCP_OPEN_LIFE in crates/webvpn-server/src/flow.rs),
 	# where the node's default is 5 days: a closed tunnel's connections count toward the ceilings of the next tunnel at
-	# its address. syn_sent, the time of a connection whose SYN got no answer yet, starts over at each SYN sent again.
-	# The client's stack (crates/webvpn-stack, on smoltcp) sends its SYN again after 1 s, then twice as long each time
-	# up to 60 s: at 1, 3 and 7 s when it gives up at 10 s, its default, and at 15, 31 and 63 s, then every 60 s, when
-	# an app sets a longer wait. So with 60 s, whatever wait the app sets, an answer to any of them passes when it comes
-	# within a minute of it, and a SYN sent after the time ran out is tracked anew. nft's own 120 s only holds a place
-	# under the ceiling a minute longer for a client that went quiet, such as a tunnel that ended. When the stack gives
-	# up, its RST takes the connection out at once. The other states take nft's own values, not the node's: time_wait
-	# above all, since the masquerade picks a port only clear of the tracked connections, so a shorter one lets it reuse
-	# a 4-tuple that a server still holds in TIME_WAIT. syn_recv, an answered SYN, and the states of a closing
-	# connection end at a packet a live end sends within a round trip, or start over at each packet of a half closed
-	# one: a shorter time would cut slow ends off and free little.
+	# its address. The other states take nft's own values, not the node's. syn_sent, a connection whose SYN got no
+	# answer yet, keeps 2 minutes from the SYN that made it: a SYN sent again does not start them over. The client's
+	# stack (crates/webvpn-stack) resets an opening it gives up, and the reset takes the connection out at once, which
+	# is what keeps unanswered openings from filling a ceiling. time_wait above all keeps nft's value, since the
+	# masquerade picks a port only clear of the tracked connections, so a shorter one lets it reuse a 4-tuple that a
+	# server still holds in TIME_WAIT. syn_recv, an answered SYN, and the states of a closing connection end at a packet
+	# a live end sends within a round trip, or start over at each packet of a half closed one: a shorter time would cut
+	# slow ends off and free little.
 	ct timeout tunnel {
 		protocol tcp
 		l3proto ip
-		policy = { established: 7440, syn_sent: 60 }
+		policy = { established: 7440 }
 	}
 
 $public_map
