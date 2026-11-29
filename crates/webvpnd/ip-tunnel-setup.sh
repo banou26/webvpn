@@ -10,10 +10,12 @@
 #   ip-tunnel-setup.sh down    removes them
 #
 # Both are safe to run again. up again with the same values keeps the table, what it counts and the timeouts of the
-# connections the kernel tracks. With other values it loads the table again, which counts from nothing and puts the
-# connections open at that moment back on the node's timeouts. To change a setting, run down, then up, with the relay
-# stopped. Run down only with the relay stopped: a relay whose device went away refuses every new tunnel until it
-# restarts, even once up made the device again. Set with variables:
+# connections the kernel tracks. With another pool, public ports, block size or ceiling it loads the table again, which
+# counts from nothing and puts the connections open at that moment back on the node's timeouts. A new MTU is set on the
+# device and keeps the table. A new user takes effect only after down, since up keeps a device that exists, with its
+# owner. A new device name makes a second device and table beside the first. To change a setting, run down, then up,
+# with the relay stopped. Run down only with the relay stopped: a relay whose device went away refuses every new tunnel
+# until it restarts, even once up made the device again. Set with variables:
 #
 #   WEBVPN_IP_DEVICE   the TUN device's name, as the relay is given it. Default: webvpn0
 #   WEBVPN_IP_POOL     the device's IPv4 network, as the relay is given it, such as 198.18.0.0/28. Required for up.

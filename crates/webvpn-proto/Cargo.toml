@@ -1,6 +1,6 @@
 [package]
 name = "webvpn-proto"
-description = "The WebVPN wire protocol: control frames, the UDP packet, the IP tunnel frame and the WebSocket mux frame"
+description = "The WebVPN wire protocol: control frames, UDP packets, IP tunnel frames and the WebSocket mux frame"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
