@@ -285,8 +285,8 @@ async fn to_public_port(tunnel: &mut Tunnel, peer: &UdpSocket) {
 /// From `from` to the public ports of `to` at the host's own address: a datagram from the port `udp.0` to `udp.1` and
 /// its answer, then a TCP connection from `tcp.0` to `tcp.1` with data both ways, which `from` then resets. `to` sees
 /// each come from the own address, from the same port when it is one of `from`'s public ports and from a port of
-/// [`PRIVATE_PORTS`] when not, and `from` sees the answers come from `to`'s ports. Gives the bytes of the packets sent,
-/// each of which arrives once.
+/// [`PRIVATE_PORTS`] when not, and `from` sees the answers come from `to`'s ports. The host keeps the open connection
+/// no longer than the relay. Gives the bytes of the packets sent, each of which arrives once.
 async fn reach(from: &mut Tunnel, to: &mut Tunnel, udp: (u16, u16), tcp: (u16, u16)) -> usize {
     let (source, target) = (from.address, to.address);
     let block = from.first_port..from.first_port + PORTS_PER_TUNNEL;
@@ -329,15 +329,21 @@ async fn reach(from: &mut Tunnel, to: &mut Tunnel, udp: (u16, u16), tcp: (u16, u
     to.send(&pong).await;
     let data = from.expect("the receiver's data", |p| back(p, TCP, (tcp.1, tcp.0)) && !tcp_data(p).is_empty()).await;
     assert_eq!(tcp_data(&data), b"pong");
+    let ack = segment((source, tcp.0), tcp.1, (9005, 3005), 0x10, b"");
+    from.send(&ack).await;
+    to.expect("the sender's acknowledgment", |p| to_target(p, TCP, tcp.1) && p.payload[13] == 0x10).await;
+    // once every byte is acknowledged: the host keeps a connection with bytes in flight 5 minutes at most anyway
+    let life = tracked_life("ESTABLISHED", &["--orig-src", &source.to_string(), "--sport", &tcp.0.to_string()]).await;
+    assert!(life <= TCP_OPEN_LIFE, "the host keeps the quiet open connection between tunnels {life} s");
     let reset = segment((source, tcp.0), tcp.1, (9005, 0), 0x04, b"");
     from.send(&reset).await;
     to.expect("the sender's reset", |p| to_target(p, TCP, tcp.1) && p.payload[13] & 0x04 != 0).await;
-    [datagram, answer, syn, syn_ack, ping, pong, reset].iter().map(Vec::len).sum()
+    [datagram, answer, syn, syn_ack, ping, pong, ack, reset].iter().map(Vec::len).sum()
 }
 
 /// Asks `session`'s relay for a TCP connection to the public port `port` of `tunnel` at the host's own address, plays
-/// the tunnel's end of it, and carries bytes both ways on it. The tunnel sees it come from the own address. Gives the
-/// socket, left open, and its stream.
+/// the tunnel's end of it, and carries bytes both ways on it. The tunnel sees it come from the own address, and the
+/// host keeps the open connection no longer than the relay. Gives the socket, left open, and its stream.
 async fn connect_to_tunnel(session: &mut Session, tunnel: &mut Tunnel, port: u16) -> (u32, (SendStream, RecvStream)) {
     let (address, remote) = (tunnel.address, SocketAddr::from((OUTSIDE, port)));
     let id = session.next_id;
@@ -353,6 +359,9 @@ async fn connect_to_tunnel(session: &mut Session, tunnel: &mut Tunnel, port: u16
     let opened = session.next().await;
     let RelayPacket::Socket { id: answered, socket, remote: told, .. } = opened else { panic!("{opened:?}") };
     assert_eq!((answered, told), (id, Some(remote)));
+    let (reply_source, reply_port) = (address.to_string(), port.to_string());
+    let life = tracked_life("ESTABLISHED", &["--reply-src", &reply_source, "--reply-port-src", &reply_port]).await;
+    assert!(life <= TCP_OPEN_LIFE, "the host keeps a client's quiet open connection to a tunnel {life} s");
     let (mut send, mut recv) = session.socket_stream(socket).await;
     within(send.write_all(b"to the tunnel")).await.unwrap();
     let on_it = |p: &Packet| p.source == OUTSIDE && p.target == address && p.ports() == (from, port);
