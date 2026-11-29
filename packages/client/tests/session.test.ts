@@ -20,6 +20,7 @@ import {
   VERSION,
 } from '../src/protocol'
 import { openSession } from '../src/session'
+import { openStack } from '../src/stack'
 import { fakeRelay, opened, settle, v4 } from './relay'
 
 const SITE = v4('192.0.2.7', 443)
@@ -955,6 +956,38 @@ describe('an IP tunnel', () => {
     expect(tunnel.send(packet(20))).toBe(false)
     await settle()
     expect(relay.packets).toHaveLength(2)
+  })
+
+  it('stops as closed by the relay when its stream ends with no notice, and ends a stack\'s sockets', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const { relay, session } = await opened(Feature.IP)
+    const publicIpv4 = Uint8Array.of(203, 0, 113, 9)
+    const { tunnel, stream } = await tunnelled(relay, session, { ...BOTH, publicIpv4, firstPort: 40000, ports: 8 })
+    const stack = await openStack(tunnel)
+    const udp = await stack.udpBind(ANY)
+    const listener = await stack.tcpListen(ANY)
+    const connecting = outcome(stack.tcpConnect(SITE))
+    stream.finish()
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(await isPending(tunnel.closed)).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await isPending(tunnel.closed)).toBe(false)
+    const ended = { by: 'relay', code: ErrorCode.OTHER }
+    expect(await tunnel.closed).toEqual(ended)
+    expect(await udp.closed).toEqual(ended)
+    expect(await listener.closed).toEqual(ended)
+    expect(await connecting).toMatchObject({ code: ErrorCode.OTHER, message: 'the relay closed the tunnel' })
+  })
+
+  it('keeps the code of a notice that comes after its stream ended', async () => {
+    vi.useFakeTimers()
+    const { relay, session } = await opened(Feature.IP)
+    const { tunnel, stream } = await tunnelled(relay, session)
+    stream.finish()
+    expect((await tunnel.readable.getReader().read()).done).toBe(true)
+    await vi.advanceTimersByTimeAsync(4000)
+    relay.send({ type: 'closed', socket: 12, code: ErrorCode.CAPACITY })
+    expect(await tunnel.closed).toEqual({ by: 'relay', code: ErrorCode.CAPACITY })
   })
 
   it('stops when the session ends', async () => {
