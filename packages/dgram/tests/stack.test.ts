@@ -28,7 +28,7 @@ const echo = async (site: Awaited<ReturnType<typeof internet>>['site']) => {
 }
 
 describe('dgram on a stack over a tunnel', () => {
-  it('echoes a datagram from the implicit bind of a first send, on a public port', async () => {
+  it('echoes a datagram from the implicit bind of a first send, on a private port', async () => {
     const { client, site } = await internet()
     const from = await echo(site)
     const socket = createDgram(client).createSocket('udp4')
@@ -36,9 +36,24 @@ describe('dgram on a stack over a tunnel', () => {
     socket.send('ping', 7, SITE)
     const [data, info] = await echoed
     expect([data.toString(), info.address, info.port]).toEqual(['ping', SITE, 7])
-    expect(socket.address()).toMatchObject({ address: CLIENT_PUBLIC, port: FIRST_PORT, family: 'IPv4' })
-    expect(from).toEqual([`${CLIENT_PUBLIC}:${FIRST_PORT}`])
+    const { address, port, family } = socket.address()
+    expect([address, family]).toEqual([CLIENT, 'IPv4'])
+    expect(port).toBeGreaterThanOrEqual(49152)
+    expect(from).toEqual([`${CLIENT_PUBLIC}:${port}`])
     socket.close()
+  })
+
+  it('binds a connect before bind on a private port, and a bind on port 0 on a public one', async () => {
+    const { client } = await internet()
+    const dgram = createDgram(client)
+    const connected = dgram.createSocket('udp4')
+    await new Promise<void>((resolve) => connected.connect(7, SITE, resolve))
+    const bound = dgram.createSocket('udp4')
+    await new Promise<void>((resolve) => bound.bind(0, resolve))
+    expect(connected.address().address).toBe(CLIENT)
+    expect(bound.address()).toMatchObject({ address: CLIENT_PUBLIC, port: FIRST_PORT })
+    connected.close()
+    bound.close()
   })
 
   it('fails one datagram longer than the tunnel carries with EMSGSIZE, and goes on sending', async () => {

@@ -535,6 +535,17 @@ describe('UDP over a tunnel', () => {
     expect(seen).toEqual([`${CLIENT_PUBLIC}:${socket.local.port}`])
   })
 
+  it('binds port 0 on a random private port when asked to, while a public one is free', async () => {
+    const { client, site } = await internet()
+    await echo(site)
+    const socket = await client.udpBind(ANY, { private: true })
+    expect(formatIp(socket.local.ip)).toBe(CLIENT)
+    expect(socket.local.port).toBeGreaterThanOrEqual(49152)
+    await socket.writable.getWriter().write({ remote: at(SITE, 7), data: bytes('from a private port') })
+    expect(text((await next(socket)).data)).toBe('from a private port')
+    expect(named((await client.udpBind(ANY)).local)).toBe(`${CLIENT_PUBLIC}:${FIRST_PORT}`)
+  })
+
   it('binds a private port once every public one is taken, and says so in its address', async () => {
     const { client, site } = await internet({ ports: 1 })
     await echo(site)

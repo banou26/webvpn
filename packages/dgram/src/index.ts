@@ -1,13 +1,17 @@
-import type { Session } from '@webvpn/client'
+import type { Address, Session, UdpSocket } from '@webvpn/client'
 import type * as NodeDgram from 'node:dgram'
 
 import { build } from './dgram'
 
 /**
- * What the module needs of a relay. A `@webvpn/client` `Session` is one as it is. A host name given to `bind`,
- * `connect` or `send` is looked up with `lookup`: an A record for a udp4 socket, an AAAA record for a udp6 one.
+ * What the module needs of a relay. A `@webvpn/client` `Session` is one as it is, and so is a stack from `openStack`.
+ * A host name given to `bind`, `connect` or `send` is looked up with `lookup`: an A record for a udp4 socket, an AAAA
+ * record for a udp6 one. The bind that a `send` or a `connect` before `bind` makes asks `udpBind` for
+ * `{ private: true }`, which a stack takes as a private port that only answers reach, and a session does not read.
  */
-export type Provider = Pick<Session, 'udpBind' | 'lookup'>
+export type Provider = Pick<Session, 'lookup'> & {
+  udpBind: (local: Address, options?: { private?: boolean }) => Promise<UdpSocket>,
+}
 
 /**
  * A provider, or a function that makes one, so that an app can open its session at the first socket. The function is

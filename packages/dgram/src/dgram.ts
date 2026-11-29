@@ -141,12 +141,18 @@ class Socket extends EventEmitter {
     const options = args[0] !== null && typeof args[0] === 'object' ? args[0] as { port?: number, address?: string } : undefined
     const port = Number((options ? options.port : typeof args[0] === 'function' ? 0 : args[0]) ?? 0)
     const address = options ? options.address : typeof args[1] === 'string' ? args[1] : undefined
+    return this._bind(port, address, callback)
+  }
+
+  // the bind of a send or a connect before `bind` needs only answers, which a stack takes as a private port
+  _bind(port: number, address?: string, callback?: () => void, implicit = false): this {
     const provider = this._provider()
     if (callback) this.once('listening', callback)
     const host = address ?? (this._type === 'udp6' ? '::' : '0.0.0.0')
     this._bound = provider.then(async (ready) => {
       const ip = await this._resolve(ready, host)
-      const socket = await ready.udpBind({ ip, port }).catch((error: unknown) => {
+      const binding = implicit ? ready.udpBind({ ip, port }, { private: true }) : ready.udpBind({ ip, port })
+      const socket = await binding.catch((error: unknown) => {
         throw nodeError(error, 'bind', formatIp(ip), port)
       })
       this._local = endpoint(socket.local)
@@ -168,7 +174,7 @@ class Socket extends EventEmitter {
     const { data, port: given, address, callback } = sendArgs(args)
     const target = address === undefined && this._remote ? undefined : address ?? (this._type === 'udp6' ? '::1' : '127.0.0.1')
     const port = target === undefined ? 0 : peerPort(given)
-    const bound = this._bound ?? this.bind()._bound!
+    const bound = this._bound ?? this._bind(0, undefined, undefined, true)._bound!
     const ip = target === undefined ? undefined : parseIp(target)
     // waits for the bind in the order of the calls; one a failed bind or close() cut off ends silently, as in Node.
     // A send to the connected peer has no lookup to wait for, so as in Node a close() after it does not cut it off:
@@ -208,7 +214,7 @@ class Socket extends EventEmitter {
     if (this._closed) throw notRunning()
     // as Node, a connect on its way counts as connected until it fails
     if (this._remote || this._connecting) throw coded('Already connected', 'ERR_SOCKET_DGRAM_IS_CONNECTED')
-    const bound = this._bound ?? this.bind()._bound!
+    const bound = this._bound ?? this._bind(0, undefined, undefined, true)._bound!
     if (callback) this.once('connect', callback)
     const host = address ?? (this._type === 'udp6' ? '::1' : '127.0.0.1')
     const generation = ++this._generation

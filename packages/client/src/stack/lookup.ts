@@ -41,9 +41,12 @@ const answers = (sent: Uint8Array, answer: Uint8Array) => {
   return true
 }
 
-// a random private port, so that a sender off the path must guess it with the id; the stack's own choice for port 0
-// goes up by one each time. Never a public port, which takes datagrams from anyone.
-const bindRandom = (engine: Engine, isPublic: (port: number) => boolean, ip: Uint8Array, buffers: Buffers) => {
+/**
+ * Binds a UDP socket on a random private port, which only answers reach, never on one of `isPublic`, which takes
+ * datagrams from anyone. A sender off the path must guess the port, where the stack's own choice for port 0 goes up by
+ * one each time.
+ */
+export const bindRandom = (engine: Engine, isPublic: (port: number) => boolean, ip: Uint8Array, buffers: Buffers) => {
   for (let tries = 0; tries < PORT_TRIES; tries++) {
     const port = FIRST_PRIVATE_PORT + crypto.getRandomValues(new Uint16Array(1))[0]! % PRIVATE_PORTS
     if (isPublic(port)) continue

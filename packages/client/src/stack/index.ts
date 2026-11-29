@@ -2,13 +2,14 @@ import type { ClosedBy } from '../context'
 import type { IpTunnel } from '../ip'
 import type { Address } from '../protocol'
 import type { Session } from '../session'
+import type { UdpSocket } from '../udp'
 
 import { formatIp, parseIp } from '../address'
 import { dnsAddresses, dnsQuery } from '../dns'
 import { ErrorCode } from '../protocol'
 import { stackError, startEngine } from './engine'
 import { stackListen } from './listener'
-import { stackLookup } from './lookup'
+import { bindRandom, stackLookup } from './lookup'
 import { stackConnect } from './tcp'
 import { stackUdpBind } from './udp'
 
@@ -75,7 +76,12 @@ export type StackOptions = {
  * resolves with `{ by: 'client' }` as after `close()`, and the sockets end as at a tunnel end, their errors with
  * `OTHER` and 'the stack failed'.
  */
-export type Stack = Pick<Session, 'tcpConnect' | 'tcpListen' | 'udpBind' | 'lookup'> & {
+export type Stack = Pick<Session, 'tcpConnect' | 'tcpListen' | 'lookup'> & {
+  /**
+   * A session's `udpBind`, with port 0 as above. With `{ private: true }`, port 0 takes a random private port even
+   * while a public one is free, as a lookup's socket does, for a socket that needs only answers.
+   */
+  udpBind: (local: Address, options?: { private?: boolean }) => Promise<UdpSocket>,
   /** Resolves once the tunnel stopped, with who stopped it. Never rejects. */
   closed: Promise<ClosedBy>,
   /** Closes the tunnel, and so every socket. Rejects with the relay's refusal while the session lasts. */
@@ -138,7 +144,8 @@ export const openStack = async (tunnel: IpTunnel, options: StackOptions = {}): P
       if (!isPublic(port)) throw stackError(ErrorCode.ADDRESS_NOT_AVAILABLE, 'the port is not a public port of the tunnel')
       return stackListen(engine, { ip: reachedAt(local, port), port }, backlog, tcp)
     },
-    udpBind: async (local) => {
+    udpBind: async (local, options) => {
+      if (!local.port && options?.private) return bindRandom(engine, isPublic, reachedAt(local, 0), udp)
       const port = local.port || engine.calls.stack_public_port(1)
       return stackUdpBind(engine, port, reachedAt(local, port), udp)
     },
