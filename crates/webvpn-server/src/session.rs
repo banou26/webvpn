@@ -739,8 +739,9 @@ impl<P> Registry<P> {
 
     /// Hands a request that ends a socket to its task, which answers it. When the task cannot take it, the session
     /// answers `Ok` itself: a full queue is a task stuck, which is aborted and gives its place back, and a socket gone
-    /// or ending is answered so that a repeated or late close never waits. An ending socket keeps its place until it
-    /// gives it back itself or is reaped, as a TCP socket that drains after its close does.
+    /// or ending is answered so that a repeated or late close never waits. A TCP socket that drains after its close
+    /// keeps its place until its task gives it back or is reaped. The queue of any other socket closes only once its
+    /// task gave its place back or ended, so a place it still holds is a failed task's, given back before the `Ok`.
     fn end(&self, id: u32, socket: u32, request: ClientPacket) -> Option<RelayPacket> {
         if self.sockets.get(&socket).is_some_and(|entry| Some(entry.kind) != kind_of(&request)) {
             return Some(error(id, Refusal::new(ErrorCode::UNKNOWN_SOCKET, "no open socket of this kind has this id")));
@@ -750,6 +751,9 @@ impl<P> Registry<P> {
                 Ok(()) => return None,
                 Err(TrySendError::Full(_)) => {
                     entry.abort.abort();
+                    give_back(&self.places, socket);
+                }
+                Err(TrySendError::Closed(_)) if entry.kind != SocketKind::Tcp => {
                     give_back(&self.places, socket);
                 }
                 Err(TrySendError::Closed(_)) => {}
@@ -1747,7 +1751,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_close_the_session_answers_itself_gives_back_the_place_of_a_stuck_socket_only() {
+    async fn a_close_the_session_answers_itself_frees_a_stuck_socket_and_not_a_draining_tcp_one() {
         let policy = Probe::opening(8);
         let metrics = Metrics::default();
         let mut registry = Registry::new(8, 0, Arc::default());
@@ -1756,12 +1760,44 @@ mod tests {
         let (requests, _queue) = mpsc::channel(1);
         let stuck = registry.register(&policy, RegisterSocket { requests, ..pending() }).unwrap();
         assert_eq!(registry.forward(1, stuck, ClientPacket::UdpDisconnect { id: 1, socket: stuck }, &metrics), None);
-        let ending = registry.register(&policy, pending()).unwrap();
+        let draining = registry.register(&policy, RegisterSocket { kind: SocketKind::Tcp, ..pending() }).unwrap();
         assert_eq!(policy.held(), 2);
-        for (id, socket) in [(2, stuck), (3, ending)] {
-            assert_eq!(registry.end(id, socket, ClientPacket::UdpClose { id, socket }), Some(RelayPacket::Ok { id }));
+        let closes = [
+            (stuck, ClientPacket::UdpClose { id: 2, socket: stuck }),
+            (draining, ClientPacket::TcpClose { id: 3, socket: draining }),
+        ];
+        for (id, (socket, close)) in (2..).zip(closes) {
+            assert_eq!(registry.end(id, socket, close), Some(RelayPacket::Ok { id }));
         }
         assert_eq!(policy.held(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_close_the_session_answers_for_a_failed_socket_gives_its_place_back_so_reap_tells_nothing() {
+        let policy = Probe::opening(8);
+        let mut registry = Registry::new(8, 8, Arc::default());
+        let panicking: Box<dyn FnOnce(u32) -> SocketFuture + Send> =
+            Box::new(|_| Box::pin(async { panic!("it panics") }));
+        let failed = [
+            (SocketKind::Udp, RegisterSocket { run: panicking, ..pending() }),
+            (SocketKind::Udp, failing(SocketKind::Udp, |_| {})),
+            (SocketKind::TcpListener, failing(SocketKind::TcpListener, |_| {})),
+            (SocketKind::IpTunnel, failing(SocketKind::IpTunnel, |_| {})),
+        ];
+        for (kind, register) in failed {
+            let socket = registry.register(&policy, register).unwrap();
+            // the task ended with its place held, and the client closes the socket before the session reaps it
+            let joined = next_ended(&mut registry).await;
+            let id = 10 + socket;
+            let close = match kind {
+                SocketKind::Udp => ClientPacket::UdpClose { id, socket },
+                SocketKind::TcpListener => ClientPacket::TcpUnlisten { id, socket },
+                _ => ClientPacket::IpClose { id, socket },
+            };
+            assert_eq!(registry.end(id, socket, close), Some(RelayPacket::Ok { id }), "{kind:?}");
+            assert_eq!(policy.held(), 0, "{kind:?} holds its place at the answer to its close");
+            assert_eq!(registry.reap(joined), None, "{kind:?} is told Closed after its close was answered");
+        }
     }
 
     #[tokio::test]
