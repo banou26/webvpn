@@ -11,6 +11,7 @@ use tokio::time::{timeout, Instant};
 use webvpn_proto::{ip, ClientPacket, ErrorCode, RelayPacket};
 
 use crate::flow::{Flows, MAX_FLOWS};
+use crate::hairpin::Hairpin;
 use crate::metrics::Counter;
 use crate::packet;
 use crate::policy::{Direction, Proto, Refusal, Session};
@@ -53,14 +54,13 @@ pub trait Forwarder: Send + Sync + 'static {
     }
 }
 
-/// Refuses to bind a UDP socket or a listener on one of the ports `forwarder` sends to tunnels.
-pub(crate) fn check_bind(forwarder: Option<&dyn Forwarder>, local: SocketAddr) -> Result<(), Refusal> {
-    match forwarder.and_then(|forwarder| forwarder.public_ports()) {
-        Some(ports) if ports.contains(&local.port()) => {
-            Err(Refusal::new(ErrorCode::ADDRESS_IN_USE, "the port is one of the relay's IP tunnels'"))
-        }
-        _ => Ok(()),
+/// Refuses to bind a UDP socket or a listener on one of the ports the host sends to IP tunnels: the forwarder's public
+/// ports, and those of the host's other relays.
+pub(crate) fn check_bind(hairpin: &Hairpin, local: SocketAddr) -> Result<(), Refusal> {
+    if hairpin.is_public(local.port()) {
+        return Err(Refusal::new(ErrorCode::ADDRESS_IN_USE, "the port is one of the relay's IP tunnels'"));
     }
+    Ok(())
 }
 
 /// One tunnel's end, as a [`Forwarder`] attached it.
@@ -192,19 +192,18 @@ async fn run<T: Transport, S: Session>(
     let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
     let (queue, mut queued) = mpsc::unbounded_channel();
     let flows = Mutex::new(Flows::new(MAX_FLOWS, end.first_port, end.ports));
-    // A tunnel with public ports sends TCP and UDP from no other tunnel's: the forwarder's network keeps a free source
-    // port toward a peer, so the peer's packets to that port would reach this tunnel and not the one that holds it.
-    // Public ports reach IPv4 addresses only.
-    let public_ports = forwarder.public_ports().filter(|_| end.ports > 0);
+    // A tunnel with public ports sends TCP and UDP from no other tunnel's, of this relay or another on the host: the
+    // forwarder's network keeps a free source port toward a peer, so the peer's packets to that port would reach this
+    // tunnel and not the one that holds it. Public ports reach IPv4 addresses only.
+    let (hairpin, has_ports) = (&session.relay.hairpin, end.ports > 0);
     let own_ports = end.first_port..=end.first_port.saturating_add(end.ports.saturating_sub(1));
     let foreign_port = |proto: Proto, header: &packet::Header| {
-        let Some(public_ports) = &public_ports else { return false };
-        if !matches!(proto, Proto::Tcp | Proto::Udp) || !header.source.is_ipv4() {
+        if !has_ports || !matches!(proto, Proto::Tcp | Proto::Udp) || !header.source.is_ipv4() {
             return false;
         }
         // `packet::check` passes a TCP or UDP packet only with its ports, the source port first
         let port = u16::from_be_bytes([header.upper[0], header.upper[1]]);
-        public_ports.contains(&port) && !own_ports.contains(&port)
+        hairpin.is_public(port) && !own_ports.contains(&port)
     };
 
     let mut from_forwarder = Box::pin(async {
@@ -716,13 +715,35 @@ mod tests {
         harness.control.send(ClientPacket::UdpBind { id: 3, local: local(0) }).await;
         assert!(matches!(harness.control.next().await, Some(RelayPacket::Socket { id: 3, .. })), "any free port binds");
 
-        let forwarder: &dyn Forwarder = &*harness.forwarder;
         for outside in [PUBLIC_PORTS - 1, PUBLIC_PORTS + 8] {
-            assert!(check_bind(Some(forwarder), local(outside)).is_ok(), "{outside}");
+            assert!(check_bind(&harness.relay.hairpin, local(outside)).is_ok(), "{outside}");
         }
-        assert!(check_bind(None, local(PUBLIC_PORTS)).is_ok(), "a relay with no forwarder binds any port");
-        let none = TestForwarder::new(MTU, 2);
-        assert!(check_bind(Some(&none), local(PUBLIC_PORTS)).is_ok(), "so does one whose tunnels have no ports");
+        let without = start(Config::default(), None, Auth::None, false).await;
+        assert!(check_bind(&without.relay.hairpin, local(PUBLIC_PORTS)).is_ok(), "a relay with no forwarder binds any");
+        let none = start(Config::default(), Some(TestForwarder::new(MTU, 2)), Auth::None, false).await;
+        assert!(check_bind(&none.relay.hairpin, local(PUBLIC_PORTS)).is_ok(), "so does one whose tunnels have none");
+    }
+
+    #[tokio::test]
+    async fn the_public_ports_of_another_relay_of_the_host_are_neither_bound_nor_sent_from() {
+        let other = PUBLIC_PORTS + 100..=PUBLIC_PORTS + 103;
+        let mut harness = with_ports(Config { other_public_ports: vec![other], ..Config::default() }).await;
+        let mut tunnel = harness.open(1, 0).await;
+        assert_eq!(tunnel.public, (Some(OWN), PUBLIC_PORTS, 4));
+        let local = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        harness.control.send(ClientPacket::TcpListen { id: 2, local: local(PUBLIC_PORTS + 100) }).await;
+        assert_eq!(code(&harness.control.next().await.unwrap()), (2, ErrorCode::ADDRESS_IN_USE));
+        harness.control.send(ClientPacket::UdpBind { id: 3, local: local(PUBLIC_PORTS + 103) }).await;
+        assert_eq!(code(&harness.control.next().await.unwrap()), (3, ErrorCode::ADDRESS_IN_USE));
+
+        // from the other relay's ports, in UDP and in TCP, then from the port past them
+        for (protocol, port) in [(UDP, PUBLIC_PORTS + 100), (TCP, PUBLIC_PORTS + 103)] {
+            tunnel.send(&v4(CLIENT_V4, SITE, protocol, 0, &[], &ports_back(port))).await;
+        }
+        let past = v4(CLIENT_V4, SITE, UDP, 0, &[], &ports_back(PUBLIC_PORTS + 104));
+        tunnel.send(&past).await;
+        assert_eq!(harness.forwarder.sent(1).await, [past]);
+        assert_eq!(harness.count(Counter::IpDroppedRefused), 2);
     }
 
     #[tokio::test]

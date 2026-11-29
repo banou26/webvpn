@@ -37,9 +37,8 @@ pub(crate) async fn bind<T: Transport, S: Session>(
     let Some(ClientPacket::UdpBind { id, local }) = requests.recv().await else {
         bail!("a UDP socket's first request is not its bind");
     };
-    let forwarder = session.relay.config.forwarder.as_deref();
     let allowed = session.policy.check_bind(Proto::Udp, local);
-    if let Err(refusal) = allowed.and_then(|()| crate::tunnel::check_bind(forwarder, local)) {
+    if let Err(refusal) = allowed.and_then(|()| crate::tunnel::check_bind(&session.relay.hairpin, local)) {
         session.release(socket);
         session.reply(error(id, refusal)).await;
         bail!("a UDP bind was refused");
@@ -960,7 +959,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_send_checks_the_lease_right_before_it_goes() {
-        let hairpin = Hairpin::new(vec![ip(OWN)]);
+        let hairpin = Hairpin::new(vec![ip(OWN)], Vec::new());
         let (receiver, target) = outside().await;
         let (sender, _) = outside().await;
         let bound = hairpin.register(Proto::Udp, target);
@@ -986,7 +985,7 @@ mod tests {
     #[tokio::test]
     async fn a_disconnect_keeps_the_port_and_drops_the_lease_only_with_the_peer() {
         let (udp, bound) = bind_port_locked(sa("127.0.0.1:0")).await.unwrap();
-        let hairpin = Hairpin::new(vec![ip(OWN)]);
+        let hairpin = Hairpin::new(vec![ip(OWN)], Vec::new());
         let _bound = hairpin.register(Proto::Udp, bound);
         let route = hairpin.own_route(Proto::Udp, sa(&format!("{OWN}:{}", bound.port()))).unwrap().unwrap();
         let connected = Mutex::new(route.lease);

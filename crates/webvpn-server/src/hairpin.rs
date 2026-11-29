@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -18,11 +19,12 @@ use crate::policy::{Proto, Refusal, Session};
 const KERNEL_IPV6: &str = "/proc/net/if_inet6";
 const REREAD: Duration = Duration::from_secs(1);
 
-/// The relay's own addresses and the ports sessions hold on them.
+/// The relay's own addresses, the ports sessions hold on them, and the ports the host sends to IP tunnels.
 pub(crate) struct Hairpin {
     given: Vec<IpAddr>,
     own: Arc<RwLock<Own>>,
     ports: Arc<Mutex<Ports>>,
+    public: Vec<RangeInclusive<u16>>,
 }
 
 /// A port a session bound, on record until this is dropped.
@@ -66,9 +68,16 @@ struct Ports {
 }
 
 impl Hairpin {
-    /// A relay whose own addresses are `own_addresses`, plus those [`Hairpin::watch_kernel_ipv6`] reads.
-    pub fn new(own_addresses: Vec<IpAddr>) -> Self {
-        Self { own: Arc::new(RwLock::new(Own::new(&own_addresses, &[]))), given: own_addresses, ports: Arc::default() }
+    /// A relay whose own addresses are `own_addresses`, plus those [`Hairpin::watch_kernel_ipv6`] reads, on a host that
+    /// sends the ports of `public_ports` to IP tunnels: the forwarder's public ports and the other relays'.
+    pub fn new(own_addresses: Vec<IpAddr>, public_ports: Vec<RangeInclusive<u16>>) -> Self {
+        let own = Arc::new(RwLock::new(Own::new(&own_addresses, &[])));
+        Self { own, given: own_addresses, ports: Arc::default(), public: public_ports }
+    }
+
+    /// Whether the host sends what reaches its own addresses on `port` to an IP tunnel, of this relay or another.
+    pub fn is_public(&self, port: u16) -> bool {
+        self.public.iter().any(|ports| ports.contains(&port))
     }
 
     /// Adds the node's public IPv6 addresses, as the kernel lists them, to the own addresses: now, then again every
@@ -316,7 +325,7 @@ mod tests {
     }
 
     fn relay(given: &[&str], kernel: &str) -> Hairpin {
-        let hairpin = Hairpin::new(given.iter().map(|s| ip(s)).collect());
+        let hairpin = Hairpin::new(given.iter().map(|s| ip(s)).collect(), Vec::new());
         *hairpin.own.write().unwrap() = Own::new(&hairpin.given, &parse_if_inet6(kernel).unwrap());
         hairpin
     }
@@ -495,7 +504,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
 
     #[test]
     fn without_own_addresses_everything_is_left_to_the_policy() {
-        let hairpin = Hairpin::new(Vec::new());
+        let hairpin = Hairpin::new(Vec::new(), Vec::new());
         let _bound = hairpin.register(Proto::Tcp, sa("0.0.0.0:41030"));
         for t in ["127.0.0.1:41030", "[::1]:41030", "198.51.100.1:41030", "[3000:1::1]:41030", "[fe80::1]:41030"] {
             assert_eq!(dial(&hairpin, Proto::Tcp, t), None, "{t}");
@@ -553,7 +562,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
 
     #[test]
     fn the_own_addresses_are_the_given_ones_then_the_public_ones_the_kernel_lists() {
-        assert_eq!(Hairpin::new(vec![ip("203.0.113.7")]).own_addresses(), [ip("203.0.113.7")]);
+        assert_eq!(Hairpin::new(vec![ip("203.0.113.7")], Vec::new()).own_addresses(), [ip("203.0.113.7")]);
         let read = relay(&["203.0.113.7", "3000:4::1"], IF_INET6).own_addresses();
         assert_eq!(read, ["203.0.113.7", "3000:4::1", "3000:1:2::5", "3000:1:3::aa", "3000:5::7"].map(ip));
     }
@@ -580,7 +589,8 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         assert!(read_if_inet6(Path::new("/nonexistent/if_inet6")).unwrap().is_empty());
         assert!(parse_if_inet6("").unwrap().is_empty());
         assert!(read_if_inet6(&std::env::temp_dir()).is_err(), "a path that cannot be read is an error");
-        assert!(Hairpin::new(Vec::new()).watch(std::env::temp_dir()).is_err(), "so is a first read that fails");
+        let unread = Hairpin::new(Vec::new(), Vec::new()).watch(std::env::temp_dir());
+        assert!(unread.is_err(), "so is a first read that fails");
         for garbled in [
             "3000 06 40 00 80 eth0",
             "30000001000200000000000000000005 06 zz 00 80 eth0",
@@ -620,7 +630,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
             std::fs::rename(&next, &path).unwrap();
         };
         put("30000001000200000000000000000005 06 40 00 80 eth0\n");
-        let hairpin = Hairpin::new(Vec::new());
+        let hairpin = Hairpin::new(Vec::new(), Vec::new());
         let reader = hairpin.watch(path.clone()).unwrap();
         assert_eq!(dial(&hairpin, Proto::Tcp, "[3000:1:2::5]:22"), REFUSED, "read at once");
 

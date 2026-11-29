@@ -1,6 +1,8 @@
 use std::env::VarError;
 use std::fmt::Display;
 use std::net::{IpAddr, Ipv4Addr};
+#[cfg(target_os = "linux")]
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -89,6 +91,8 @@ impl Settings {
             max_tunnel_packets_per_second: vars.tunnel_packets(defaults.max_tunnel_packets_per_second)?,
             #[cfg(target_os = "linux")]
             max_tunnels_per_session: vars.tunnels_per_session(defaults.max_tunnels_per_session)?,
+            #[cfg(target_os = "linux")]
+            other_public_ports: vars.other_ports(vars.port_blocks()?)?,
             ..defaults
         };
         let basic = Basic::default();
@@ -142,13 +146,14 @@ impl Settings {
 }
 
 /// The settings of IP tunnels, which only Linux has.
-const IP_TUNNEL_VARIABLES: [&str; 6] = [
+const IP_TUNNEL_VARIABLES: [&str; 7] = [
     "WEBVPN_IP_DEVICE",
     "WEBVPN_IP_POOL",
     "WEBVPN_MAX_TUNNEL_PACKETS_PER_SECOND",
     "WEBVPN_MAX_TUNNELS_PER_SESSION",
     "WEBVPN_IP_PORTS",
     "WEBVPN_IP_PORTS_PER_TUNNEL",
+    "WEBVPN_IP_OTHER_PORTS",
 ];
 
 struct Vars<F>(F);
@@ -209,7 +214,7 @@ impl<F: Fn(&str) -> Result<String, VarError>> Vars<F> {
 
     #[cfg(target_os = "linux")]
     fn ip_tunnel(&self, config: &Config) -> Result<Option<IpTunnel>> {
-        let [device, pool, _, _, ports, _] = IP_TUNNEL_VARIABLES;
+        let [device, pool, _, _, ports, ..] = IP_TUNNEL_VARIABLES;
         let blocks = self.port_blocks()?;
         if blocks.is_some() && !config.own_addresses.iter().any(IpAddr::is_ipv4) {
             bail!("{ports} needs the relay's public IPv4 address in WEBVPN_OWN_ADDRESSES, which tunnels are told");
@@ -226,17 +231,44 @@ impl<F: Fn(&str) -> Result<String, VarError>> Vars<F> {
     /// The tunnels' public ports: a range written `first-last`, in blocks of a number of ports, 8 by default.
     #[cfg(target_os = "linux")]
     fn port_blocks(&self) -> Result<Option<PortBlocks>> {
-        let [.., name, per_tunnel] = IP_TUNNEL_VARIABLES;
+        let [_, _, _, _, name, per_tunnel, _] = IP_TUNNEL_VARIABLES;
         let per_tunnel = self.or(per_tunnel, 8u16)?;
         let Some(range) = self.get(name)? else { return Ok(None) };
-        let parsed = range.split_once('-').and_then(|(first, last)| Some((first.parse().ok()?, last.parse().ok()?)));
-        let Some((first, last)) = parsed.filter(|&(first, last): &(u16, u16)| 0 < first && first <= last) else {
+        let Some((first, last)) = port_range(&range) else {
             bail!("{name} does not parse: write a range of ports from 1 to 65535 as first-last, such as 20000-29999");
         };
         if per_tunnel == 0 || u32::from(per_tunnel) > u32::from(last - first) + 1 {
             bail!("{} is 0 or more than the ports of {name}", IP_TUNNEL_VARIABLES[5]);
         }
         Ok(Some(PortBlocks { first, last, per_tunnel }))
+    }
+
+    /// The public ports of the host's other relays: ranges written `first-last`, separated by commas, each clear of
+    /// `own`, this relay's public ports, and under 49152 as those are.
+    #[cfg(target_os = "linux")]
+    fn other_ports(&self, own: Option<PortBlocks>) -> Result<Vec<RangeInclusive<u16>>> {
+        let name = IP_TUNNEL_VARIABLES[6];
+        let Some(value) = self.get(name)?.filter(|value| !value.trim().is_empty()) else { return Ok(Vec::new()) };
+        let ranges: Option<Vec<_>> =
+            value.split(',').map(|item| port_range(item.trim()).map(|(first, last)| first..=last)).collect();
+        let Some(ranges) = ranges else {
+            bail!(
+                "{name} does not parse: write ranges of ports from 1 to 65535 as first-last, separated by commas, such \
+                 as 20000-20999,21000-21999"
+            );
+        };
+        let overlaps =
+            |own: PortBlocks| ranges.iter().any(|range| own.first <= *range.end() && *range.start() <= own.last);
+        if own.is_some_and(overlaps) {
+            bail!("{name} overlaps {}: give each relay of the host a range of its own", IP_TUNNEL_VARIABLES[4]);
+        }
+        if ranges.iter().any(|range| *range.end() >= 49152) {
+            bail!(
+                "{name} reaches 49152, where a client's stack takes the ports of its own connections: no relay's \
+                 public ports reach it"
+            );
+        }
+        Ok(ranges)
     }
 
     /// The comma separated items, each trimmed and parsed. Not set, or set to nothing, is no item. An empty item is
@@ -256,6 +288,14 @@ impl<F: Fn(&str) -> Result<String, VarError>> Vars<F> {
             })
             .collect()
     }
+}
+
+/// The first and last port of `text`, written `first-last`, from 1 to 65535.
+#[cfg(target_os = "linux")]
+fn port_range(text: &str) -> Option<(u16, u16)> {
+    let (first, last) = text.split_once('-')?;
+    let (first, last): (u16, u16) = (first.parse().ok()?, last.parse().ok()?);
+    (0 < first && first <= last).then_some((first, last))
 }
 
 #[cfg(test)]
@@ -471,6 +511,36 @@ mod tests {
         }
         for range in ["1024-1999", "40000-49151"] {
             assert!(parse(&[&TUNNELS[..], &[("WEBVPN_IP_PORTS", range)]].concat()).is_ok(), "{range}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_public_ports_of_the_host_s_other_relays_take_ranges_clear_of_the_relay_s_own_and_under_49152() {
+        let settings = parse(&[("WEBVPN_IP_OTHER_PORTS", "31000-31039, 32000-32999")]).unwrap();
+        assert_eq!(settings.config.other_public_ports, [31000..=31039, 32000..=32999]);
+        assert!(parse(&[]).unwrap().config.other_public_ports.is_empty());
+        assert!(parse(&[("WEBVPN_IP_OTHER_PORTS", " ")]).unwrap().config.other_public_ports.is_empty());
+        let own = [&TUNNELS[..], &[("WEBVPN_IP_PORTS", "30000-30999")]].concat();
+        let beside = parse(&[&own[..], &[("WEBVPN_IP_OTHER_PORTS", "31000-31999,29000-29999")]].concat()).unwrap();
+        assert_eq!(beside.config.other_public_ports, [31000..=31999, 29000..=29999]);
+
+        let refused = |value: &'static str, more: &[(&'static str, &'static str)]| {
+            let said = refusal(&[more, &[("WEBVPN_IP_OTHER_PORTS", value)]].concat());
+            assert!(!said.contains(value), "{said:?} repeats the value");
+            said
+        };
+        for malformed in ["31000", "31000-", "0-10", "20-10", "1-65536", "a-b", "31000-31039,", "1-2,,3-4", "1-2;3-4"] {
+            let said = refused(malformed, &[]);
+            assert!(said.starts_with("WEBVPN_IP_OTHER_PORTS does not parse"), "{malformed}: {said}");
+        }
+        for overlapping in ["30999-31999", "29000-30000", "30500-30501", "1024-2000,29999-31000"] {
+            let said = refused(overlapping, &own);
+            assert!(said.starts_with("WEBVPN_IP_OTHER_PORTS overlaps WEBVPN_IP_PORTS"), "{overlapping}: {said}");
+        }
+        for reaching in ["40000-49152", "1024-2000,60000-60001"] {
+            let said = refused(reaching, &[]);
+            assert!(said.starts_with("WEBVPN_IP_OTHER_PORTS reaches 49152"), "{reaching}: {said}");
         }
     }
 

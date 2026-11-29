@@ -1,5 +1,6 @@
 use std::fmt;
 use std::net::IpAddr;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,6 +53,12 @@ pub struct Config {
     /// Where IP tunnels send their packets. `None` turns tunnels off: the relay's hello does not offer them, and
     /// `IpOpen` is answered `UNSUPPORTED`.
     pub forwarder: Option<Arc<dyn Forwarder>>,
+    /// The public ports of the other relays on the same host, such as the one a rollout replaces: the ranges of ports
+    /// the host sends to the IP tunnels of another relay process. The relay treats them as its forwarder's
+    /// [`public_ports`](Forwarder::public_ports): it binds no UDP socket or listener of a client there, and drops a
+    /// tunnel's packet from one of them as from another tunnel's port. Each range ends under 49152, as a forwarder's
+    /// does. Empty by default.
+    pub other_public_ports: Vec<RangeInclusive<u16>>,
     /// IP tunnels one session may hold at once, each also one of its sockets. A forwarder has few addresses and
     /// public ports to give, and this keeps one session from taking them all.
     pub max_tunnels_per_session: usize,
@@ -71,6 +78,7 @@ impl fmt::Debug for Config {
             .field("max_pending_sessions", &self.max_pending_sessions)
             .field("setup_timeout", &self.setup_timeout)
             .field("forwarder", &self.forwarder.is_some())
+            .field("other_public_ports", &self.other_public_ports)
             .field("max_tunnels_per_session", &self.max_tunnels_per_session)
             .field("max_tunnel_packets_per_second", &self.max_tunnel_packets_per_second)
             .finish()
@@ -88,6 +96,7 @@ impl Default for Config {
             max_pending_sessions: 256,
             setup_timeout: Duration::from_secs(15),
             forwarder: None,
+            other_public_ports: Vec::new(),
             // a page's network stack and a virtual machine each need one
             max_tunnels_per_session: 1,
             // 20000 packets of 1500 bytes are 240 Mbit/s, more than one client's network stack sends, while 20000
@@ -111,8 +120,10 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub fn new(config: Config) -> Arc<Self> {
+        let public = config.forwarder.as_ref().and_then(|forwarder| forwarder.public_ports());
+        let public = public.into_iter().chain(config.other_public_ports.iter().cloned()).collect();
         Arc::new(Self {
-            hairpin: Hairpin::new(config.own_addresses.clone()),
+            hairpin: Hairpin::new(config.own_addresses.clone(), public),
             dns: config.dns_upstream.clone().map(Dns::new),
             metrics: Arc::default(),
             stopping: CancellationToken::new(),
