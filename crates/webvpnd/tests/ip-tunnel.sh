@@ -276,6 +276,27 @@ echo "ok: the device queues 4096 packets toward the relay"
 WEBVPN_IP_DEVICE=webvpn1 WEBVPN_IP_POOL=13.0.0.8/29 WEBVPN_IP_USER=1 WEBVPN_IP_FLOWS_PER_ADDRESS=8 \
 	WEBVPN_IP_PORTS=31000-31039 WEBVPN_OWN_ADDRESSES=11.0.0.1 sh "$setup" up
 
+# Another firewall on the host, made after both setups, translates addresses at the usual priorities: it maps a public
+# port at the own address on to a port of the host, for packets from outside and for the host's own TCP connections,
+# and masquerades everything that leaves by out0. The setups' rules go first and decide for their pools and public
+# ports (checks 14, 26, 29 and 32).
+nft -f - <<'EOF'
+table ip other_firewall {
+	chain prerouting {
+		type nat hook prerouting priority -100; policy accept;
+		ip daddr 11.0.0.1 udp dport 30010 dnat to 11.0.0.1:7012
+	}
+	chain output {
+		type nat hook output priority -100; policy accept;
+		ip daddr 11.0.0.1 tcp dport 30008 dnat to 11.0.0.1:7012
+	}
+	chain postrouting {
+		type nat hook postrouting priority 100; policy accept;
+		oifname "out0" masquerade
+	}
+}
+EOF
+
 if [ -n "${WEBVPN_TEST_CAPTURE:-}" ]; then
 	for at in host:webvpn0 host:webvpn1 host:out0 host:out1 peer:peer0 peer:peer1; do
 		device=${at#*:}

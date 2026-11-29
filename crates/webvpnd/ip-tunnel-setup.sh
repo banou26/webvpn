@@ -237,10 +237,14 @@ $reach_input
 		iifname "$device" drop
 	}
 
+	# The address translation goes ahead of other programs' at the usual priorities, dstnat (-100) and srcnat (100): at
+	# one priority the table made last decides, and the first chain that translates a connection decides for it. Its
+	# rules match only this setup's pool and public ports, so going first takes nothing from the others. Numbers, since
+	# nft 1.0.6 takes no priority name in the output hook.
 $public_prerouting
 $reach_output
 	chain postrouting {
-		type nat hook postrouting priority srcnat; policy accept;
+		type nat hook postrouting priority 99; policy accept;
 $reach_postrouting
 		# A tunnel's TCP or UDP source port that is not one of its public ports leaves as a port where no public port
 		# lies and the node gives no socket a port. The kernel keeps a free source port, without looking at the node's
@@ -341,7 +345,7 @@ pool smaller or the range larger, so that every address holds a block"
 			add @inbound { ip daddr ct count over $flows } counter name inbound_over_ceiling drop"
 	public_forward="		oifname \"$device\" ct status dnat ct state new ct timeout set \"tunnel\" accept"
 	public_prerouting="	chain prerouting {
-		type nat hook prerouting priority dstnat; policy accept;
+		type nat hook prerouting priority -101; policy accept;
 		iifname != \"$device\" fib daddr type local ip protocol { tcp, udp } dnat ip to th dport map @public
 	}
 "
@@ -390,7 +394,7 @@ reach_rules() {
 		# program's map could send it to a reserved address behind another device, which the address it wrote hides.
 		iifname \"$device\" ct direction original ct status dnat oifgroup != $group drop"
 	public_prerouting="	chain prerouting {
-		type nat hook prerouting priority dstnat; policy accept;
+		type nat hook prerouting priority -101; policy accept;
 		iifgroup != $group fib daddr type local ip protocol { tcp, udp } dnat ip to th dport map @public
 		# A tunnel, of this setup or of another with these rules, reaches a public port at the own addresses only. At
 		# the host's other addresses, and at a port of the range that no block holds, its packet stays the host's, and
@@ -408,7 +412,7 @@ reach_rules() {
 	# among them, goes to the tunnel that holds the port. Only TCP: a tunnel's datagrams to the host would reach any
 	# program that held the port then, so the input chain takes none.
 	chain output_nat {
-		type nat hook output priority dstnat; policy accept;
+		type nat hook output priority -101; policy accept;
 		ip daddr { $own } dnat ip to tcp dport map @public
 	}
 
