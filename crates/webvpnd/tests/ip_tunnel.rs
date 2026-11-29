@@ -662,6 +662,7 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     // The peer fills the count of connections to the address's public ports, from as many source ports, and the
     // tunnel's own still pass. The reverse runs on the second tunnel, held open since check 7 left its address with no
     // connection.
+    let before = (counted("flows_over_ceiling").await, counted("inbound_over_ceiling").await);
     let peers: Vec<_> = (0..=FLOWS_PER_ADDRESS).map(|_| peer_socket(0)).collect();
     for peer in &peers[..usize::from(FLOWS_PER_ADDRESS)] {
         to_public_port(&mut fresh, peer).await;
@@ -675,7 +676,6 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
         }
     }
     to_public_port(&mut second, &peers[0]).await;
-    let before = (counted("flows_over_ceiling").await, counted("inbound_over_ceiling").await);
     fresh.send(&udp_packet((address, 41000 + FLOWS_PER_ADDRESS), (PEER, UDP_WHO), b"who")).await;
     within(peers[usize::from(FLOWS_PER_ADDRESS)].send_to(b"in", (OUTSIDE, fresh.first_port))).await.unwrap();
     fresh.quiet("an answer or a datagram to a public port past its ceiling").await;
