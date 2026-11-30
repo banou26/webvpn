@@ -154,12 +154,9 @@ pub(crate) async fn bind<T: Transport, S: Session>(
             }
             let peer = udp.peer_addr().ok();
             let is_connected = peer.is_some();
-            let (sent, to, onto) = if let Some(peer) = peer {
+            let (sent, sent_to) = if let Some(peer) = peer {
                 session.policy.relayed(Direction::Up, data.len()).await;
-                let sent = send_revalidated(&udp, None, lease, hairpin, &data).await;
-                // a connect while the datagram waited moved its peer
-                let (to, onto) = connected.lock().unwrap().unwrap_or((peer, None));
-                (sent, to, onto)
+                (send_revalidated(&udp, None, lease, hairpin, &data).await, (peer, None))
             } else {
                 let Some(remote) = remote else {
                     debug!(socket, "a packet with no destination, on a socket with no peer, was dropped");
@@ -174,13 +171,18 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                 };
                 session.policy.relayed(Direction::Up, data.len()).await;
                 let sent = send_revalidated(&udp, Some(route.dial), || route.lease, hairpin, &data).await;
-                (sent, route.dial, route.lease)
+                (sent, (route.dial, route.lease))
             };
             match sent {
                 LeaseSend::Sent(sent) => {
                     // Noted before the next await, so that no answer is read before it, and only while the session
                     // takes answers only, so that a policy that takes everything costs nothing more here.
                     if !session.policy.takes_unasked_udp() {
+                        // a connect while the datagram waited moved its peer
+                        let (to, onto) = match is_connected {
+                            true => connected.lock().unwrap().unwrap_or(sent_to),
+                            false => sent_to,
+                        };
                         let (mut noted, now) = (asked.lock().unwrap(), Instant::now());
                         noted.sent(to, now);
                         // A relay socket bound on every address, which the relay reaches at a loopback address,
