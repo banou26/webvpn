@@ -28,7 +28,8 @@ use crate::transport::{open_udp_bi_with_prefix, open_uni_with_prefix, SendHalf, 
 const UDP_PORT_LOCK_ATTEMPTS: usize = 3;
 
 /// The addresses and ports one socket remembers sending to: the most a hash table of 2048 slots holds. One and the
-/// time it was last sent to take 40 bytes and a slot one more, so a socket at the ceiling holds about 82 KiB for them.
+/// time it was last sent to take 40 bytes and a slot one more, so a socket at the ceiling holds about 82 KiB for them,
+/// 83,976 bytes measured, and 71,680 bytes more for a moment while it makes room.
 const MAX_ASKED: usize = 1792;
 
 /// Runs a socket a client asked for. `requests` yields its `UdpBind` first. `datagrams` yields the client's packets
@@ -507,7 +508,8 @@ impl Asked {
         if self.0.len() >= MAX_ASKED && !self.0.contains_key(&to) {
             // Taken out and put back: removed one at a time, they leave marks in the table that make it grow to twice
             // its slots under a steady stream of new addresses.
-            let mut kept: Vec<_> = self.0.drain().filter(|&(_, sent)| sent + UDP_LIFE > now).collect();
+            let mut kept = Vec::with_capacity(self.0.len());
+            kept.extend(self.0.drain().filter(|&(_, sent)| sent + UDP_LIFE > now));
             let keep = MAX_ASKED - MAX_ASKED / 8;
             if kept.len() > keep {
                 let pushed = kept.len() - keep;

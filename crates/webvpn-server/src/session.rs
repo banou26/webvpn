@@ -549,12 +549,14 @@ impl<T: Transport, S: Session> State<T, S> {
         let (requests, request_queue) = mpsc::channel(PER_SOCKET_CHANNEL_BUFFER);
         requests.try_send(request).expect("a new queue has room");
         let (datagrams, datagram_queue) = mpsc::channel(PER_SOCKET_CHANNEL_BUFFER);
-        let (end, ending) = mpsc::channel(1);
         let handle = self.handle.clone();
+        let mut end = None;
         let run: Box<dyn FnOnce(u32) -> SocketFuture + Send> = match kind {
             SocketKind::Tcp => Box::new(move |socket| Box::pin(crate::tcp::connect(handle, socket, request_queue))),
             SocketKind::TcpListener => {
                 let register = self.register.clone();
+                let (sender, ending) = mpsc::channel(1);
+                end = Some(sender);
                 Box::new(move |socket| {
                     Box::pin(crate::listener::listen(handle, socket, request_queue, register, ending))
                 })
@@ -564,10 +566,11 @@ impl<T: Transport, S: Session> State<T, S> {
                 Box::new(move |socket| Box::pin(crate::udp::bind(handle, socket, request_queue, datagram_queue, queue)))
             }
             SocketKind::IpTunnel => {
+                let (sender, ending) = mpsc::channel(1);
+                end = Some(sender);
                 Box::new(move |socket| Box::pin(crate::tunnel::open(handle, socket, request_queue, ending)))
             }
         };
-        let end = matches!(kind, SocketKind::TcpListener | SocketKind::IpTunnel).then_some(end);
         // The session answers a refused request itself, under the request's id.
         let register = RegisterSocket { kind, requests, datagrams, end, run, refused: Box::new(|_| {}) };
         self.sockets.register(&*self.handle.policy, register).err().map(|refusal| error(id, refusal))

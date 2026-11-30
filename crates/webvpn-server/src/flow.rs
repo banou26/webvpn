@@ -31,7 +31,8 @@ const OTHER_LIFE: Duration = Duration::from_secs(2 * 60);
 
 /// The flows one tunnel holds at most: the most a hash table of 4096 slots holds. A flow and its entry take 48 bytes
 /// and a slot one more, and the index of peers for fragments as many slots of 41 bytes, so a full table costs a
-/// tunnel about 360 KiB: 368,656 bytes measured, as many after a stream of new flows 40 times the bound.
+/// tunnel about 360 KiB: 368,656 bytes measured, as many after a stream of new flows 40 times the bound. Making room
+/// takes 172,032 bytes more for a moment, the flows held, 48 bytes each, set aside while the table is refilled.
 pub(crate) const MAX_FLOWS: usize = 3584;
 
 /// One flow, as the tunnel sent it.
@@ -224,7 +225,8 @@ impl Flows {
     fn make_room(&mut self, now: Instant) {
         // Taken out and put back: removed one at a time, they leave marks in the table that make it grow to twice its
         // slots under a steady stream of new flows.
-        let mut kept: Vec<_> = self.flows.drain().filter(|(flow, entry)| entry.until(flow.protocol) > now).collect();
+        let mut kept = Vec::with_capacity(self.flows.len());
+        kept.extend(self.flows.drain().filter(|(flow, entry)| entry.until(flow.protocol) > now));
         let keep = self.capacity - (self.capacity / 8).max(1);
         if kept.len() > keep {
             let pushed = kept.len() - keep;
