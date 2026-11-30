@@ -180,7 +180,8 @@ pub trait Session: Send + Sync + 'static {
     /// Whether the session keeps the sockets of `kind` it holds once it gave its identity up. The relay asks right
     /// after [`clear_auth`](Self::clear_auth) returned, for a session that held an identity, about the two kinds
     /// through which others reach a session first: [`SocketKind::TcpListener`] and [`SocketKind::IpTunnel`], once for
-    /// each it holds. `true`, the default, keeps them, so a policy that wraps another one forwards it.
+    /// each it holds. `true`, the default, keeps them, so a policy that wraps another one forwards it. Called on the
+    /// session's own loop, as `clear_auth` is, so it must not block: the session answers nothing meanwhile.
     ///
     /// On `false` the relay closes every one of them at once, as when it ends one itself: a listener's port is free, a
     /// tunnel's addresses and public ports go back to the forwarder, the place and the permit are given back, and then

@@ -191,8 +191,9 @@ relay has to end on its own is told with `Closed`, and is gone from then on.
 A relay may deliver to a UDP socket only the datagrams that answer it: those from an address and port the socket sent
 a datagram to. Such a relay keeps each address and port for a time it chooses, no less than two minutes after the
 last datagram the socket sent there, may forget the ones sent to longest ago when the socket sent to many, and drops
-the other datagrams and says nothing. A client cannot count on a UDP socket to hear first from a peer it has not sent
-to, and one that needs a quiet peer heard sends to it more often than every two minutes.
+the other datagrams and says nothing. A relay that begins to deliver only answers to a socket that took every datagram
+before may count only the datagrams the socket sends from then on. A client cannot count on a UDP socket to hear first
+from a peer it has not sent to, and one that needs a quiet peer heard sends to it more often than every two minutes.
 
 A datagram travels as a `UdpPacket`:
 

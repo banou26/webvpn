@@ -107,6 +107,8 @@ A socket stops counting toward these limits once its close is answered, so a cli
 
 A TCP connection a client holds takes two open files, a listener or a UDP socket one, and the connection of a session over the WebSocket one, in setup too. The program raises its open-files limit as far as the system allows, and says so in its log when the limit stays under twice `WEBVPN_MAX_SOCKETS`, plus `WEBVPN_MAX_SESSIONS` and the 256 sessions in setup, plus a few dozen for its own files.
 
+A UDP socket of `webvpnd` holds no memory for the addresses it sent to, since its rules take every datagram. A relay built on the library whose rules take only answers, for some sessions or for all ([unasked datagrams](/docs/embedding/#unasked-datagrams)), holds for each UDP socket of such a session up to 1792 addresses and ports it sent to, about 82 KiB for a socket that sent to that many, until the socket closes: size its memory for its UDP sockets times that, about 5 GiB for 65536 of them.
+
 Two limits have no setting. The relay holds 256 sessions in setup at once, and a client that arrives while 256 are in setup is turned away at once. A session has 15 seconds from its client's arrival to the client's hello, and is closed past that.
 
 ### Credentials
@@ -140,6 +142,8 @@ Each credential in the list is trimmed, so none can hold a comma or begin or end
 ### Own addresses
 
 The relay decides about its own addresses itself, before the rules above. A connection or a datagram to an address in `WEBVPN_OWN_ADDRESSES` reaches the client socket bound on the relay at that port, or is refused. With [IP tunnels](#ip-tunnels), a TCP connection to an IPv4 one on a tunnel's [public port](#public-ports) reaches that tunnel instead, when `up` was given the same address (see [users of one host](#users-of-one-host)): without it, the connection reaches whatever program of the host listens on that port. With `WEBVPN_WATCH_OWN_IPV6`, the relay also refuses the other addresses on the links of its own IPv6 addresses.
+
+A known limit, under any rules: a UDP socket that a client connected through an own address to another client's socket does not hear that socket's answers in two cases, when it is bound to one of the host's addresses and the other socket on every address, and when it is bound on every address and the other socket to one of the host's addresses while the own address is one the host holds. Without a connect, or with both bound alike, the answers arrive.
 
 Set `WEBVPN_OWN_ADDRESSES` to every public address of the relay's host. An address left out of it is a public address like any other, and a client that connects to it reaches whatever listens on that host.
 
@@ -295,7 +299,7 @@ With `--network host`, the relay binds its ports on the host itself, so no `-p` 
 - **Flows are bounded and forgotten when silent.** The relay keeps at most 3584 flows a tunnel, and forgets a flow silent for 2 minutes, 5 for UDP, and 2 hours 4 minutes for an open TCP connection. A client that needs a quiet flow kept sends on it more often than that.
 - **Packets may be dropped.** A tunnel is a link that may drop, when a queue is full or a packet is refused, and nothing is sent again.
 
-`webvpn_ip_packets_total` counts the tunnels' packets by direction, and `webvpn_ip_dropped_total` the relay's drops by reason. Packets the device drops when its queue is full reach no counter of the relay: they show as TX dropped in `ip -s link show dev webvpn0`.
+`webvpn_ip_packets_total` counts the tunnels' packets by direction, `webvpn_ip_dropped_total` the relay's drops by reason, and `webvpn_ip_open_requests_total` how it answered the requests for a tunnel. The reason `no_tunnel` counts the packets the device handed the relay for a tunnel address that no tunnel holds, such as those the peers of a tunnel that closed still send to its public ports, until they give up. Packets the device drops when its queue is full reach no counter of the relay: they show as TX dropped in `ip -s link show dev webvpn0`.
 
 ## Health, readiness and metrics
 
@@ -312,7 +316,7 @@ The HTTP listener speaks plain HTTP, on `127.0.0.1:8080` by default. It starts a
 curl http://127.0.0.1:8080/health
 ```
 
-The metrics include `webvpn_active_connections_total`, the open sessions, `webvpn_active_sockets`, `webvpn_bandwidth_bytes_total` by direction, and `webvpn_handshakes_total`. `webvpn_udp_dropped_total` counts the UDP datagrams the relay dropped, by reason. Its reason `unasked` counts the datagrams kept from a session's sockets because they answered nothing the socket sent, under a policy that takes only answers ([unasked datagrams](/docs/embedding/#unasked-datagrams)). On a public relay it counts the scans and stray datagrams of the internet too, so it rises with no client at fault. `webvpnd`'s rules take every datagram, so for it `unasked` stays at 0. `webvpn_ip_open_requests_total` counts the requests for an IP tunnel by how the relay answered them: `outcome="given"` for a tunnel given, and for a refusal its code, `unsupported` (the relay offers no tunnels), `refused`, `capacity`, `auth_required`, `no_stream` or `other` for any other code. No series carries a label about a client, an address or a destination.
+The metrics include `webvpn_active_connections_total`, the open sessions, `webvpn_active_sockets`, `webvpn_bandwidth_bytes_total` by direction, and `webvpn_handshakes_total`. `webvpn_udp_dropped_total` counts the UDP datagrams the relay dropped, by reason. Its reason `unasked` counts the datagrams kept from a session's sockets because they answered nothing the socket sent, under a policy that takes only answers ([unasked datagrams](/docs/embedding/#unasked-datagrams)). On a public relay it counts the scans and stray datagrams of the internet too, so it rises with no client at fault. `webvpnd`'s rules take every datagram, so for it `unasked` stays at 0. `webvpn_ip_open_requests_total` counts the requests for an IP tunnel by how the relay answered them: `outcome="given"` for a tunnel given, and for a refusal its code, `unsupported` (the relay offers no tunnels), `refused`, `capacity`, `auth_required`, `no_stream` or `other` for any other code. On `webvpnd`, `capacity` rises when the pool has no free address or a session or the relay holds as many sockets or tunnels as it allows, `auth_required` before a credential under `WEBVPN_CREDENTIALS`, and `other` when the TUN device failed, after which every request for a tunnel is refused until the relay restarts. `refused` stays at 0, and `unsupported` counts only a client that ignored the relay's hello. No series carries a label about a client, an address or a destination.
 
 ## The load probe
 
