@@ -96,8 +96,8 @@ pub enum Counter {
     IpDroppedDownDestination,
     /// IP tunnel packets from the forwarder that answer no flow their tunnel sent.
     IpDroppedUnasked,
-    /// UDP packets toward the client that answer nothing their socket sent, dropped because the session takes only
-    /// answers ([`Session::takes_unasked_udp`](crate::Session::takes_unasked_udp)).
+    /// UDP packets toward the client dropped because the session takes only answers and they are not one, as
+    /// [`Session::takes_unasked_udp`](crate::Session::takes_unasked_udp) counts them.
     UdpDroppedUnasked,
     /// `IpOpen` requests answered with a tunnel.
     IpOpenGiven,

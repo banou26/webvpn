@@ -18,7 +18,7 @@ anyhow = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 ```
 
-`webvpn-proto` holds the protocol's codes, which a [refusal](#refusals) carries. The two carriers are cargo features of `webvpn-server`, `webtransport` and `websocket`, both on by default. A program with one carrier turns the defaults off and names it: `default-features = false, features = ["websocket"]`.
+`webvpn-proto` holds the protocol's codes, which a [refusal](#refusals) carries. Name the same version of it as of `webvpn-server`: a refusal takes the codes of the `webvpn-proto` that `webvpn-server` builds with. The two carriers are cargo features of `webvpn-server`, `webtransport` and `websocket`, both on by default. A program with one carrier turns the defaults off and names it: `default-features = false, features = ["websocket"]`.
 
 Each carrier re-exports the crate its types come from, at the version `webvpn-server` builds with: `webtransport::wtransport` and `websocket::rustls`. A program takes them from there and needs no dependency of its own on them.
 
