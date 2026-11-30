@@ -156,9 +156,11 @@ pub trait Session: Send + Sync + 'static {
     /// sent there. An answer does not start them over, as a packet either way does for a UDP flow of an IP tunnel. A
     /// connected socket follows the same rule: the system keeps out all but its peer's datagrams, and those pass only
     /// as answers too. Addresses are compared as the datagrams went out and came in, so a datagram the relay turned
-    /// onto another session's socket, through one of the relay's own addresses, is answered by that socket. Any other
-    /// datagram is dropped before [`relayed`](Self::relayed), so it is neither metered nor paced, and is counted as
-    /// [`Counter::UdpDroppedUnasked`](crate::Counter::UdpDroppedUnasked).
+    /// onto another session's socket, through one of the relay's own addresses, is answered by that socket. Outside
+    /// the relay's own addresses that holds only for the address dialed: a socket bound to one of the host's addresses
+    /// that sends to a loopback address, where a program of the host bound on every address answers from the socket's
+    /// own address, does not hear it. Any other datagram is dropped before [`relayed`](Self::relayed), so it is
+    /// neither metered nor paced, and is counted as [`Counter::UdpDroppedUnasked`](crate::Counter::UdpDroppedUnasked).
     ///
     /// A socket notes where it sends only while this answers `false`, so under the default it notes nothing and holds
     /// nothing for it. The price: once a session falls back to answers only, as when it gives its identity up, a socket

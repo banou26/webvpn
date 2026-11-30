@@ -154,11 +154,12 @@ pub(crate) async fn bind<T: Transport, S: Session>(
             }
             let peer = udp.peer_addr().ok();
             let is_connected = peer.is_some();
-            let (sent, to) = if let Some(peer) = peer {
+            let (sent, to, onto) = if let Some(peer) = peer {
                 session.policy.relayed(Direction::Up, data.len()).await;
                 let sent = send_revalidated(&udp, None, lease, hairpin, &data).await;
                 // a connect while the datagram waited moved its peer
-                (sent, connected.lock().unwrap().map_or(peer, |(peer, _)| peer))
+                let (to, onto) = connected.lock().unwrap().unwrap_or((peer, None));
+                (sent, to, onto)
             } else {
                 let Some(remote) = remote else {
                     debug!(socket, "a packet with no destination, on a socket with no peer, was dropped");
@@ -172,7 +173,8 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                     }
                 };
                 session.policy.relayed(Direction::Up, data.len()).await;
-                (send_revalidated(&udp, Some(route.dial), || route.lease, hairpin, &data).await, route.dial)
+                let sent = send_revalidated(&udp, Some(route.dial), || route.lease, hairpin, &data).await;
+                (sent, route.dial, route.lease)
             };
             match sent {
                 LeaseSend::Sent(sent) => {
@@ -181,9 +183,9 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                     if !session.policy.takes_unasked_udp() {
                         let (mut noted, now) = (asked.lock().unwrap(), Instant::now());
                         noted.sent(to, now);
-                        // A socket bound to one address sends from it to a loopback address too, as to a relay socket
-                        // bound on every address, and such a socket answers from that address.
-                        if !bound.ip().is_unspecified() && to.ip().to_canonical().is_loopback() {
+                        // A relay socket bound on every address, which the relay reaches at a loopback address,
+                        // answers a socket bound to one address from that address.
+                        if !bound.ip().is_unspecified() && onto.is_some_and(|onto| hairpin.binds_every(&onto)) {
                             noted.sent(SocketAddr::new(bound.ip(), to.port()), now);
                         }
                     }
@@ -1573,6 +1575,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Only the socket the datagram went to answers it, not another one at the host's address and that port.
+    #[tokio::test]
+    async fn a_socket_at_the_host_address_and_the_port_of_a_relay_socket_on_loopback_does_not_answer() {
+        let Some(host) = host_address(ip("0.0.0.0"), "192.0.2.1:9") else { return };
+        let relay = Shared::new(Config { own_addresses: vec![ip(OWN)], ..Config::default() });
+        let opening = |local, policy| Opening { relay: relay.clone(), local, ..Opening::new(policy) };
+        let (a, a_local, mut a_stream) = opening(SocketAddr::new(host, 0), Probe::answers_only()).bind().await;
+        let (_b, b_local, mut b_stream) = opening(sa("127.0.0.1:0"), Probe::open()).bind().await;
+        a_stream.send(Some(SocketAddr::new(ip(OWN), b_local.port())), b"x").await;
+        b_stream.next().await;
+        let other = UdpSocket::bind(SocketAddr::new(host, b_local.port())).await.unwrap();
+        other.send_to(b"not an answer", SocketAddr::new(host, a_local.port())).await.unwrap();
+        until(|| a.metric(Counter::UdpDroppedUnasked) == 1).await;
     }
 
     #[tokio::test]

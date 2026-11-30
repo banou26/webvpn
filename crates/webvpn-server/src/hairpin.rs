@@ -174,6 +174,13 @@ impl Hairpin {
         owners.is_some_and(|owners| owners.iter().any(|&(_, owner)| owner == lease.owner))
     }
 
+    /// Whether the socket `lease` leads to is bound on every address.
+    pub fn binds_every(&self, lease: &Lease) -> bool {
+        let ports = self.ports.lock().unwrap();
+        let owners = ports.held.get(&(lease.proto, lease.port));
+        owners.is_some_and(|owners| owners.iter().any(|&(ip, owner)| owner == lease.owner && ip.is_unspecified()))
+    }
+
     /// `address` as a peer outside the relay knows it: a loopback address of a relay socket becomes the relay's
     /// public address of that family.
     pub fn public_spelling(&self, address: SocketAddr) -> SocketAddr {
