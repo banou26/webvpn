@@ -42,14 +42,15 @@ A relay:
 - After its `Hello`, writes nothing on the control stream before it has read the client's `Hello`, except such a
   `Bye`, and does not close the session before the client has answered or closed, except after such a `Bye` or when
   its setup time runs out.
-- After such a `Bye`, over WebTransport, does not close the session before the client has closed it or stopped the
-  control stream, or a second has passed; over the mux, closes the WebSocket with close code 4000 plus the `Bye`'s
-  code.
+- After such a `Bye`, over WebTransport, neither resets the control stream nor closes the session before the client
+  has closed it or stopped the control stream, or a second has passed since it began to send the `Bye`; over the mux,
+  closes the WebSocket with close code 4000 plus the `Bye`'s code.
 - Offers in its `Hello` only versions it serves.
 
 A client:
 
-- Ends the session with the code of a `Bye` that is the relay's first frame.
+- Ends the session with the code of a `Bye` that is the relay's first frame, also a code it does not know, and never
+  fails on the reason's encoding.
 - Closes the session with `VERSION_MISMATCH`, and writes nothing on the control stream, after a `Hello` that offers
   no version it speaks.
 - Writes its own `Hello` only in a version the relay's `Hello` offered.
@@ -376,7 +377,8 @@ A client that read a `Bye` closes the session at once. Over WebTransport the rel
 client to stop the control stream, at most a second, before its own: a browser may drop a stream it already received
 when the connection's close comes right behind it.
 
-A client that read a `Bye` takes the code and the reason from it. It takes the carrier's own only when no `Bye` came:
+A client that read a `Bye` takes the code and the reason from it: it keeps a code it does not know, and never fails
+on the reason's encoding. It takes the carrier's own only when no `Bye` came:
 WebTransport carries a code and a reason in its session close, and a WebSocket closes with close code 4000 plus the
 code. A browser shows a page no code of a QUIC connection close, which is why the `Bye` exists.
 
