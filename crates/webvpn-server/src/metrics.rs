@@ -162,7 +162,7 @@ impl Metrics {
 
     /// Every counter in the Prometheus text format, with `sessions` as the gauge of open sessions, `forwarder_full` as
     /// the packets the forwarder dropped for a full channel ([`Forwarder::dropped`](crate::Forwarder::dropped)) and
-    /// `no_tunnel` as those it dropped for an address no tunnel holds
+    /// `no_tunnel` as those it dropped for an address of the relay's network that no tunnel holds
     /// ([`Forwarder::dropped_no_tunnel`](crate::Forwarder::dropped_no_tunnel)). The series keep the names an earlier
     /// relay served them under, and no label says anything about a client, an address or a destination.
     pub fn render(&self, sessions: usize, forwarder_full: u64, no_tunnel: u64) -> String {

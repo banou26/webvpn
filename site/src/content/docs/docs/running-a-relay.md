@@ -299,7 +299,7 @@ With `--network host`, the relay binds its ports on the host itself, so no `-p` 
 - **Flows are bounded and forgotten when silent.** The relay keeps at most 3584 flows a tunnel, and forgets a flow silent for 2 minutes, 5 for UDP, and 2 hours 4 minutes for an open TCP connection. A client that needs a quiet flow kept sends on it more often than that.
 - **Packets may be dropped.** A tunnel is a link that may drop, when a queue is full or a packet is refused, and nothing is sent again.
 
-`webvpn_ip_packets_total` counts the tunnels' packets by direction, `webvpn_ip_dropped_total` the relay's drops by reason, and `webvpn_ip_open_requests_total` how it answered the requests for a tunnel. The reason `no_tunnel` counts the packets the device handed the relay for a tunnel address that no tunnel holds, such as those the peers of a tunnel that closed still send to its public ports, until they give up. Packets the device drops when its queue is full reach no counter of the relay: they show as TX dropped in `ip -s link show dev webvpn0`.
+`webvpn_ip_packets_total` counts the tunnels' packets by direction, `webvpn_ip_dropped_total` the relay's drops by reason, and `webvpn_ip_open_requests_total` how it answered the requests for a tunnel. The reason `no_tunnel` counts the packets the device handed the relay for an address of the relay's network that no tunnel holds, such as those the peers of a tunnel that closed still send to its public ports, until they give up. Packets the device drops when its queue is full reach no counter of the relay: they show as TX dropped in `ip -s link show dev webvpn0`.
 
 ## Health, readiness and metrics
 

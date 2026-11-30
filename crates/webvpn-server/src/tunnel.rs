@@ -66,9 +66,9 @@ pub trait Forwarder: Send + Sync + 'static {
         0
     }
 
-    /// The packets its network handed it since it was made for an address no tunnel holds, which it dropped, such as
-    /// those the peers of a tunnel that ended still send to its public ports. The relay serves them as
-    /// `webvpn_ip_dropped_total{reason="no_tunnel"}`. 0 for a forwarder that does not count them.
+    /// The packets its network handed it since it was made for an address of that network that no tunnel holds,
+    /// which it dropped, such as those the peers of a tunnel that ended still send to its public ports. The relay
+    /// serves them as `webvpn_ip_dropped_total{reason="no_tunnel"}`. 0 for a forwarder that does not count them.
     fn dropped_no_tunnel(&self) -> u64 {
         0
     }

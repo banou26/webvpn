@@ -63,6 +63,10 @@ impl Ipv4Pool {
         u32::MAX << (32 - self.prefix)
     }
 
+    fn contains(&self, address: Ipv4Addr) -> bool {
+        u32::from(address) & self.mask() == u32::from(self.network)
+    }
+
     fn size(&self) -> u32 {
         1 << (32 - self.prefix)
     }
@@ -130,11 +134,12 @@ impl FromStr for Ipv4Pool {
 /// refuses the tunnel with `CAPACITY`.
 ///
 /// A packet the device holds for an address goes to the tunnel given it, and is dropped and counted when that tunnel's
-/// channel is full ([`dropped`](Forwarder::dropped)) or no tunnel holds the address
-/// ([`dropped_no_tunnel`](Forwarder::dropped_no_tunnel)). A packet a tunnel sends is written to the device without
-/// waiting, and dropped when the device takes none now. The device is read on a thread of its own, which ends within a
-/// second of the forwarder being dropped, or once the device fails, which is logged and ends every tunnel: new ones are
-/// refused from then on. Nothing it logs or returns names an address or holds a packet.
+/// channel is full ([`dropped`](Forwarder::dropped)) or no tunnel holds the address, for an address of the relay's
+/// network ([`dropped_no_tunnel`](Forwarder::dropped_no_tunnel)). Any other packet the device holds, such as the host's
+/// own multicast, or one that is not IPv4, is dropped and not counted. A packet a tunnel sends is written to the device
+/// without waiting, and dropped when the device takes none now. The device is read on a thread of its own, which ends
+/// within a second of the forwarder being dropped, or once the device fails, which is logged and ends every tunnel: new
+/// ones are refused from then on. Nothing it logs or returns names an address or holds a packet.
 ///
 /// Linux only, with the `tun` feature.
 pub struct TunForwarder {
@@ -335,6 +340,10 @@ fn read(shared: Weak<Shared>) {
             }
             let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
             let tunnels = shared.tunnels.lock().unwrap();
+            // the host sends its own multicast into the device too, such as the reports of the groups it joins there
+            if !tunnels.walk.pool.contains(destination) {
+                continue;
+            }
             match tunnels.ends.get(&destination).map(|end| end.try_send(packet.to_vec())) {
                 Some(Ok(())) => {}
                 Some(Err(mpsc::error::TrySendError::Full(_))) => {
@@ -487,13 +496,15 @@ mod tests {
     }
 
     #[test]
-    fn a_packet_for_an_address_no_tunnel_holds_is_counted_and_one_a_tunnel_takes_is_not() {
+    fn a_packet_for_an_address_of_the_network_no_tunnel_holds_is_counted_and_no_other_is() {
         let (forwarder, host) = on_a_socket_pair("10.0.0.0/29");
         let mut end = forwarder.attach().unwrap();
         assert_eq!(end.ipv4, Some(ip("10.0.0.2")));
         host.send(&toward("10.0.0.2")).unwrap();
         eventually(|| end.packets.try_recv().is_ok_and(|packet| packet == toward("10.0.0.2")));
 
+        // a report the host sends for a group it joined on the device, read before the next packet
+        host.send(&toward("224.0.0.22")).unwrap();
         host.send(&toward("10.0.0.3")).unwrap();
         eventually(|| forwarder.dropped_no_tunnel() == 1);
         // a tunnel that ended, whose address no tunnel was given since
