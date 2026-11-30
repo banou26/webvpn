@@ -1612,6 +1612,17 @@ mod tests {
         assert_eq!(stream.next().await, (Some(peer_address), b"answer".to_vec()));
     }
 
+    // A datagram longer than IPv4 carries fails in the system, so its destination is no answer.
+    #[tokio::test]
+    async fn a_send_the_system_fails_makes_nothing_an_answer() {
+        let (harness, local, mut stream) = Opening::new(Probe::answers_only()).bind().await;
+        let (peer, peer_address) = outside().await;
+        stream.send(Some(peer_address), &vec![0; 65_520]).await;
+        until(|| harness.metric(Counter::UdpSendFailed) == 1).await;
+        peer.send_to(b"unasked", local).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+    }
+
     #[test]
     fn an_address_sent_to_is_answered_for_its_life_from_the_last_send_in_any_spelling() {
         const MS: Duration = Duration::from_millis(1);
