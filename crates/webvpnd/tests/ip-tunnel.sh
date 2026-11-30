@@ -322,10 +322,11 @@ WEBVPN_IP_DEVICE=webvpn1 WEBVPN_IP_POOL=198.18.0.8/29 WEBVPN_IP_USER=1 WEBVPN_IP
 # Another firewall on the host, made after both setups, translates addresses at the usual priorities: it maps a public
 # port at the own address on to a port of the host, for packets from outside and for the host's own TCP connections,
 # and masquerades everything that leaves by out0. The setups' rules go first and decide for their pools and public
-# ports (checks 14, 26, 29 and 32). It also takes a tunnel's datagram from port 40011 out of connection tracking, and,
-# ahead of the setups, maps a tunnel's datagram to port 7010 of any address on to the peer's sink at its private
-# address, as a container platform maps a port of the host on to a private address. The setup keeps both from leaving
-# (check 10).
+# ports (checks 14, 26, 29 and 32). It maps a port of the host's other address on to a closed port of the host, which a
+# tunnel's TCP segment that answers no connection must not reach (check 12). It also takes a tunnel's datagram from port
+# 40011 out of connection tracking, and, ahead of the setups, maps a tunnel's datagram to port 7010 of any address on to
+# the peer's sink at its private address, as a container platform maps a port of the host on to a private address. The
+# setup keeps both from leaving (check 10).
 nft -f - <<'EOF'
 table ip other_firewall {
 	chain raw {
@@ -339,6 +340,7 @@ table ip other_firewall {
 	chain prerouting {
 		type nat hook prerouting priority -100; policy accept;
 		ip daddr 11.0.0.1 udp dport 30010 dnat to 11.0.0.1:7012
+		ip daddr 12.0.0.1 tcp dport 7014 dnat to 12.0.0.1:7015
 	}
 	chain output {
 		type nat hook output priority -100; policy accept;

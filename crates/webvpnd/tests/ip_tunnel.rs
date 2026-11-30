@@ -1014,13 +1014,24 @@ async fn tunnels_reach_a_real_network_and_take_only_answers() {
     // the relay's own public address, OUTSIDE, the relay drops itself
     fresh.send(&whole(address, OUTSIDE_2, ICMP, &icmp_echo(0x1212, 1, b"host"))).await;
     fresh.send(&whole(address, OUTSIDE_2, TCP, &tcp((address, 40012), (OUTSIDE_2, HTTP_PORT), 1000, 0x02))).await;
-    // a segment of no connection the host opened: the host's TCP would answer it with a reset
-    let ack = tcp_acking((address, 40013), (OUTSIDE_2, HTTP_PORT), (1000, 1), 0x10);
+    // a segment of no connection the host opened, to a port another firewall of tests/ip-tunnel.sh maps on to a closed
+    // port of the host: the host's TCP would answer it with a reset
+    let ack = tcp_acking((address, 40013), (OUTSIDE_2, 7014), (1000, 1), 0x10);
     fresh.send(&whole(address, OUTSIDE_2, TCP, &ack)).await;
     fresh.quiet("an answer from the relay's host").await;
+    // A TCP opening of the host straight to the tunnel's address on a public port, which the relay passes: the
+    // tunnel's SYN and ACK answers a connection no map made, which the host's input chain does not take.
+    let port = fresh.first_port;
+    let opening = tokio::spawn(timeout(QUIET, TcpStream::connect((address, port))));
+    let syn = fresh.expect("the host's SYN", |p| p.protocol == TCP && p.ports().1 == port).await;
+    let (from, sequence) = (syn.ports().0, u32::from_be_bytes(syn.payload[4..8].try_into().unwrap()));
+    let answer = tcp_acking((address, port), (syn.source, from), (5000, sequence + 1), 0x12);
+    fresh.send(&whole(address, syn.source, TCP, &answer)).await;
+    assert!(opening.await.unwrap().is_err(), "the host's opening straight to a tunnel's address opened");
     assert_eq!(dropped("refused").await, before, "the relay sends them on: the host's rules drop them");
     println!(
-        "ok 12: an echo request, a TCP SYN and a TCP segment of no connection to the host's address get no answer"
+        "ok 12: an echo request, a TCP SYN and a TCP segment of no connection to the host's address get no answer, \
+         and a TCP opening of the host straight to a tunnel's address does not open"
     );
     session.close(fresh).await;
 
