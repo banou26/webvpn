@@ -15,6 +15,8 @@ const POLL_MAX_MS = 40
 // every stream but the control stream starts with this window, and the relay sends nothing past it
 const STREAM_WINDOW_BYTES = 1048576
 const OPEN = 1
+// a WebSocket close throws on a longer reason, in UTF-8 bytes
+const MAX_CLOSE_REASON_BYTES = 123
 
 type Send = { chunk: Uint8Array, at: number, resolve: () => void, reject: (error: unknown) => void }
 
@@ -175,7 +177,9 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
   const close = (code: number, reason: string) => {
     settle({ code, reason })
     try {
-      socket.close(4000 + code, reason.slice(0, 123))
+      // `encodeInto` takes whole characters only, so the cut falls on one
+      const { read } = new TextEncoder().encodeInto(reason, new Uint8Array(MAX_CLOSE_REASON_BYTES))
+      socket.close(4000 + code, reason.slice(0, read))
     } catch {}
   }
 

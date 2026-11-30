@@ -188,6 +188,13 @@ describe('the WebSocket mux', () => {
     expect(socket.closedWith).toEqual([4000, 'done'])
     expect(await ending).toEqual({ code: CloseCode.NORMAL, reason: 'done' })
   })
+
+  it('cuts a close reason to the 123 UTF-8 bytes a WebSocket close takes, on a character', async () => {
+    const { socket, carrier } = await mux()
+    // each character takes 2 bytes, so byte 123 falls inside one
+    carrier.close(CloseCode.SESSION_LIMIT, 'é'.repeat(100))
+    expect(socket.closedWith).toEqual([4003, 'é'.repeat(61)])
+  })
 })
 
 describe('an IP tunnel over the WebSocket mux', () => {
