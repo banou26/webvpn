@@ -137,40 +137,47 @@ describe('connect with the transport on auto', () => {
     vi.unstubAllGlobals()
   })
 
+  // `second` is what the WebSocket relay writes first, or nothing for a WebSocket that does not open
   const BRANCHES = [
     {
       name: 'a relay of another version over WebTransport, then a WebSocket that does not open',
       first: NEXT_MINOR,
-      webSocketOpens: false,
+      second: undefined,
       outcome: { closeCode: 2 },
     },
     {
       name: 'another end over WebTransport, then a WebSocket that does not open',
       first: bye(4, 'the relay is stopping'),
-      webSocketOpens: false,
+      second: undefined,
       outcome: { message: 'the WebSocket did not open', closeCode: undefined },
     },
     {
       name: 'a relay of another version over WebTransport, then a WebSocket session',
       first: NEXT_MINOR,
-      webSocketOpens: true,
+      second: encodeRelayPacket(hello(0, 'relay')),
       outcome: { carrier: 'websocket' },
+    },
+    {
+      name: 'a relay of another version over WebTransport, then a full relay over the WebSocket',
+      first: NEXT_MINOR,
+      second: bye(3, 'the relay is full'),
+      outcome: { closeCode: 2 },
     },
   ]
 
   it('rejects with the version refusal only when the WebSocket fails too', async () => {
-    for (const { name, first, webSocketOpens, outcome } of BRANCHES) {
+    for (const { name, first, second, outcome } of BRANCHES) {
       const webTransport = fakeWebTransport()
       webTransport.write(first)
       vi.stubGlobal('WebTransport', function () {
         return webTransport.transport
       })
       const socket = new FakeSocket()
-      socket.readyState = webSocketOpens ? 1 : 0
+      socket.readyState = second ? 1 : 0
       vi.stubGlobal('WebSocket', function () {
-        // once the carrier listens: a relay of this client's version, or a connection that never opened
+        // once the carrier listens
         setTimeout(() => {
-          if (webSocketOpens) socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket(hello(0, 'relay')))
+          if (second) socket.receive(MuxKind.DATA, CONTROL_STREAM, second)
           else socket.end(1006, '')
         })
         return socket
