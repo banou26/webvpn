@@ -1449,7 +1449,10 @@ mod tests {
     async fn a_send_held_by_pacing_across_a_reconnect_notes_the_peer_it_went_to() {
         let policy = Probe { unasked: AtomicBool::new(false), ..Probe::holding() };
         policy.down.add_permits(1);
-        let (mut harness, local, mut stream) = Opening::new(policy).bind().await;
+        // on every address: macOS ends a socket bound to one address at its disconnect
+        let opening = Opening { local: sa("0.0.0.0:0"), ..Opening::new(policy) };
+        let (mut harness, local, mut stream) = opening.bind().await;
+        let on_loopback = sa(&format!("127.0.0.1:{}", local.port()));
         let (first, first_address) = outside().await;
         let (second, second_address) = outside().await;
         let connect = |id, remote| ClientPacket::UdpConnect { id, socket: SOCKET, remote };
@@ -1460,11 +1463,11 @@ mod tests {
         assert_eq!(harness.ask(connect(3, second_address)).await, RelayPacket::Ok { id: 3 });
         harness.handle.policy.up.add_permits(1);
         assert_eq!(receive(&second).await.0, b"held");
-        second.send_to(b"answer", local).await.unwrap();
+        second.send_to(b"answer", on_loopback).await.unwrap();
         assert_eq!(stream.next().await, (Some(second_address), b"answer".to_vec()));
 
         assert_eq!(harness.ask(ClientPacket::UdpDisconnect { id: 4, socket: SOCKET }).await, RelayPacket::Ok { id: 4 });
-        first.send_to(b"never sent to", local).await.unwrap();
+        first.send_to(b"never sent to", on_loopback).await.unwrap();
         until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
     }
 
