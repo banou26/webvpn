@@ -179,7 +179,13 @@ pub(crate) async fn bind<T: Transport, S: Session>(
             match sent {
                 LeaseSend::Sent(sent) => {
                     // noted before the next await, so that no answer is read before it
-                    asked.lock().unwrap().sent(to, Instant::now());
+                    let (mut noted, now) = (asked.lock().unwrap(), Instant::now());
+                    noted.sent(to, now);
+                    // A socket bound to one address sends from it to a loopback address too, as to a relay socket bound
+                    // on every address, and such a socket answers from that address.
+                    if !bound.ip().is_unspecified() && to.ip().to_canonical().is_loopback() {
+                        noted.sent(SocketAddr::new(bound.ip(), to.port()), now);
+                    }
                     metrics.add(Counter::BytesUp, sent as u64);
                     metrics.add(Counter::UdpBytesDelivered, sent as u64);
                 }
@@ -1367,6 +1373,42 @@ mod tests {
             assert_eq!(a_stream.next().await.1, b"y", "an answer to {dialed}");
         }
         assert_eq!(a.metric(Counter::UdpDroppedUnasked), 1);
+    }
+
+    /// The address the host sends from toward `out`, from a socket bound to `every`, when it has a route there.
+    fn host_address(every: IpAddr, out: &str) -> Option<IpAddr> {
+        let probe = std::net::UdpSocket::bind(SocketAddr::new(every, 0)).ok()?;
+        probe.connect(out).ok()?;
+        probe.local_addr().ok().map(|local| local.ip())
+    }
+
+    // Through an own address that is the host's or another, the sender bound on every address or to the host's, and
+    // the other socket too. A socket bound on every address is dialed at its loopback address, and answers a socket
+    // bound to the host's address from that address. A host with no route out of a family skips that family.
+    #[tokio::test]
+    async fn an_answer_through_an_own_address_comes_whatever_each_socket_is_bound_to() {
+        let families = [(ip("0.0.0.0"), "192.0.2.1:9", OWN), (ip("::"), "[2001:db8::1]:9", "3000:1:2::1")];
+        for (every, out, elsewhere) in families {
+            let Some(host) = host_address(every, out) else { continue };
+            for own in [host, ip(elsewhere)] {
+                for (a_bound, b_bound) in [(every, every), (every, host), (host, every), (host, host)] {
+                    let relay = Shared::new(Config { own_addresses: vec![own], ..Config::default() });
+                    let opening = |bound, policy| {
+                        Opening { relay: relay.clone(), local: SocketAddr::new(bound, 0), ..Opening::new(policy) }
+                    };
+                    let (a, _, mut a_stream) = opening(a_bound, Probe::answers_only()).bind().await;
+                    let (_b, b_local, mut b_stream) = opening(b_bound, Probe::open()).bind().await;
+
+                    a_stream.send(Some(SocketAddr::new(own, b_local.port())), b"x").await;
+                    let (a_as_b_sees_it, _) = b_stream.next().await;
+                    b_stream.send(a_as_b_sees_it, b"y").await;
+                    let pairing = format!("A on {a_bound}, B on {b_bound}, through {own}");
+                    let answer = timeout(WAIT / 2, a_stream.next()).await.expect(&pairing);
+                    assert_eq!(answer.1, b"y", "{pairing}");
+                    assert_eq!(a.metric(Counter::UdpDroppedUnasked), 0, "{pairing}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
