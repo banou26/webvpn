@@ -999,6 +999,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tunnel_that_writes_from_its_own_public_port_to_another_s_gets_its_answers_with_no_flow_needed() {
+        // two tunnels of two ports each, clear of the one port the test's policy refuses: both get their ports
+        let mut forwarder = TestForwarder::new(MTU, 2);
+        forwarder.ports = 2;
+        let config = Config { max_tunnels_per_session: 2, ..Config::default() };
+        let mut harness = start(config, Some(forwarder), Auth::None, false).await;
+        let mut receiver = harness.open(1, 0).await;
+        let mut sender = harness.open(2, 1).await;
+        assert_eq!(receiver.public, (Some(OWN), PUBLIC_PORTS, 2));
+        assert_eq!(sender.public, (Some(OWN), PUBLIC_PORTS + 2, 2));
+        let (to, from) = (TestForwarder::addresses(0).0, TestForwarder::addresses(1).0);
+        let (theirs, mine) = (PUBLIC_PORTS, PUBLIC_PORTS + 2);
+        // the host keeps a held public port as the source: the receiver sees own:mine
+        let exchange =
+            [(TCP, mine, theirs, SYN, true), (TCP, theirs, mine, SYN | ACK, false), (TCP, mine, theirs, ACK, true)];
+        for (sent, (protocol, source, target, flags, forth)) in exchange.into_iter().enumerate() {
+            let (tunnel, at, peer) = if forth { (&mut sender, to, 0) } else { (&mut receiver, from, 1) };
+            let packet = v4(if forth { from } else { to }, OWN, protocol, 0, &[], &segment(source, target, flags));
+            tunnel.send(&packet).await;
+            assert_eq!(harness.forwarder.sent(sent + 1).await[sent], packet, "{sent}");
+            let turned = v4(OWN, at, protocol, 0, &[], &segment(source, target, flags));
+            assert!(harness.forwarder.deliver(peer, turned.clone()));
+            let tunnel = if forth { &mut receiver } else { &mut sender };
+            assert_eq!(tunnel.next().await, turned, "{sent}");
+        }
+        // the receiver's packet to own:mine passes whatever its flags, since mine is a public port; to a port of the
+        // span with no flow its peer began, it does not
+        receiver.send(&v4(to, OWN, TCP, 0, &[], &segment(theirs, mine, SYN))).await;
+        receiver.send(&v4(to, OWN, TCP, 0, &[], &segment(theirs, 61000, ACK))).await;
+        receiver.send(&v4(to, OWN, UDP, 0, &[], &segment(theirs, 61001, 0))).await;
+        eventually(|| harness.count(Counter::IpPacketsUp) + harness.count(Counter::IpDroppedRefused) == 6).await;
+        assert_eq!(harness.count(Counter::IpDroppedRefused), 2);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_s_packet_to_another_host_on_an_own_ipv6_link_is_refused() {
+        let mut harness = tunnelling(1).await;
+        // the relay holds 3000:1:2::5 on a /64 the kernel lists: any other address there is another host of the
+        // relay's own network, the router among them
+        harness.relay.hairpin.take_kernel_list("30000001000200000000000000000005 06 40 00 80    eth0\n");
+        let mut tunnel = harness.open(1, 0).await;
+        let neighbour = v6(CLIENT_V6, "3000:1:2::9".parse().unwrap(), UDP, &ports(53));
+        let beyond = v6(CLIENT_V6, "3000:1:3::9".parse().unwrap(), UDP, &ports(53));
+        tunnel.send(&neighbour).await;
+        tunnel.send(&beyond).await;
+        assert_eq!(harness.forwarder.sent(1).await, [beyond]);
+        assert_eq!(harness.count(Counter::IpDroppedRefused), 1);
+    }
+
+    #[tokio::test]
     async fn a_tunnel_whose_ports_the_policy_refuses_to_bind_has_none_and_takes_only_answers() {
         let mut harness = with_ports(Config::default()).await;
         let given = harness.open(1, 0).await;

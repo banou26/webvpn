@@ -577,6 +577,27 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn two_relays_of_one_host_each_given_the_other_s_public_ports_start() {
+        for (pool, ports, other, carrier, http) in [
+            ("198.18.0.0/28", "20000-20103", "21000-21103", "443", "8080"),
+            ("198.18.0.16/28", "21000-21103", "20000-20103", "444", "8081"),
+        ] {
+            let started = parse(&[
+                ("WEBVPN_IP_DEVICE", "webvpn0"),
+                ("WEBVPN_IP_POOL", pool),
+                ("WEBVPN_OWN_ADDRESSES", "203.0.113.7"),
+                ("WEBVPN_IP_PORTS", ports),
+                ("WEBVPN_IP_OTHER_PORTS", other),
+                ("WEBVPN_WEBTRANSPORT_PORT", carrier),
+                ("WEBVPN_WEBSOCKET_PORT", carrier),
+                ("WEBVPN_HTTP_PORT", http),
+            ]);
+            assert!(started.is_ok(), "{pool}: {:?}", started.err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_device_without_its_network_or_a_network_without_its_device_is_refused() {
         let alone = refusal(&[("WEBVPN_IP_DEVICE", "webvpn0")]);
         assert!(alone.starts_with("WEBVPN_IP_DEVICE is set without WEBVPN_IP_POOL"), "{alone}");

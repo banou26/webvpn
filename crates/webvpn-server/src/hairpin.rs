@@ -346,9 +346,16 @@ mod tests {
         s.parse().unwrap()
     }
 
+    impl Hairpin {
+        /// Takes `kernel` as the kernel's list of IPv6 addresses, which [`Hairpin::watch_kernel_ipv6`] reads.
+        pub(crate) fn take_kernel_list(&self, kernel: &str) {
+            *self.own.write().unwrap() = Own::new(&self.given, &parse_if_inet6(kernel).unwrap());
+        }
+    }
+
     fn relay(given: &[&str], kernel: &str) -> Hairpin {
         let hairpin = Hairpin::new(given.iter().map(|s| ip(s)).collect(), Vec::new());
-        *hairpin.own.write().unwrap() = Own::new(&hairpin.given, &parse_if_inet6(kernel).unwrap());
+        hairpin.take_kernel_list(kernel);
         hairpin
     }
 
@@ -689,6 +696,78 @@ fd000000000000000000000000000001 06 40 00 80    eth0
             assert_eq!(hairpin.is_own(sa(target).ip()), routed, "{target}");
         }
         assert!(hairpin.is_own(ip("203.0.113.7")) && !hairpin.is_own(ip("198.51.100.1")));
+    }
+
+    #[test]
+    fn is_own_and_own_route_agree_on_every_spelling_and_every_link() {
+        // the kernel's list above, and a 6to4 address that holds the public IPv4 address 11.0.0.7, which the relay then
+        // counts as its own too
+        let kernel = format!("{IF_INET6}20020b0000070000000000000000000a 06 30 00 80    eth0\n");
+        let hairpin = Hairpin::new(
+            ["203.0.113.7", "2001:db8::7", "::ffff:192.0.2.77"].iter().map(|s| ip(s)).collect(),
+            vec![30000..=30103, 31000..=31039],
+        );
+        hairpin.take_kernel_list(&kernel);
+        let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41040"));
+        let _held_udp = hairpin.register(Proto::Udp, sa("[::]:41041"));
+
+        let mut addresses: Vec<IpAddr> = Vec::new();
+        for v4 in ["203.0.113.7", "192.0.2.77", "11.0.0.7", "198.51.100.1", "127.0.0.1", "0.0.0.0", "8.8.8.8"] {
+            let v4: Ipv4Addr = v4.parse().unwrap();
+            let [a, b, c, d] = v4.octets();
+            let (high, low) = (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]));
+            addresses.push(IpAddr::V4(v4));
+            for segments in [
+                [0, 0, 0, 0, 0, 0xffff, high, low],
+                [0, 0, 0, 0, 0, 0, high, low],
+                [0, 0, 0, 0, 0xffff, 0, high, low],
+                [0x64, 0xff9b, 0, 0, 0, 0, high, low],
+                [0x2002, high, low, 0, 0, 0, 0, 1],
+                [0x2002, high, low, 0xffff, 1, 2, 3, 4],
+                // near misses: NAT64's local-use prefix and a mapped spelling with a stray bit
+                [0x64, 0xff9b, 1, 0, 0, 0, high, low],
+                [0, 0, 0, 0, 1, 0xffff, high, low],
+            ] {
+                addresses.push(IpAddr::V6(Ipv6Addr::from(segments)));
+            }
+        }
+        for v6 in [
+            "2001:db8::7", "2001:db8::8", "3000:1:2::5", "3000:1:2::9", "3000:1:2:0:ffff::1", "3000:1:3::aa",
+            "3000:1:3::bb", "3000:1:3:1::1", "3000:4::1", "3000:4:0:ffff::1", "3000:4:ffff::1", "3000:5::7",
+            "3000:5::9", "fd00::1", "fd00::2", "fe80::1", "::1", "::", "2002:b00:7::1", "2002:b00:8::1",
+        ] {
+            addresses.push(ip(v6));
+        }
+        // a fixed walk through the whole address space, and through each own link's prefix
+        let mut state: u128 = 0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c834;
+        let mut next = || {
+            state = state.wrapping_mul(0x2360_ed05_1fc6_5da4_4385_df64_9fcc_f645).wrapping_add(1442695040888963407);
+            state
+        };
+        for _ in 0..4000 {
+            let bits = next();
+            addresses.push(IpAddr::V6(Ipv6Addr::from_bits(bits)));
+            addresses.push(IpAddr::V4(Ipv4Addr::from_bits((bits >> 64) as u32)));
+            for (net, length) in [("3000:1:2::", 64), ("3000:1:3::", 64), ("3000:4::", 48), ("2002:b00:7::", 48)] {
+                let net = net.parse::<Ipv6Addr>().unwrap().to_bits();
+                let host = next() & (u128::MAX >> length);
+                addresses.push(IpAddr::V6(Ipv6Addr::from_bits(net | host)));
+            }
+        }
+        let (mut own, mut checked) = (0, 0);
+        for &address in &addresses {
+            for proto in [Proto::Tcp, Proto::Udp, Proto::Other(47)] {
+                for port in [0, 22, 30000, 31039, 41040, 41041, 61000] {
+                    let target = SocketAddr::new(address, port);
+                    let routed = hairpin.own_route(proto, target).is_some();
+                    assert_eq!(hairpin.is_own(address), routed, "{proto:?} {target}");
+                    own += usize::from(routed);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(own > 0 && own < checked);
+        assert!(hairpin.is_own(ip("11.0.0.7")), "the IPv4 address a kernel's 6to4 address holds");
     }
 
     #[test]

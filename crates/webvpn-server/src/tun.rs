@@ -557,4 +557,47 @@ mod tests {
         let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/28"), blocks).err().unwrap().to_string();
         assert!(error.contains("does not exist"), "a range under 49152 is taken: {error}");
     }
+
+    #[test]
+    fn every_pool_and_block_size_takes_only_the_range_that_ends_with_the_last_block() {
+        let (mut taken, mut refused) = (0, 0);
+        for prefix in 8..=30u8 {
+            let ipv4 = Ipv4Pool::new(Ipv4Addr::new(10, 0, 0, 0), prefix).unwrap();
+            let addresses = (1u32 << (32 - prefix)) - 3;
+            for per_tunnel in [1u16, 2, 3, 7, 8, 13, 64, 255, 1000, 4096, 49151] {
+                for first in [1u16, 1024, 20000, 40000, 49100, 49151] {
+                    let open = |last: u32| {
+                        let blocks = Some(PortBlocks { first, last: last as u16, per_tunnel });
+                        let error = TunForwarder::open("webvpn-none0", ipv4, blocks).err().unwrap().to_string();
+                        assert!(!error.contains("10.0."), "{error}");
+                        error
+                    };
+                    let exact = u64::from(first) + u64::from(addresses) * u64::from(per_tunnel) - 1;
+                    if exact >= 49152 {
+                        // no range under 49152 holds a block for every address
+                        let error = open(49151);
+                        assert!(error.contains("blocks"), "/{prefix} {per_tunnel} {first}: {error}");
+                        continue;
+                    }
+                    let exact = exact as u32;
+                    let error = open(exact);
+                    assert!(error.contains("does not exist"), "/{prefix} {per_tunnel} {first}-{exact}: {error}");
+                    taken += 1;
+                    for past in [exact + 1, exact + u32::from(per_tunnel), 49151] {
+                        if past > exact && past < 49152 {
+                            let error = open(past);
+                            let said = format!("end the range at {exact}");
+                            assert!(error.contains(&said), "/{prefix} {per_tunnel} {first}-{past}: {error}");
+                            refused += 1;
+                        }
+                    }
+                    if exact > u32::from(first) {
+                        let error = open(exact - 1);
+                        assert!(error.contains("blocks"), "/{prefix} {per_tunnel} {first}-{}: {error}", exact - 1);
+                    }
+                }
+            }
+        }
+        assert!(taken > 100 && refused > 100);
+    }
 }

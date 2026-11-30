@@ -323,6 +323,9 @@ mod tests {
     const MORE_FRAGMENTS: u16 = 0x2000;
     const MINUTE: Duration = Duration::from_secs(60);
     const MS: Duration = Duration::from_millis(1);
+    const TCP_PSH: u8 = 0x08;
+    const TCP_ECE: u8 = 0x40;
+    const TCP_CWR: u8 = 0x80;
 
     /// A TCP or UDP header from `source` to `target`, with TCP's `flags`.
     fn ports(source: u16, target: u16, flags: u8) -> Vec<u8> {
@@ -784,7 +787,9 @@ mod tests {
     #[test]
     fn a_tcp_segment_to_a_public_port_begins_a_flow_only_as_a_syn_without_an_ack() {
         let mut table = Table::public(MAX_FLOWS, 30000, 8);
-        for flags in [TCP_ACK, TCP_SYN | TCP_ACK, TCP_RST, TCP_RST | TCP_ACK, TCP_FIN | TCP_ACK, 0] {
+        for flags in [
+            TCP_ACK, TCP_ACK | TCP_PSH, TCP_SYN | TCP_ACK, TCP_RST, TCP_RST | TCP_ACK, TCP_FIN, TCP_FIN | TCP_ACK, 0,
+        ] {
             assert_eq!(table.admit(&down(TCP, &ports(50000, 30000, flags))), UNASKED, "flags {flags:#x}");
         }
         assert_eq!(table.flows.len(), 0);
@@ -796,6 +801,66 @@ mod tests {
         let forgotten = TCP_OPEN_LIFE + MS;
         assert_eq!(table.admit_at(forgotten, &down(TCP, &ports(50000, 30000, TCP_ACK))), UNASKED);
         assert_eq!(table.admit_at(forgotten, &down(TCP, &ports(50000, 30000, TCP_SYN))), Ok(()));
+    }
+
+    #[test]
+    fn a_syn_sent_again_passes_on_its_flow_and_a_syn_that_asks_for_ecn_begins_one() {
+        let mut table = Table::public(MAX_FLOWS, 30000, 8);
+        let syn = down(TCP, &ports(50000, 30000, TCP_SYN));
+        for at in [0, 1, 3] {
+            assert_eq!(table.admit_at(Duration::from_secs(at), &syn), Ok(()), "{at} s");
+        }
+        assert_eq!(table.flows.len(), 1);
+        assert_eq!(table.admit(&down(TCP, &ports(50001, 30000, TCP_SYN | TCP_ECE | TCP_CWR))), Ok(()));
+        assert_eq!(table.flows.len(), 2);
+    }
+
+    #[test]
+    fn the_answers_to_the_tunnel_s_own_syn_pass_also_on_a_public_port_and_in_a_simultaneous_open() {
+        let mut table = Table::public(MAX_FLOWS, 30000, 8);
+        // from one of its public ports
+        table.send(&up(TCP, &ports(30000, 443, TCP_SYN)));
+        assert_eq!(table.admit(&down(TCP, &ports(443, 30000, TCP_SYN | TCP_ACK))), Ok(()));
+        table.send(&up(TCP, &ports(30000, 443, TCP_ACK)));
+        assert_eq!(table.admit(&down(TCP, &ports(443, 30000, TCP_ACK | TCP_PSH))), Ok(()));
+        // from a port that is not public
+        table.send(&up(TCP, &ports(40000, 443, TCP_SYN)));
+        assert_eq!(table.admit(&down(TCP, &ports(443, 40000, TCP_SYN | TCP_ACK))), Ok(()));
+        // a simultaneous open on a public port, the tunnel's SYN first, then the peer's
+        table.send(&up(TCP, &ports(30001, 5000, TCP_SYN)));
+        assert_eq!(table.admit(&down(TCP, &ports(5000, 30001, TCP_SYN))), Ok(()));
+        assert_eq!(table.admit(&down(TCP, &ports(5000, 30001, TCP_SYN | TCP_ACK))), Ok(()));
+        assert_eq!(table.admit(&down(TCP, &ports(5001, 30002, TCP_SYN))), Ok(()));
+        table.send(&up(TCP, &ports(30002, 5001, TCP_SYN)));
+        assert_eq!(table.admit(&down(TCP, &ports(5001, 30002, TCP_SYN | TCP_ACK))), Ok(()));
+    }
+
+    #[test]
+    fn an_inbound_connection_a_full_table_pushed_out_passes_again_once_the_tunnel_sends_on_it() {
+        let mut table = Table::public(8, 30000, 8);
+        assert_eq!(table.admit(&down(TCP, &ports(5000, 30000, TCP_SYN))), Ok(()));
+        table.send(&up(TCP, &ports(30000, 5000, TCP_SYN | TCP_ACK)));
+        assert_eq!(table.admit(&down(TCP, &ports(5000, 30000, TCP_ACK))), Ok(()));
+        // eight open connections of the tunnel's own, each newer: the ninth flow pushes the oldest out
+        for port in 1..=8u16 {
+            let at = MINUTE + u32::from(port) * MS;
+            table.send_at(at, &up(TCP, &ports(40000 + port, 443, TCP_SYN)));
+            assert_eq!(table.admit_at(at, &down(TCP, &ports(443, 40000 + port, TCP_SYN | TCP_ACK))), Ok(()));
+            table.send_at(at, &up(TCP, &ports(40000 + port, 443, TCP_ACK)));
+        }
+        let later = 2 * MINUTE;
+        let next = down(TCP, &ports(5000, 30000, TCP_ACK | TCP_PSH));
+        assert_eq!(table.admit_at(later, &next), UNASKED);
+        // the tunnel's segment on it makes a flow of the tunnel's own again, which answers no peer of an own address
+        let segment = up(TCP, &ports(30000, 5000, TCP_ACK));
+        let answers = |table: &Table| {
+            let (_, header) = packet::check(&segment, Some(CLIENT_V4), Some(CLIENT_V6)).expect("a packet that passes");
+            table.flows.answers_inbound(&header, table.start + later)
+        };
+        assert!(!answers(&table));
+        table.send_at(later, &segment);
+        assert_eq!(table.admit_at(later, &next), Ok(()));
+        assert!(!answers(&table));
     }
 
     #[test]

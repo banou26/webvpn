@@ -1253,4 +1253,73 @@ pub(crate) mod tests {
             assert_eq!(session.relay.metrics.get(Counter::InboundAnnounced), 0);
         }
     }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_to_the_own_address_reaches_a_public_port_and_nothing_else_there() {
+        // The own address is 127.0.0.1, which the test's resolver answers, and a listener of the test stands in for the
+        // host's map on the public port. The policy reaches public addresses only: the own address is never asked.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let only = port..=port;
+        let mut forwarder = testing::TestForwarder::new(1400, 1);
+        (forwarder.first_port, forwarder.ports) = (port, 1);
+        let forwarder: Arc<dyn crate::tunnel::Forwarder> = Arc::new(forwarder);
+        for (label, other, forwarder) in [
+            ("other_public_ports", vec![only.clone()], None),
+            ("the forwarder's public ports", Vec::new(), Some(forwarder)),
+            ("neither", Vec::new(), None),
+        ] {
+            let config = Config {
+                own_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                other_public_ports: other,
+                forwarder,
+                dns_upstream: Some(resolver().await),
+                ..Config::default()
+            };
+            let (transport, _client) = testing::session(CLIENT);
+            let (session, mut replies) = handle(transport, Basic::default().admit(CLIENT).unwrap(), config);
+            let name = ClientPacket::TcpConnectName { id: 1, port, query: query(1) };
+            let (reply, _task, _requests) = start(&session, &mut replies, 1, name).await;
+            let dialed = timeout(Duration::from_millis(300), listener.accept()).await.is_ok();
+            if label == "neither" {
+                assert_eq!(code(&reply), (1, ErrorCode::REFUSED));
+                assert!(!dialed);
+            } else {
+                let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                assert!(matches!(reply, RelayPacket::Socket { id: 1, remote: Some(remote), .. } if remote == target));
+                assert!(dialed, "{label}");
+                // a port of the own address that is not public is not dialed
+                let other = ClientPacket::TcpConnectName { id: 2, port: port.wrapping_add(1), query: query(1) };
+                let (reply, ..) = start(&session, &mut replies, 2, other).await;
+                assert_eq!(code(&reply), (2, ErrorCode::REFUSED), "{label}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connect_to_the_own_address_in_any_spelling_on_a_public_port_dials_its_ipv4_spelling() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let only = port..=port;
+        let config = Config {
+            own_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            other_public_ports: vec![only],
+            ..Config::default()
+        };
+        let (transport, _client) = testing::session(CLIENT);
+        let (session, mut replies) = handle(transport, Basic::default().admit(CLIENT).unwrap(), config);
+        // the address itself, then mapped, compatible, translated, NAT64 and 6to4
+        let spellings = [
+            "127.0.0.1", "::ffff:127.0.0.1", "::127.0.0.1",
+            "::ffff:0:127.0.0.1", "64:ff9b::127.0.0.1", "2002:7f00:1::1",
+        ];
+        for (at, spelled) in spellings.into_iter().enumerate() {
+            let id = at as u32 + 1;
+            let connect = ClientPacket::TcpConnect { id, remote: SocketAddr::new(spelled.parse().unwrap(), port) };
+            let (reply, _task, _requests) = start(&session, &mut replies, id, connect).await;
+            let (_, from) = within(listener.accept()).await.unwrap();
+            assert!(matches!(reply, RelayPacket::Socket { .. }), "{spelled}: {reply:?}");
+            assert!(from.ip().is_ipv4(), "{spelled}: dialed in its IPv4 spelling");
+        }
+    }
 }
