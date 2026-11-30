@@ -22,8 +22,8 @@ const frame = (type: number, body: Uint8Array) => {
 // the 4 bytes after the version are whatever that version puts there
 const helloOf = (major: number, minor: number, tail = new Uint8Array(0)) =>
   frame(0x00, concat(Uint8Array.of(0x57, 0x56, 0x50, 0x4e, major, minor, 0xff, 0xff, 0xff, 0xff), tail))
-const bye = (code: number, reason: string) => {
-  const body = concat(new Uint8Array(4), new TextEncoder().encode(reason))
+const bye = (code: number, reason: string | Uint8Array) => {
+  const body = concat(new Uint8Array(4), typeof reason === 'string' ? new TextEncoder().encode(reason) : reason)
   new DataView(body.buffer).setUint32(0, code)
   return frame(0x21, body)
 }
@@ -61,6 +61,12 @@ const CASES = [
   },
   { name: 'a bye of another code as the first frame', chunks: [bye(4, 'the relay is stopping')], closeCode: 4 },
   { name: 'a bye of 4 bytes, with no reason, as the first frame', chunks: [bye(3, '')], closeCode: 3 },
+  { name: 'a bye with a code a later version adds, as the first frame', chunks: [bye(7, 'moved')], closeCode: 7 },
+  {
+    name: 'a bye with a reason that is not UTF-8, as the first frame',
+    chunks: [bye(3, Uint8Array.of(0xff, 0xfe, 0x80))],
+    closeCode: 3,
+  },
 ]
 
 /** The relay's end of a carrier: what it writes on the control stream, and what the client wrote and closed with. */
