@@ -237,6 +237,11 @@ it('a hello suits only the same minor while the major is 0', () => {
   expect(() => decodeRelayPacket(notWebVpn)).toThrow('not a WebVPN hello')
 })
 
+// every version keeps them (spec/protocol.md, What every version keeps), and an embedder compares closeCode with them
+it('the session close codes keep their numbers', () => {
+  expect(CloseCode).toEqual({ NORMAL: 0, PROTOCOL_ERROR: 1, VERSION_MISMATCH: 2, SESSION_LIMIT: 3, RESTARTING: 4, LOST: 5 })
+})
+
 it('an agent is cut at 255 bytes on a character', () => {
   const decoded = decodeClientPacket(encodeClientPacket(hello(0, 'é'.repeat(200))))
   expect(decoded?.packet).toMatchObject({ agent: 'é'.repeat(127) })

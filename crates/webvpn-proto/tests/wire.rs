@@ -274,6 +274,13 @@ fn a_hello_suits_only_the_same_minor_while_the_major_is_0() {
     assert!(matches!(RelayPacket::decode(&not_webvpn), Err(DecodeError::Invalid(_))));
 }
 
+// Every version keeps them (spec/protocol.md, What every version keeps), and a client of any version reads them.
+#[test]
+fn the_session_close_codes_keep_their_numbers() {
+    use close::*;
+    assert_eq!([NORMAL, PROTOCOL_ERROR, VERSION_MISMATCH, SESSION_LIMIT, RESTARTING, LOST], [0, 1, 2, 3, 4, 5]);
+}
+
 #[test]
 fn an_agent_is_cut_at_255_bytes_on_a_character() {
     let mut written = Vec::new();

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { connect, WebVpnError } from '../src'
 import { concat } from '../src/context'
-import { CloseCode, CONTROL_STREAM, encodeRelayPacket, hello, MuxKind, VERSION } from '../src/protocol'
+import { CONTROL_STREAM, encodeRelayPacket, hello, MuxKind, VERSION } from '../src/protocol'
 import { openSession } from '../src/session'
 import { webSocketCarrier } from '../src/websocket'
 import { webTransportCarrier } from '../src/webtransport'
@@ -30,38 +30,37 @@ const bye = (code: number, reason: string) => {
 
 const NEXT_MINOR = helloOf(VERSION.major, VERSION.minor + 1)
 
+// The close codes are numbers here, since every version keeps them, so that a client that renumbered them fails.
 const CASES = [
-  { name: 'a hello of the next minor, of a 10 byte body', chunks: [NEXT_MINOR], closeCode: CloseCode.VERSION_MISMATCH },
-  {
-    name: 'a hello of the next major',
-    chunks: [helloOf(VERSION.major + 1, VERSION.minor)],
-    closeCode: CloseCode.VERSION_MISMATCH,
-  },
+  { name: 'a hello of the next minor, of a 10 byte body', chunks: [NEXT_MINOR], closeCode: 2 },
+  { name: 'a hello of the next major', chunks: [helloOf(VERSION.major + 1, VERSION.minor)], closeCode: 2 },
   {
     name: 'a hello with a long tail that is not UTF-8',
     chunks: [helloOf(VERSION.major, VERSION.minor + 1, new Uint8Array(300).fill(0xff))],
-    closeCode: CloseCode.VERSION_MISMATCH,
+    closeCode: 2,
+  },
+  {
+    name: 'a hello of the next minor, of a 131072 byte body',
+    chunks: [helloOf(VERSION.major, VERSION.minor + 1, new Uint8Array(131062))],
+    closeCode: 2,
   },
   {
     name: 'a hello split over a read for each byte',
     chunks: Array.from(NEXT_MINOR, (byte) => Uint8Array.of(byte)),
-    closeCode: CloseCode.VERSION_MISMATCH,
+    closeCode: 2,
   },
   {
     name: 'a hello and a whole bye in one read',
-    chunks: [concat(NEXT_MINOR, bye(CloseCode.RESTARTING, 'the relay is stopping'))],
-    closeCode: CloseCode.VERSION_MISMATCH,
+    chunks: [concat(NEXT_MINOR, bye(4, 'the relay is stopping'))],
+    closeCode: 2,
   },
   {
     name: 'a bye with VERSION_MISMATCH as the first frame',
-    chunks: [bye(CloseCode.VERSION_MISMATCH, 'the client\'s version does not suit the relay')],
-    closeCode: CloseCode.VERSION_MISMATCH,
+    chunks: [bye(2, 'the client\'s version does not suit the relay')],
+    closeCode: 2,
   },
-  {
-    name: 'a bye of another code as the first frame',
-    chunks: [bye(CloseCode.RESTARTING, 'the relay is stopping')],
-    closeCode: CloseCode.RESTARTING,
-  },
+  { name: 'a bye of another code as the first frame', chunks: [bye(4, 'the relay is stopping')], closeCode: 4 },
+  { name: 'a bye of 4 bytes, with no reason, as the first frame', chunks: [bye(3, '')], closeCode: 3 },
 ]
 
 /** The relay's end of a carrier: what it writes on the control stream, and what the client wrote and closed with. */
@@ -143,11 +142,11 @@ describe('connect with the transport on auto', () => {
       name: 'a relay of another version over WebTransport, then a WebSocket that does not open',
       first: NEXT_MINOR,
       webSocketOpens: false,
-      outcome: { closeCode: CloseCode.VERSION_MISMATCH },
+      outcome: { closeCode: 2 },
     },
     {
       name: 'another end over WebTransport, then a WebSocket that does not open',
-      first: bye(CloseCode.RESTARTING, 'the relay is stopping'),
+      first: bye(4, 'the relay is stopping'),
       webSocketOpens: false,
       outcome: { message: 'the WebSocket did not open', closeCode: undefined },
     },
