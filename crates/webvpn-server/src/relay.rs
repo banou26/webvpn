@@ -142,8 +142,11 @@ impl Shared {
 
     /// The relay's counters as [`Relay::render_metrics`] serves them.
     pub fn render_metrics(&self, sessions: usize) -> String {
-        let forwarder_full = self.config.forwarder.as_ref().map_or(0, |forwarder| forwarder.dropped());
-        self.metrics.render(sessions, forwarder_full)
+        let (full, no_tunnel) = match &self.config.forwarder {
+            Some(forwarder) => (forwarder.dropped(), forwarder.dropped_no_tunnel()),
+            None => (0, 0),
+        };
+        self.metrics.render(sessions, full, no_tunnel)
     }
 
     /// The feature bits of the relay's hello.
@@ -684,6 +687,7 @@ mod tests {
             r#"webvpn_ip_packets_total{direction="up"} 0"#,
             r#"webvpn_ip_dropped_total{reason="queue_full"} 0"#,
             r#"webvpn_ip_dropped_total{reason="unasked"} 0"#,
+            r#"webvpn_ip_dropped_total{reason="no_tunnel"} 0"#,
             r#"webvpn_ip_open_requests_total{outcome="given"} 0"#,
             r#"webvpn_ip_open_requests_total{outcome="auth_required"} 0"#,
             r#"webvpn_ip_open_requests_total{outcome="other"} 0"#,

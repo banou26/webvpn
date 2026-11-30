@@ -129,11 +129,12 @@ impl FromStr for Ipv4Pool {
 /// network was gone through. A tunnel's address is free again once the relay dropped its end. No free address
 /// refuses the tunnel with `CAPACITY`.
 ///
-/// A packet the device holds for an address goes to the tunnel given it, and is dropped when that tunnel's channel is
-/// full or no tunnel holds the address. A packet a tunnel sends is written to the device without waiting, and dropped
-/// when the device takes none now. The device is read on a thread of its own, which ends within a second of the
-/// forwarder being dropped, or once the device fails, which is logged and ends every tunnel: new ones are refused from
-/// then on. Nothing it logs or returns names an address or holds a packet.
+/// A packet the device holds for an address goes to the tunnel given it, and is dropped and counted when that tunnel's
+/// channel is full ([`dropped`](Forwarder::dropped)) or no tunnel holds the address
+/// ([`dropped_no_tunnel`](Forwarder::dropped_no_tunnel)). A packet a tunnel sends is written to the device without
+/// waiting, and dropped when the device takes none now. The device is read on a thread of its own, which ends within a
+/// second of the forwarder being dropped, or once the device fails, which is logged and ends every tunnel: new ones are
+/// refused from then on. Nothing it logs or returns names an address or holds a packet.
 ///
 /// Linux only, with the `tun` feature.
 pub struct TunForwarder {
@@ -146,6 +147,7 @@ struct Shared {
     ports: Option<PortBlocks>,
     tunnels: Mutex<Tunnels>,
     dropped: AtomicU64,
+    no_tunnel: AtomicU64,
 }
 
 struct Tunnels {
@@ -253,7 +255,8 @@ impl TunForwarder {
             ));
         }
         let tunnels = Mutex::new(Tunnels { walk: Walk::new(ipv4), ends: HashMap::new(), failed: false });
-        let shared = Arc::new(Shared { device: fd, mtu, ports, tunnels, dropped: AtomicU64::new(0) });
+        let (dropped, no_tunnel) = (AtomicU64::new(0), AtomicU64::new(0));
+        let shared = Arc::new(Shared { device: fd, mtu, ports, tunnels, dropped, no_tunnel });
         let weak = Arc::downgrade(&shared);
         thread::Builder::new().name("tun-reader".into()).spawn(move || read(weak))?;
         Ok(Self { shared })
@@ -295,6 +298,10 @@ impl Forwarder for TunForwarder {
     fn dropped(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
     }
+
+    fn dropped_no_tunnel(&self) -> u64 {
+        self.shared.no_tunnel.load(Ordering::Relaxed)
+    }
 }
 
 /// Reads the device until the forwarder is dropped, handing each packet to the tunnel that holds its destination.
@@ -327,9 +334,15 @@ fn read(shared: Weak<Shared>) {
                 continue;
             }
             let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-            if let Some(end) = shared.tunnels.lock().unwrap().ends.get(&destination) {
-                if let Err(mpsc::error::TrySendError::Full(_)) = end.try_send(packet.to_vec()) {
+            let tunnels = shared.tunnels.lock().unwrap();
+            match tunnels.ends.get(&destination).map(|end| end.try_send(packet.to_vec())) {
+                Some(Ok(())) => {}
+                Some(Err(mpsc::error::TrySendError::Full(_))) => {
                     shared.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                // the end of a tunnel that ended stays until the next tunnel is given an address
+                Some(Err(mpsc::error::TrySendError::Closed(_))) | None => {
+                    shared.no_tunnel.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -429,6 +442,8 @@ impl Walk {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::os::unix::net::UnixDatagram;
+    use std::time::Duration;
 
     use super::*;
 
@@ -438,6 +453,55 @@ mod tests {
 
     fn ip(text: &str) -> Ipv4Addr {
         text.parse().unwrap()
+    }
+
+    /// A forwarder over `network` whose device is one end of a pair of datagram sockets, read as a device is, and the
+    /// other end, where a test writes what the host hands the device.
+    fn on_a_socket_pair(network: &str) -> (TunForwarder, UnixDatagram) {
+        let (device, host) = UnixDatagram::pair().unwrap();
+        device.set_nonblocking(true).unwrap();
+        let tunnels = Mutex::new(Tunnels { walk: Walk::new(pool(network)), ends: HashMap::new(), failed: false });
+        let (dropped, no_tunnel) = (AtomicU64::new(0), AtomicU64::new(0));
+        let shared = Arc::new(Shared { device: device.into(), mtu: 1500, ports: None, tunnels, dropped, no_tunnel });
+        let weak = Arc::downgrade(&shared);
+        thread::spawn(move || read(weak));
+        (TunForwarder { shared }, host)
+    }
+
+    /// An IPv4 header to `destination`, with nothing after it.
+    fn toward(destination: &str) -> Vec<u8> {
+        let mut packet = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 192, 0, 2, 1];
+        packet.extend(ip(destination).octets());
+        packet
+    }
+
+    /// Waits up to 5 seconds for `done`.
+    fn eventually(mut done: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the condition did not hold in time");
+    }
+
+    #[test]
+    fn a_packet_for_an_address_no_tunnel_holds_is_counted_and_one_a_tunnel_takes_is_not() {
+        let (forwarder, host) = on_a_socket_pair("10.0.0.0/29");
+        let mut end = forwarder.attach().unwrap();
+        assert_eq!(end.ipv4, Some(ip("10.0.0.2")));
+        host.send(&toward("10.0.0.2")).unwrap();
+        eventually(|| end.packets.try_recv().is_ok_and(|packet| packet == toward("10.0.0.2")));
+
+        host.send(&toward("10.0.0.3")).unwrap();
+        eventually(|| forwarder.dropped_no_tunnel() == 1);
+        // a tunnel that ended, whose address no tunnel was given since
+        drop(end);
+        host.send(&toward("10.0.0.2")).unwrap();
+        eventually(|| forwarder.dropped_no_tunnel() == 2);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!((forwarder.dropped_no_tunnel(), forwarder.dropped()), (2, 0));
     }
 
     #[test]

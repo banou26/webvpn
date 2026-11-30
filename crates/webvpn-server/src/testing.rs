@@ -264,6 +264,8 @@ pub(crate) struct TestForwarder {
     ends: std::sync::Mutex<Vec<mpsc::Sender<Vec<u8>>>>,
     sent: std::sync::Mutex<Vec<Vec<u8>>>,
     dropped: std::sync::atomic::AtomicU64,
+    /// What it answers [`Forwarder::dropped_no_tunnel`] with, which a test sets.
+    pub no_tunnel: std::sync::atomic::AtomicU64,
 }
 
 impl TestForwarder {
@@ -276,6 +278,7 @@ impl TestForwarder {
             ends: Default::default(),
             sent: Default::default(),
             dropped: Default::default(),
+            no_tunnel: Default::default(),
         }
     }
 
@@ -369,5 +372,9 @@ impl Forwarder for TestForwarder {
 
     fn dropped(&self) -> u64 {
         self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn dropped_no_tunnel(&self) -> u64 {
+        self.no_tunnel.load(std::sync::atomic::Ordering::Relaxed)
     }
 }

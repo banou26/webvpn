@@ -65,6 +65,13 @@ pub trait Forwarder: Send + Sync + 'static {
     fn dropped(&self) -> u64 {
         0
     }
+
+    /// The packets its network handed it since it was made for an address no tunnel holds, which it dropped, such as
+    /// those the peers of a tunnel that ended still send to its public ports. The relay serves them as
+    /// `webvpn_ip_dropped_total{reason="no_tunnel"}`. 0 for a forwarder that does not count them.
+    fn dropped_no_tunnel(&self) -> u64 {
+        0
+    }
 }
 
 /// The source ports the host gives a tunnel's TCP and UDP connections that do not leave from one of the tunnel's
@@ -1271,6 +1278,17 @@ mod tests {
         let accounted = || [Counter::IpPacketsDown, Counter::IpDroppedQueueFull].map(|of| harness.count(of));
         eventually(|| accounted().iter().sum::<u64>() + full == u64::from(SENT)).await;
         reading.abort();
+    }
+
+    #[tokio::test]
+    async fn the_packets_the_forwarder_found_no_tunnel_for_are_served_as_a_reason_of_their_own() {
+        let harness = tunnelling(1).await;
+        harness.forwarder.no_tunnel.store(3, std::sync::atomic::Ordering::Relaxed);
+        let rendered = harness.relay.render_metrics(1);
+        for (reason, count) in [("no_tunnel", 3), ("forwarder_full", 0)] {
+            let line = format!(r#"webvpn_ip_dropped_total{{reason="{reason}"}} {count}"#);
+            assert!(rendered.lines().any(|rendered| rendered == line), "{line:?} is not in\n{rendered}");
+        }
     }
 
     #[tokio::test]
