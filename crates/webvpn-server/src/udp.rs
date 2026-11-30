@@ -176,13 +176,16 @@ pub(crate) async fn bind<T: Transport, S: Session>(
             };
             match sent {
                 LeaseSend::Sent(sent) => {
-                    // noted before the next await, so that no answer is read before it
-                    let (mut noted, now) = (asked.lock().unwrap(), Instant::now());
-                    noted.sent(to, now);
-                    // A socket bound to one address sends from it to a loopback address too, as to a relay socket bound
-                    // on every address, and such a socket answers from that address.
-                    if !bound.ip().is_unspecified() && to.ip().to_canonical().is_loopback() {
-                        noted.sent(SocketAddr::new(bound.ip(), to.port()), now);
+                    // Noted before the next await, so that no answer is read before it, and only while the session
+                    // takes answers only, so that a policy that takes everything costs nothing more here.
+                    if !session.policy.takes_unasked_udp() {
+                        let (mut noted, now) = (asked.lock().unwrap(), Instant::now());
+                        noted.sent(to, now);
+                        // A socket bound to one address sends from it to a loopback address too, as to a relay socket
+                        // bound on every address, and such a socket answers from that address.
+                        if !bound.ip().is_unspecified() && to.ip().to_canonical().is_loopback() {
+                            noted.sent(SocketAddr::new(bound.ip(), to.port()), now);
+                        }
                     }
                     metrics.add(Counter::BytesUp, sent as u64);
                     metrics.add(Counter::UdpBytesDelivered, sent as u64);
@@ -1327,7 +1330,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_change_of_the_policy_s_answer_holds_from_the_next_datagram_and_what_was_sent_before_stays_asked() {
+    async fn a_change_of_the_policy_s_answer_holds_from_the_next_datagram_and_only_what_is_sent_under_answers_counts() {
         let (harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
         let policy = &harness.handle.policy;
         let (peer, peer_address) = outside().await;
@@ -1338,17 +1341,55 @@ mod tests {
         stranger.send_to(b"taken", local).await.unwrap();
         assert_eq!(stream.next().await, (Some(stranger_address), b"taken".to_vec()));
 
-        // as when the session gives its identity up
+        // as when the session gives its identity up: what the socket sent while it took everything was not noted
         policy.take_unasked(false);
         stranger.send_to(b"dropped", local).await.unwrap();
-        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+        peer.send_to(b"not an answer yet", local).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 2).await;
+        stream.send(Some(peer_address), b"again").await;
+        assert_eq!(receive(&peer).await.0, b"again");
         peer.send_to(b"answer", local).await.unwrap();
         assert_eq!(stream.next().await, (Some(peer_address), b"answer".to_vec()));
 
-        // as when it presents a credential again
+        // as when it presents a credential again, then gives it up once more
         policy.take_unasked(true);
         stranger.send_to(b"taken again", local).await.unwrap();
         assert_eq!(stream.next().await, (Some(stranger_address), b"taken again".to_vec()));
+        stream.send(Some(stranger_address), b"sent while it takes everything").await;
+        assert_eq!(receive(&stranger).await.0, b"sent while it takes everything");
+        policy.take_unasked(false);
+        stranger.send_to(b"dropped again", local).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 3).await;
+        peer.send_to(b"still an answer", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), b"still an answer".to_vec()));
+    }
+
+    // A send, a send the relay turns onto a socket bound on every address, and a connected send.
+    #[tokio::test]
+    async fn under_the_default_policy_a_socket_notes_none_of_what_it_sends() {
+        let relay = Shared::new(Config { own_addresses: vec![ip(OWN)], ..Config::default() });
+        let host = host_address(ip("0.0.0.0"), "192.0.2.1:9").unwrap_or(ip("127.0.0.1"));
+        let opening = |local, policy| Opening { relay: relay.clone(), local, ..Opening::new(policy) };
+        let (a, a_local, mut a_stream) = opening(SocketAddr::new(host, 0), Probe::open()).bind().await;
+        let (_b, b_local, mut b_stream) = opening(sa("0.0.0.0:0"), Probe::open()).bind().await;
+        let (mut c, c_local, mut c_stream) = opening(sa("127.0.0.1:0"), Probe::open()).bind().await;
+        let (peer, peer_address) = outside().await;
+
+        a_stream.send(Some(peer_address), b"sent").await;
+        assert_eq!(receive(&peer).await.0, b"sent");
+        a_stream.send(Some(SocketAddr::new(ip(OWN), b_local.port())), b"turned").await;
+        let (a_as_b_sees_it, _) = b_stream.next().await;
+        let connect = ClientPacket::UdpConnect { id: 2, socket: SOCKET, remote: peer_address };
+        assert_eq!(c.ask(connect).await, RelayPacket::Ok { id: 2 });
+        c_stream.send(None, b"connected").await;
+        assert_eq!(receive(&peer).await.0, b"connected");
+
+        a.handle.policy.take_unasked(false);
+        c.handle.policy.take_unasked(false);
+        peer.send_to(b"unasked", SocketAddr::new(host, a_local.port())).await.unwrap();
+        b_stream.send(a_as_b_sees_it, b"unasked").await;
+        peer.send_to(b"unasked", sa(&format!("127.0.0.1:{}", c_local.port()))).await.unwrap();
+        until(|| a.metric(Counter::UdpDroppedUnasked) == 3).await;
     }
 
     #[tokio::test]

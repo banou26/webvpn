@@ -160,12 +160,15 @@ pub trait Session: Send + Sync + 'static {
     /// datagram is dropped before [`relayed`](Self::relayed), so it is neither metered nor paced, and is counted as
     /// [`Counter::UdpDroppedUnasked`](crate::Counter::UdpDroppedUnasked).
     ///
-    /// A socket notes where it sends whatever this answers, so a session that gives its identity up still takes the
-    /// answers to what it sent before. It remembers at most 1792 addresses and ports: one more first forgets those
-    /// past their 5 minutes, then, when that leaves too few free, the eighth sent to longest ago, so the 1568 it sent
-    /// to last are kept for their 5 minutes, and an answer from one it forgot is dropped as unasked.
+    /// A socket notes where it sends only while this answers `false`, so under the default it notes nothing and holds
+    /// nothing for it. The price: once a session falls back to answers only, as when it gives its identity up, a socket
+    /// hears a peer again from its next datagram to that peer, not from what it sent while it took everything. It
+    /// remembers at most 1792 addresses and ports, about 82 KiB at the ceiling, and keeps them while the session takes
+    /// everything again, adding none, until it closes. One more first forgets those past their 5 minutes, then, when
+    /// that leaves too few free, the eighth sent to longest ago, so the 1568 it sent to last are kept for their 5
+    /// minutes, and an answer from one it forgot is dropped as unasked.
     ///
-    /// Called for every datagram a UDP socket of the session receives, from that socket's task, so that what
+    /// Called for every datagram a UDP socket of the session receives or sends, from that socket's task, so that what
     /// [`authenticate`](Self::authenticate) and [`clear_auth`](Self::clear_auth) change applies to the sockets open
     /// already from their next datagram on. It must be cheap and must not block, as a read of an atomic is.
     fn takes_unasked_udp(&self) -> bool {
