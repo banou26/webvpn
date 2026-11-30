@@ -122,11 +122,13 @@ const QUEUE_BYTES: usize = 64 * 1024;
 /// windows of 512 KiB. A waiting packet is its own allocation, so the memory follows what waits.
 pub const FORWARDER_CHANNEL: usize = 4096;
 
-/// Runs a tunnel a client asked for. `requests` yields its `IpOpen` first.
+/// Runs a tunnel a client asked for. `requests` yields its `IpOpen` first. A code from `ending` ends it as when the
+/// forwarder ends it, told with that code.
 pub(crate) async fn open<T: Transport, S: Session>(
     session: Arc<SessionHandle<T, S>>,
     socket: u32,
     mut requests: mpsc::Receiver<ClientPacket>,
+    ending: mpsc::Receiver<ErrorCode>,
 ) -> Result<()> {
     let Some(ClientPacket::IpOpen { id }) = requests.recv().await else {
         bail!("a tunnel's first request is not its open");
@@ -176,7 +178,7 @@ pub(crate) async fn open<T: Transport, S: Session>(
         ports: end.ports,
     };
     session.reply(opened).await;
-    run(&session, &*forwarder, socket, usize::from(mtu), requests, end, streams).await;
+    run(&session, &*forwarder, socket, usize::from(mtu), (requests, ending), end, streams).await;
     Ok(())
 }
 
@@ -198,13 +200,14 @@ fn public_address<T: Transport, S: Session>(session: &SessionHandle<T, S>, end: 
     bound.then_some(public)
 }
 
-/// Moves packets both ways until the client closes the tunnel, its stream ends or the forwarder ends it.
+/// Moves packets both ways until the client closes the tunnel, its stream ends, or the forwarder or the session ends
+/// it.
 async fn run<T: Transport, S: Session>(
     session: &SessionHandle<T, S>,
     forwarder: &dyn Forwarder,
     socket: u32,
     mtu: usize,
-    mut requests: mpsc::Receiver<ClientPacket>,
+    (mut requests, mut ending): (mpsc::Receiver<ClientPacket>, mpsc::Receiver<ErrorCode>),
     mut end: TunnelEnd,
     (mut send, mut recv): (T::Send, T::Recv),
 ) {
@@ -326,20 +329,22 @@ async fn run<T: Transport, S: Session>(
     });
 
     let mut closing = None;
+    // the code the client is told the tunnel ended with when it ends without the client asking
     let ended_alone = loop {
         tokio::select! {
             request = requests.recv() => match request {
                 Some(ClientPacket::IpClose { id, .. }) => {
                     closing = Some(id);
-                    break false;
+                    break None;
                 }
                 // the session hands a tunnel only the requests of its kind
                 Some(_) => {}
-                None => break false,
+                None => break None,
             },
-            () = &mut from_forwarder => break true,
-            () = &mut writer => break true,
-            () = &mut from_client => break true,
+            Some(code) = ending.recv() => break Some(code),
+            () = &mut from_forwarder => break Some(ErrorCode::OTHER),
+            () = &mut writer => break Some(ErrorCode::OTHER),
+            () = &mut from_client => break Some(ErrorCode::OTHER),
         }
     };
 
@@ -362,8 +367,8 @@ async fn run<T: Transport, S: Session>(
     if let Some(id) = closing {
         session.reply(RelayPacket::Ok { id }).await;
     }
-    if ended_alone {
-        session.reply(RelayPacket::Closed { socket, code: ErrorCode::OTHER }).await;
+    if let Some(code) = ended_alone {
+        session.reply(RelayPacket::Closed { socket, code }).await;
     }
     session.answer_left(&mut requests).await;
 }
@@ -399,7 +404,7 @@ impl PacketRate {
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, SocketAddr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -439,6 +444,8 @@ mod tests {
         pace_down: Arc<Mutex<Option<Duration>>>,
         /// The same for each packet from the client.
         pace_up: Arc<Mutex<Option<Duration>>>,
+        /// When set, it keeps no tunnel once the session gave its identity up.
+        gives_up: Arc<AtomicBool>,
     }
 
     impl Metered {
@@ -482,6 +489,10 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn keeps_after_clear_auth(&self, _kind: SocketKind) -> bool {
+            !self.gives_up.load(Ordering::SeqCst)
         }
 
         fn relayed(&self, direction: Direction, bytes: usize) -> impl std::future::Future<Output = ()> + Send {
@@ -1346,6 +1357,28 @@ mod tests {
         let closed = RelayPacket::Closed { socket: tunnel.socket, code: ErrorCode::OTHER };
         assert_eq!(harness.control.next().await, Some(closed));
         harness.permits(0).await;
+    }
+
+    #[tokio::test]
+    async fn a_session_that_gives_its_identity_up_loses_the_tunnels_its_policy_does_not_keep() {
+        let mut forwarder = TestForwarder::new(MTU, 1);
+        forwarder.ports = 4;
+        let mut harness = start(Config::default(), Some(forwarder), Auth::Optional, false).await;
+        harness.policy.gives_up.store(true, Ordering::SeqCst);
+        let auth = |id| ClientPacket::Auth { id, credential: b"ok".to_vec() };
+        assert_eq!(harness.ask(auth(1)).await, RelayPacket::Ok { id: 1 });
+        let mut tunnel = harness.open(2, 0).await;
+        assert_eq!(tunnel.public, (Some(OWN), PUBLIC_PORTS, 4));
+
+        assert_eq!(harness.ask(ClientPacket::AuthClear { id: 3 }).await, RelayPacket::Ok { id: 3 });
+        let closed = RelayPacket::Closed { socket: tunnel.socket, code: ErrorCode::AUTH_REQUIRED };
+        assert_eq!(harness.control.next().await, Some(closed));
+        // its permit and its addresses were back before the client was told, and its stream ended
+        assert_eq!((harness.policy.held(), harness.forwarder.held()), (0, 0));
+        assert_eq!(read_frame(&mut tunnel.recv).await, None);
+        // so the next tunnel takes its place, its addresses and its public ports
+        assert_eq!(harness.ask(auth(4)).await, RelayPacket::Ok { id: 4 });
+        assert_eq!(harness.open(5, 0).await.public, (Some(OWN), PUBLIC_PORTS, 4));
     }
 
     #[tokio::test]

@@ -171,6 +171,21 @@ pub trait Session: Send + Sync + 'static {
         true
     }
 
+    /// Whether the session keeps the sockets of `kind` it holds once it gave its identity up. The relay asks right
+    /// after [`clear_auth`](Self::clear_auth) returned, for a session that held an identity, about the two kinds
+    /// through which others reach a session first: [`SocketKind::TcpListener`] and [`SocketKind::IpTunnel`], once for
+    /// each it holds. `true`, the default, keeps them, so a policy that wraps another one forwards it.
+    ///
+    /// On `false` the relay closes every one of them at once, as when it ends one itself: a listener's port is free, a
+    /// tunnel's addresses and public ports go back to the forwarder, the place and the permit are given back, and then
+    /// the client is told `Closed` with `AUTH_REQUIRED`, after the `Ok` that answers its `AuthClear`. The connections a
+    /// listener accepted stay open, as every TCP connection does, and a UDP socket stays open under
+    /// [`takes_unasked_udp`](Self::takes_unasked_udp).
+    fn keeps_after_clear_auth(&self, kind: SocketKind) -> bool {
+        let _ = kind;
+        true
+    }
+
     /// `bytes` are about to be relayed. The future resolves when they may move, so a policy that paces waits here
     /// and a policy that meters counts here. Called for both directions of every socket, for each packet of an IP
     /// tunnel with its whole length, and for a DNS answer as `Down`.

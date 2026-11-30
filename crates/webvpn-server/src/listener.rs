@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tracing::warn;
-use webvpn_proto::{ClientPacket, RelayPacket};
+use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket};
 
 use crate::metrics::Counter;
 use crate::policy::{Proto, Refusal, Session, SocketKind};
@@ -15,12 +15,13 @@ use crate::session::{PER_SOCKET_CHANNEL_BUFFER, RegisterSocket, SessionHandle, e
 use crate::transport::Transport;
 
 /// Runs a listener a client asked for. `requests` yields its `TcpListen` first. Each connection it accepts is handed
-/// to the session through `register`.
+/// to the session through `register`. A code from `ending` ends it as when it stops accepting, told with that code.
 pub(crate) async fn listen<T: Transport, S: Session>(
     session: Arc<SessionHandle<T, S>>,
     socket: u32,
     mut requests: mpsc::Receiver<ClientPacket>,
     register: mpsc::Sender<RegisterSocket>,
+    mut ending: mpsc::Receiver<ErrorCode>,
 ) -> Result<()> {
     let Some(ClientPacket::TcpListen { id, local }) = requests.recv().await else {
         bail!("a listener's first request is not a listen");
@@ -77,6 +78,10 @@ pub(crate) async fn listen<T: Transport, S: Session>(
                 Ok(permit) => permit.send(pending.take().expect("a registration is pending")),
                 Err(_) => break,
             },
+            Some(code) = ending.recv() => {
+                closed = Some(code);
+                break;
+            }
         }
     }
     // The port is free before the client is told the listener ended, so it may listen on it again at once.
@@ -110,6 +115,7 @@ fn registration<T: Transport, S: Session>(
         requests,
         // a TCP socket takes no datagrams
         datagrams: mpsc::channel(1).0,
+        end: None,
         run: Box::new(move |socket| Box::pin(crate::tcp::accepted(session, socket, listener, connection, queue))),
         // try_send: this runs on the session's own loop, which must never wait on the client reading its control
         // stream, so a full queue drops the notice
@@ -123,7 +129,6 @@ fn registration<T: Transport, S: Session>(
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::task::JoinHandle;
-    use webvpn_proto::ErrorCode;
 
     use super::*;
     use crate::relay::Config;
@@ -150,7 +155,7 @@ mod tests {
         let (requests, queue) = mpsc::channel(4);
         requests.try_send(ClientPacket::TcpListen { id: 1, local: local.parse().unwrap() }).unwrap();
         let (register, registered) = mpsc::channel(4);
-        let task = tokio::spawn(listen(session.clone(), LISTENER, queue, register));
+        let task = tokio::spawn(listen(session.clone(), LISTENER, queue, register, mpsc::channel(1).1));
         let answer = within(replies.recv()).await.expect("an answer");
         Listening { session, replies, requests, registered, task, client, answer }
     }

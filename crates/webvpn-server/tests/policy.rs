@@ -65,13 +65,15 @@ fn basic_binds_any_free_port_and_no_port_under_its_floor() {
 }
 
 #[test]
-fn basic_takes_no_credentials_lets_bytes_through_at_once_and_takes_unasked_datagrams() {
+fn basic_takes_no_credentials_lets_bytes_through_at_once_takes_unasked_datagrams_and_keeps_its_sockets() {
     let relay = Basic::default();
     assert_eq!(relay.auth(), Auth::None);
     let session = relay.admit(ip("203.0.113.1")).unwrap();
     assert_eq!(session.authenticate(b"anything").unwrap_err().code, ErrorCode::UNSUPPORTED);
     now(session.relayed(Direction::Down, 1 << 20));
     assert!(session.takes_unasked_udp());
+    let kinds = [SocketKind::TcpListener, SocketKind::IpTunnel];
+    assert!(kinds.into_iter().all(|kind| session.keeps_after_clear_auth(kind)));
 }
 
 /// A relay with accounts, the shape an operator's own policy takes: a ceiling of sessions for each address, a

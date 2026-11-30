@@ -85,6 +85,9 @@ pub(crate) struct RegisterSocket {
     /// The socket's control requests, which its task reads. The opening request is already in it.
     pub requests: mpsc::Sender<ClientPacket>,
     pub datagrams: mpsc::Sender<QueuedDatagram>,
+    /// For a listener or a tunnel, where the session tells its task to end as when the relay ends it, with the code
+    /// the client is told.
+    pub end: Option<mpsc::Sender<ErrorCode>>,
     /// The socket's task, given the id the session assigned.
     pub run: Box<dyn FnOnce(u32) -> SocketFuture + Send>,
     /// Runs when the session does not take the socket in, before `run` and what it holds are dropped.
@@ -454,10 +457,20 @@ impl<T: Transport, S: Session> State<T, S> {
             ClientPacket::Hello(_) => return Err(Closing(close::PROTOCOL_ERROR, "the client sent a second hello")),
             ClientPacket::Auth { id, credential } => Some(self.authenticate(id, &credential)),
             ClientPacket::AuthClear { id } => {
-                self.handle.policy.clear_auth();
-                self.authenticated = false;
+                let policy = &self.handle.policy;
+                policy.clear_auth();
+                let held = std::mem::take(&mut self.authenticated);
+                let given_up: Vec<_> = [SocketKind::TcpListener, SocketKind::IpTunnel]
+                    .into_iter()
+                    .filter(|&kind| held && self.sockets.holds(kind) && !policy.keeps_after_clear_auth(kind))
+                    .collect();
                 self.handle.relay.metrics.count(Counter::AuthCleared);
-                Some(RelayPacket::Ok { id })
+                // answered first, so that the client reads the `Ok` before the `Closed` of each socket ended for it
+                self.handle.reply(RelayPacket::Ok { id }).await;
+                for kind in given_up {
+                    self.sockets.end_alone(kind, ErrorCode::AUTH_REQUIRED);
+                }
+                None
             }
             ClientPacket::TcpConnect { id, .. } => self.open(id, SocketKind::Tcp, true, packet),
             ClientPacket::TcpConnectName { id, .. } => {
@@ -531,23 +544,27 @@ impl<T: Transport, S: Session> State<T, S> {
         let (requests, request_queue) = mpsc::channel(PER_SOCKET_CHANNEL_BUFFER);
         requests.try_send(request).expect("a new queue has room");
         let (datagrams, datagram_queue) = mpsc::channel(PER_SOCKET_CHANNEL_BUFFER);
+        let (end, ending) = mpsc::channel(1);
         let handle = self.handle.clone();
         let run: Box<dyn FnOnce(u32) -> SocketFuture + Send> = match kind {
             SocketKind::Tcp => Box::new(move |socket| Box::pin(crate::tcp::connect(handle, socket, request_queue))),
             SocketKind::TcpListener => {
                 let register = self.register.clone();
-                Box::new(move |socket| Box::pin(crate::listener::listen(handle, socket, request_queue, register)))
+                Box::new(move |socket| {
+                    Box::pin(crate::listener::listen(handle, socket, request_queue, register, ending))
+                })
             }
             SocketKind::Udp => {
                 let queue = datagrams.clone();
                 Box::new(move |socket| Box::pin(crate::udp::bind(handle, socket, request_queue, datagram_queue, queue)))
             }
             SocketKind::IpTunnel => {
-                Box::new(move |socket| Box::pin(crate::tunnel::open(handle, socket, request_queue)))
+                Box::new(move |socket| Box::pin(crate::tunnel::open(handle, socket, request_queue, ending)))
             }
         };
+        let end = matches!(kind, SocketKind::TcpListener | SocketKind::IpTunnel).then_some(end);
         // The session answers a refused request itself, under the request's id.
-        let register = RegisterSocket { kind, requests, datagrams, run, refused: Box::new(|_| {}) };
+        let register = RegisterSocket { kind, requests, datagrams, end, run, refused: Box::new(|_| {}) };
         self.sockets.register(&*self.handle.policy, register).err().map(|refusal| error(id, refusal))
     }
 
@@ -624,6 +641,7 @@ struct Entry {
     kind: SocketKind,
     requests: mpsc::Sender<ClientPacket>,
     datagrams: mpsc::Sender<QueuedDatagram>,
+    end: Option<mpsc::Sender<ErrorCode>>,
     /// Stops the task only. Reaping it then removes the entry and gives the place back, when the task did not.
     abort: AbortHandle,
 }
@@ -646,7 +664,7 @@ impl<P> Registry<P> {
     /// many tunnels, as it allows, the policy refuses a permit, or the ids are spent. A refusal calls `refused` before
     /// what `run` holds is dropped, and leaves the session as it was.
     fn register<S: Session<Permit = P>>(&mut self, policy: &S, register: RegisterSocket) -> Result<u32, Refusal> {
-        let RegisterSocket { kind, requests, datagrams, run, refused } = register;
+        let RegisterSocket { kind, requests, datagrams, end, run, refused } = register;
         let (held, tunnels) = {
             let places = self.places.lock().unwrap();
             let tunnels = if kind == SocketKind::IpTunnel {
@@ -678,9 +696,23 @@ impl<P> Registry<P> {
         self.places.lock().unwrap().insert(socket, (kind, permit));
         let abort = self.tasks.spawn(run(socket));
         self.task_sockets.insert(abort.id(), socket);
-        self.sockets.insert(socket, Entry { kind, requests, datagrams, abort });
+        self.sockets.insert(socket, Entry { kind, requests, datagrams, end, abort });
         self.metrics.count(Counter::SocketsOpened);
         Ok(socket)
+    }
+
+    fn holds(&self, kind: SocketKind) -> bool {
+        self.sockets.values().any(|entry| entry.kind == kind)
+    }
+
+    /// Has the task of every socket of `kind` that can be told so end as when the relay ends it on its own, which
+    /// frees what it holds and gives its place back before it tells the client `Closed` with `code`.
+    fn end_alone(&mut self, kind: SocketKind, code: ErrorCode) {
+        for entry in self.sockets.values_mut().filter(|entry| entry.kind == kind) {
+            if let Some(end) = entry.end.take() {
+                let _ = end.try_send(code);
+            }
+        }
     }
 
     fn next_id(&mut self) -> Option<u32> {
@@ -921,6 +953,10 @@ mod tests {
         up_gate: Option<Arc<Semaphore>>,
         /// Makes `relayed` panic, as a policy that fails inside a socket's task.
         fails: bool,
+        /// Keeps no listener and no tunnel once the session gave its identity up.
+        gives_up: bool,
+        /// The kinds `keeps_after_clear_auth` was asked about.
+        kept: Arc<Mutex<Vec<SocketKind>>>,
     }
 
     impl Probe {
@@ -976,6 +1012,11 @@ mod tests {
 
         fn check_bind(&self, _proto: Proto, _local: SocketAddr) -> Result<(), Refusal> {
             Ok(())
+        }
+
+        fn keeps_after_clear_auth(&self, kind: SocketKind) -> bool {
+            self.kept.lock().unwrap().push(kind);
+            !self.gives_up
         }
 
         fn relayed(&self, direction: Direction, _bytes: usize) -> impl Future<Output = ()> + Send {
@@ -1418,6 +1459,59 @@ mod tests {
         assert_eq!(harness.policy.held(), 0);
     }
 
+    /// A session of `policy` that the client holds an identity on, past its hello exchange.
+    async fn signed_in(policy: Probe) -> Harness {
+        let mut harness = Harness::start_with(policy, Config::default(), Auth::Optional, UdpCarrier::Bidi).await;
+        harness.control.send(client_hello()).await;
+        let accepted = harness.ask(ClientPacket::Auth { id: 1, credential: ACCEPTED.to_vec() }).await;
+        assert_eq!(accepted, RelayPacket::Ok { id: 1 });
+        harness
+    }
+
+    /// A listener on a free port of loopback: its id and the address it took.
+    async fn listen_on_loopback(harness: &mut Harness, id: u32) -> (u32, SocketAddr) {
+        let RelayPacket::Socket { socket, local, .. } =
+            harness.ask(ClientPacket::TcpListen { id, local: address("127.0.0.1:0") }).await
+        else {
+            panic!("the listen was not answered with its socket");
+        };
+        (socket, local)
+    }
+
+    #[tokio::test]
+    async fn a_session_that_gives_its_identity_up_loses_the_listeners_its_policy_does_not_keep() {
+        let mut harness = signed_in(Probe { gives_up: true, ..Probe::opening(2) }).await;
+        let (listener, listening) = listen_on_loopback(&mut harness, 2).await;
+        let bind = ClientPacket::UdpBind { id: 3, local: address("127.0.0.1:0") };
+        assert!(matches!(harness.ask(bind).await, RelayPacket::Socket { id: 3, .. }));
+
+        assert_eq!(harness.ask(ClientPacket::AuthClear { id: 4 }).await, RelayPacket::Ok { id: 4 });
+        let closed = RelayPacket::Closed { socket: listener, code: ErrorCode::AUTH_REQUIRED };
+        assert_eq!(harness.control.next().await, Some(closed));
+        // its permit and its port were free before the client was told, and the UDP socket stays
+        assert_eq!(harness.policy.held(), 1);
+        tokio::net::TcpListener::bind(listening).await.expect("the listener's port is free");
+        assert_eq!(*harness.policy.kept.lock().unwrap(), [SocketKind::TcpListener]);
+    }
+
+    #[tokio::test]
+    async fn a_session_keeps_what_its_policy_keeps_and_one_that_held_no_identity_is_not_asked() {
+        let gives_up = Probe { gives_up: true, ..Probe::opening(2) };
+        let mut never = Harness::start_with(gives_up, Config::default(), Auth::Optional, UdpCarrier::Bidi).await;
+        never.control.send(client_hello()).await;
+        let asked: [&[SocketKind]; 2] = [&[SocketKind::TcpListener], &[]];
+        for (mut harness, asked) in [signed_in(Probe::opening(2)).await, never].into_iter().zip(asked) {
+            let (listener, listening) = listen_on_loopback(&mut harness, 2).await;
+            assert_eq!(harness.ask(ClientPacket::AuthClear { id: 3 }).await, RelayPacket::Ok { id: 3 });
+            let _peer = tokio::net::TcpStream::connect(listening).await.unwrap();
+            let Some(RelayPacket::Accepted { listener: accepted, .. }) = harness.control.next().await else {
+                panic!("the connection was not announced");
+            };
+            assert_eq!(accepted, listener);
+            assert_eq!(*harness.policy.kept.lock().unwrap(), asked);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_socket_whose_opening_fails_gives_its_place_back_before_its_error() {
         // a forwarder with no address to give, so that it refuses every tunnel
@@ -1569,6 +1663,7 @@ mod tests {
             kind: SocketKind::Udp,
             requests: mpsc::channel(1).0,
             datagrams: mpsc::channel(1).0,
+            end: None,
             run: Box::new(|_| Box::pin(std::future::pending())),
             refused: Box::new(|_| {}),
         }
