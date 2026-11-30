@@ -312,7 +312,7 @@ The HTTP listener speaks plain HTTP, on `127.0.0.1:8080` by default. It starts a
 curl http://127.0.0.1:8080/health
 ```
 
-The metrics include `webvpn_active_connections_total`, the open sessions, `webvpn_active_sockets`, `webvpn_bandwidth_bytes_total` by direction, and `webvpn_handshakes_total`. No series carries a label about a client, an address or a destination.
+The metrics include `webvpn_active_connections_total`, the open sessions, `webvpn_active_sockets`, `webvpn_bandwidth_bytes_total` by direction, and `webvpn_handshakes_total`. `webvpn_udp_dropped_total` counts the UDP datagrams the relay dropped, by reason. Its reason `unasked` counts the datagrams kept from a session's sockets because they answered nothing the socket sent, under a policy that takes only answers ([unasked datagrams](/docs/embedding/#unasked-datagrams)). `webvpnd`'s rules take every datagram, so for it `unasked` stays at 0. No series carries a label about a client, an address or a destination.
 
 ## The load probe
 

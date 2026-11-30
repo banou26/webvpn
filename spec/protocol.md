@@ -185,6 +185,10 @@ relay has to end on its own is told with `Closed`, and is gone from then on.
 `UdpBind` binds as `TcpListen` does. `UdpConnect` fixes the peer, `UdpDisconnect` clears it, and both are answered
 `Ok`. `UdpClose` ends the socket. A socket the relay has to end on its own is told with `Closed`.
 
+A relay may deliver to a UDP socket only the datagrams that answer it: those from an address and port the socket sent
+a datagram to, within a time the relay chooses after the last one. It drops the others and says nothing. A client
+that needs a peer it has not sent to to reach it first cannot count on a UDP socket for that.
+
 A datagram travels as a `UdpPacket`:
 
 | Field | Type | Meaning |

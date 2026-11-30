@@ -95,6 +95,7 @@ An address's `ip` holds 4 bytes for IPv4 or 16 for IPv6. `parseIp(text)` reads a
 - `writable` sends each `{ remote, data }` written to it as one datagram. It never waits: it drops a datagram the carrier cannot take at once, or one over 65536 bytes, as a network would.
 - `readable` gives each datagram the socket received, as `{ remote, data }`. Datagrams wait for the reader up to 4 MiB for the socket and 32 MiB for the session. Past that, they are dropped.
 - `connect(remote)` fixes the peer: a datagram written with no `remote` goes to it, and only its datagrams arrive. `disconnect()` clears it.
+- On `webvpnd`, datagrams from anyone arrive. A relay with rules of its own may deliver only answers, to every session or to some, such as those without a credential: datagrams from an address and port the socket sent to. A relay built on the `webvpn-server` library keeps that for 5 minutes after the last datagram sent there, and also delivers the datagrams of a connected socket's peer. So a page can count on the answers to what it sends, and not on datagrams from a peer it never sent to: a page whose peers must reach it first cannot count on a UDP socket for that.
 - `setOption(option)` sets the broadcast flag, the TTLs, the multicast loopback and memberships, and the buffer sizes.
 - `close()` closes the socket, and `readable` ends. Cancelling `readable` closes the socket too.
 
