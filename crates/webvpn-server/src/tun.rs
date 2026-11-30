@@ -503,8 +503,11 @@ mod tests {
         host.send(&toward("10.0.0.2")).unwrap();
         eventually(|| end.packets.try_recv().is_ok_and(|packet| packet == toward("10.0.0.2")));
 
-        // a report the host sends for a group it joined on the device, read before the next packet
-        host.send(&toward("224.0.0.22")).unwrap();
+        // a report the host sends for a group it joined on the device, a broadcast, and an address outside the
+        // network, each read before the next packet
+        for outside in ["224.0.0.22", "255.255.255.255", "10.0.0.8", "192.0.2.9"] {
+            host.send(&toward(outside)).unwrap();
+        }
         host.send(&toward("10.0.0.3")).unwrap();
         eventually(|| forwarder.dropped_no_tunnel() == 1);
         // a tunnel that ended, whose address no tunnel was given since
