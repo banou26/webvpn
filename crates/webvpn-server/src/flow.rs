@@ -31,7 +31,7 @@ const OTHER_LIFE: Duration = Duration::from_secs(2 * 60);
 
 /// The flows one tunnel holds at most: the most a hash table of 4096 slots holds. A flow and its entry take 48 bytes
 /// and a slot one more, and the index of peers for fragments as many slots of 41 bytes, so a full table costs a
-/// tunnel about 360 KiB.
+/// tunnel about 360 KiB: 368,656 bytes measured, as many after a stream of new flows 40 times the bound.
 pub(crate) const MAX_FLOWS: usize = 3584;
 
 /// One flow, as the tunnel sent it.
@@ -222,20 +222,18 @@ impl Flows {
     /// table, so freeing an eighth at once keeps a tunnel that opens a new flow with every packet at a few steps a
     /// packet on average.
     fn make_room(&mut self, now: Instant) {
-        self.flows.retain(|flow, entry| entry.until(flow.protocol) > now);
+        // Taken out and put back: removed one at a time, they leave marks in the table that make it grow to twice its
+        // slots under a steady stream of new flows.
+        let mut kept: Vec<_> = self.flows.drain().filter(|(flow, entry)| entry.until(flow.protocol) > now).collect();
         let keep = self.capacity - (self.capacity / 8).max(1);
-        if self.flows.len() > keep {
-            let pushed = self.flows.len() - keep;
-            let mut by_rank: Vec<_> = self
-                .flows
-                .iter()
-                .map(|(flow, entry)| ((entry.sent, entry.life(flow.protocol) == TCP_OPEN_LIFE, entry.seen), *flow))
-                .collect();
-            by_rank.select_nth_unstable_by_key(pushed - 1, |&(rank, _)| rank);
-            for (_, flow) in &by_rank[..pushed] {
-                self.flows.remove(flow);
-            }
+        if kept.len() > keep {
+            let pushed = kept.len() - keep;
+            kept.select_nth_unstable_by_key(pushed - 1, |(flow, entry)| {
+                (entry.sent, entry.life(flow.protocol) == TCP_OPEN_LIFE, entry.seen)
+            });
+            kept.drain(..pushed);
         }
+        self.flows.extend(kept);
         self.peers.clear();
         for (flow, entry) in &self.flows {
             let until = entry.until(flow.protocol);
@@ -930,5 +928,18 @@ mod tests {
         assert_eq!(std::mem::size_of::<(Flow, Entry)>(), 48);
         assert_eq!(std::mem::size_of::<((u8, IpAddr), Instant)>(), 40);
         assert_eq!(HashMap::<Flow, Entry>::with_capacity(MAX_FLOWS).capacity(), MAX_FLOWS);
+    }
+
+    #[test]
+    fn a_full_table_that_makes_room_again_and_again_stays_in_the_slots_it_is_priced_at() {
+        // A new flow to a new peer with every packet, many times the ceiling. A table's room is what it holds and
+        // what it can still take without growing, so it is the most 4096 slots hold, and twice that had it grown.
+        let mut table = Table::new(MAX_FLOWS);
+        for n in 0..40 * MAX_FLOWS {
+            let peer = Ipv4Addr::from_bits(0xc633_0000 + n as u32);
+            table.send_at(Duration::from_micros(n as u64), &v4(CLIENT_V4, peer, UDP, 0, &[], &ports(40000, 53, 0)));
+            assert!(table.flows.len() <= MAX_FLOWS);
+        }
+        assert_eq!((table.flows.flows.capacity(), table.flows.peers.capacity()), (MAX_FLOWS, MAX_FLOWS));
     }
 }
