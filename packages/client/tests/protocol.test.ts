@@ -1,4 +1,4 @@
-import type { Address, ClientPacket, RelayPacket } from '../src'
+import type { Address, ClientPacket, Hello, RelayPacket } from '../src'
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -85,8 +85,12 @@ const TUNNEL_V6 = Uint8Array.of(0xfd, ...new Uint8Array(14), 2)
 const PUBLIC_V4 = Uint8Array.of(203, 0, 113, 9)
 const PUBLIC_V6 = Uint8Array.of(0x20, 0x01, 0x0d, 0xb8, ...new Uint8Array(11), 9)
 
+/** The shortest hello of a later version, which a client of this version reads as a hello of another version. */
+const LATER_HELLO: Hello = { type: 'hello', major: 0, minor: 2, features: 0, agent: '' }
+
 const relayPackets: Record<string, RelayPacket> = {
   'hello': hello(Feature.LISTEN | Feature.DNS, 'webvpnd'),
+  'hello-later': LATER_HELLO,
   'ok': { type: 'ok', id: 7 },
   'error': { type: 'error', id: 2, code: ErrorCode.CONNECTION_REFUSED, message: 'connection refused' },
   'socket-connected': { type: 'socket', id: 1, socket: 5, local: RELAY_PORT, remote: SITE },
@@ -125,7 +129,7 @@ it('client frames match the vectors both ways', () => {
 
 it('relay frames match the vectors both ways', () => {
   const group = vectors('relay')
-  expect(group).toHaveLength(13)
+  expect(group).toHaveLength(14)
   for (const { name, bytes } of group) {
     const packet = relayPackets[name]
     expect(packet, name).toBeDefined()
@@ -227,6 +231,7 @@ it('a hello suits only the same minor while the major is 0', () => {
   expect(compatible(hello(0, ''))).toBe(true)
   expect(compatible({ ...hello(0, ''), minor: VERSION.minor + 1 })).toBe(false)
   expect(compatible({ ...hello(0, ''), major: 1 })).toBe(false)
+  expect(compatible(LATER_HELLO)).toBe(false)
 
   const notWebVpn = Uint8Array.of(0x00, 0, 0, 0, 10, 0x48, 0x54, 0x54, 0x50, 0, 1, 0, 0, 0, 0)
   expect(() => decodeRelayPacket(notWebVpn)).toThrow('not a WebVPN hello')

@@ -69,9 +69,15 @@ fn client_packet(name: &str) -> ClientPacket {
     }
 }
 
+/// The shortest hello of a later version, which a client of this version reads as a hello of another version.
+fn later_hello() -> Hello {
+    Hello { major: 0, minor: 2, features: 0, agent: String::new() }
+}
+
 fn relay_packet(name: &str) -> RelayPacket {
     match name {
         "hello" => RelayPacket::Hello(Hello::new(features::LISTEN | features::DNS, "webvpnd")),
+        "hello-later" => RelayPacket::Hello(later_hello()),
         "ok" => RelayPacket::Ok { id: 7 },
         "error" => RelayPacket::Error {
             id: 2,
@@ -142,7 +148,7 @@ fn client_frames_match_the_vectors_both_ways() {
 #[test]
 fn relay_frames_match_the_vectors_both_ways() {
     let vectors = vectors("relay");
-    assert_eq!(vectors.len(), 13);
+    assert_eq!(vectors.len(), 14);
     for (name, bytes) in vectors {
         let packet = relay_packet(name);
         let mut written = Vec::new();
@@ -262,6 +268,7 @@ fn a_hello_suits_only_the_same_minor_while_the_major_is_0() {
     other = Hello::new(0, "");
     other.major = 1;
     assert!(!other.compatible());
+    assert!(!later_hello().compatible());
 
     let not_webvpn = [0x00, 0, 0, 0, 10, b'H', b'T', b'T', b'P', 0, 1, 0, 0, 0, 0];
     assert!(matches!(RelayPacket::decode(&not_webvpn), Err(DecodeError::Invalid(_))));

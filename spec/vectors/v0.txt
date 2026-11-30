@@ -1,6 +1,8 @@
 # One vector per line: its group, its name, its bytes in hex. `client` and `relay` are control frames by sender,
 # `data` is a packet outside the control stream. Each implementation builds the named packet in its own tests and
-# checks it against these bytes in both directions.
+# checks it against these bytes in both directions. `relay hello-later` is the shortest hello of a later version,
+# which a client of this version reads as a hello of another version, and refuses (spec/protocol.md, What every
+# version keeps).
 client hello             00000000115756504e0001000000006578616d706c65
 client auth              010000000800000006deadbeef
 client auth-clear        020000000400000006
@@ -20,6 +22,7 @@ client dns-query         400000000700000008010203
 client ip-open           50000000040000000a
 client ip-close          51000000080000000b0000000c
 relay  hello             00000000115756504e00010000000377656276706e64
+relay  hello-later       000000000a5756504e000200000000
 relay  ok                010000000400000007
 relay  error             0200000018000000020010636f6e6e656374696f6e2072656675736564
 relay  socket-connected  0300000016000000010000000500c6336404c35000c000020701bb
