@@ -479,21 +479,33 @@ mod tests {
 
     // What every version keeps (spec/protocol.md): after a `Bye`, the relay closes only once the client closed or
     // stopped the control stream, or a second passed, since a browser may drop a stream the close comes right behind.
+    // Both ways to a `Bye` are held: a refusal, whose `Bye` is the first frame, and a `Bye` that follows the `Hello`.
     #[tokio::test]
-    async fn a_refusal_closes_a_second_after_its_bye_or_once_the_client_stopped_the_control_stream() {
-        let served = served(Basic { max_sessions: 0, ..Basic::default() }, Config::default());
-        for stops in [false, true] {
+    async fn a_bye_leaves_the_client_a_second_to_read_it_or_closes_once_the_client_stopped_the_control_stream() {
+        let refusing = served(Basic { max_sessions: 0, ..Basic::default() }, Config::default());
+        let greeting = served(Basic::default(), Config::default());
+        for (served, code, stops) in [
+            (&refusing, close::SESSION_LIMIT, false),
+            (&refusing, close::SESSION_LIMIT, true),
+            (&greeting, close::VERSION_MISMATCH, false),
+            (&greeting, close::VERSION_MISMATCH, true),
+        ] {
             let connection = served.connect().await.unwrap();
             let (send, recv) = within(connection.accept_bi()).await.unwrap();
             let mut control = Control { send, recv, buf: Vec::new() };
-            assert!(matches!(control.next().await, RelayPacket::Bye { code: close::SESSION_LIMIT, .. }));
+            if code == close::VERSION_MISMATCH {
+                assert!(matches!(control.next().await, RelayPacket::Hello(_)));
+                let hello = Hello::new(0, "client under test");
+                control.send(ClientPacket::Hello(Hello { minor: hello.minor + 1, ..hello })).await;
+            }
+            assert!(matches!(control.next().await, RelayPacket::Bye { code: said, .. } if said == code));
             let read = Instant::now();
             if stops {
                 control.recv.stop(VarInt::from_u32(0));
             } else {
                 assert!(timeout(Duration::from_millis(800), connection.closed()).await.is_err(), "closed early");
             }
-            assert_eq!(closed(Ok(connection)).await.0, u64::from(close::SESSION_LIMIT));
+            assert_eq!(closed(Ok(connection)).await.0, u64::from(code));
             assert_eq!(read.elapsed() < Duration::from_millis(500), stops, "closed after {:?}", read.elapsed());
         }
     }
