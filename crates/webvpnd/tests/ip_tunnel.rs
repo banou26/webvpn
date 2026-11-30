@@ -20,7 +20,7 @@
 #![cfg(target_os = "linux")]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -244,6 +244,32 @@ fn peer_tcp(port: u16) -> tokio::net::TcpSocket {
         socket
     });
     made.join().unwrap()
+}
+
+/// Sends `segment`, a TCP segment from [`PEER`], to `target` through a raw socket in the peer's network namespace, as
+/// no connection of the peer's own TCP would.
+fn raw_from_peer(target: Ipv4Addr, segment: Vec<u8>) {
+    let sent = in_peer(move || {
+        // SAFETY: a plain call, whose descriptor is owned from here on
+        let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_TCP) };
+        assert!(socket >= 0, "the test opens a raw socket in the peer's namespace");
+        // SAFETY: `socket` is open, and owned by nothing else
+        let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+        let to = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr { s_addr: u32::from(target).to_be() },
+            sin_zero: [0; 8],
+        };
+        let address = (&to as *const libc::sockaddr_in).cast();
+        let size = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let data = segment.as_ptr().cast();
+        // SAFETY: `socket` is open, and `data` and `address` point to `segment.len()` and `size` bytes
+        let sent = unsafe { libc::sendto(socket.as_raw_fd(), data, segment.len(), 0, address, size) };
+        (sent, segment.len())
+    });
+    let (sent, length) = sent.join().unwrap();
+    assert_eq!(sent, length as isize, "the raw socket sent the whole segment");
 }
 
 /// Closes `stream` with a reset, as a server that closes with a linger of 0 does.
@@ -1316,6 +1342,27 @@ async fn own_address(session: &mut Session) {
     println!(
         "ok 32: connections from other tunnels and from the host fill the count of a tunnel's public ports, \
          connections to other tunnels fill the sender's own, and the next of either is dropped and counted"
+    );
+
+    // d's public ports took nothing yet, nor did e send anything. Seven segments that are not a SYN go to d's first
+    // public port, four from the peer and three from e, one short of d's count: e's datagram after them shows the host
+    // took them, and the peer's datagram next still finds room.
+    let to_d = (OUTSIDE, d.first_port);
+    let ack = |from: (Ipv4Addr, u16)| tcp_acking(from, to_d, (1000, 1), 0x10);
+    for port in 7020..7024 {
+        raw_from_peer(OUTSIDE, ack((PEER, port)));
+    }
+    for port in 46100..46103 {
+        e.send(&whole(e.address, OUTSIDE, TCP, &ack((e.address, port)))).await;
+    }
+    counted_toward(&mut e, &mut d, 46103, true).await;
+    let listed = Command::new("conntrack").args(["-L", "-p", "tcp", "--reply-src", &d.address.to_string()]).output();
+    let listed = within(listed).await.unwrap().stdout;
+    assert!(listed.is_empty(), "the host tracks segments that are not a SYN: {}", String::from_utf8_lossy(&listed));
+    to_public_port(&mut d, &peer_socket(0)).await;
+    println!(
+        "ok 35: a TCP segment that is not a SYN, to a tunnel's public port from outside or from another tunnel, \
+         leaves no connection the host tracks and takes no place of that port's count"
     );
 
     let mut other = Session::open(RELAY_2).await;

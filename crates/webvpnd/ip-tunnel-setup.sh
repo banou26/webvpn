@@ -50,13 +50,15 @@
 #                      first + (k + 1) * size - 1, and the range ends at the last address's block, first + addresses *
 #                      size - 1: up refuses, as the relay does, any other end. A TCP or UDP packet from outside the
 #                      tunnels to one of the node's addresses on one of those ports goes to the address that holds it,
-#                      on the same port. Those connections count toward a ceiling of WEBVPN_IP_FLOWS_PER_ADDRESS of
-#                      their own, apart from the tunnel's own. up refuses a range that overlaps the node's local port
-#                      range: keep it clear of every port something on the node uses. A tunnel's TCP or UDP packet from
-#                      one of its own public ports leaves the node from that port, and from any other as below. The
-#                      relay refuses a range that reaches 49152, where a client's stack takes the ports of its own
-#                      connections, which up does not check: the relay drops a tunnel's packet from another tunnel's
-#                      public port, so a connection from a private port in the range would time out.
+#                      on the same port. A TCP connection there begins only with a SYN: any other segment that belongs
+#                      to no connection the node tracks is dropped, as the relay drops it. Those connections count
+#                      toward a ceiling of WEBVPN_IP_FLOWS_PER_ADDRESS of their own, apart from the tunnel's own. up
+#                      refuses a range that overlaps the node's local port range: keep it clear of every port something
+#                      on the node uses. A tunnel's TCP or UDP packet from one of its own public ports leaves the node
+#                      from that port, and from any other as below. The relay refuses a range that reaches 49152, where
+#                      a client's stack takes the ports of its own connections, which up does not check: the relay drops
+#                      a tunnel's packet from another tunnel's public port, so a connection from a private port in the
+#                      range would time out.
 #   WEBVPN_IP_PORTS_PER_TUNNEL
 #                      the size of a block, as the relay is given it. Default: 8
 #   WEBVPN_OWN_ADDRESSES
@@ -369,7 +371,11 @@ ports: end it at $((first + addresses * size - 1))"
 "
 	# a count of their own: anyone can open these, and in the tunnel's count they would stop its own connections. Ahead
 	# of the accept of the device's own packets, so that a connection from a tunnel of the device counts toward both.
-	public_count="		oifname \"$device\" ct status dnat ct state new ct status & confirmed == 0 \\
+	public_count="
+		# a connection to a public port begins with a SYN, as the relay begins a tunnel's flow: any other segment would
+		# hold a place of the address's ceiling for minutes, since nothing answers or resets it
+		oifname \"$device\" ct status dnat ct state new tcp flags & (syn | ack) != syn drop
+		oifname \"$device\" ct status dnat ct state new ct status & confirmed == 0 \\
 			add @inbound { ip daddr ct count over $flows } counter name inbound_over_ceiling drop"
 	public_forward="		oifname \"$device\" ct status dnat ct state new ct timeout set \"tunnel\" accept"
 	public_prerouting="	chain prerouting {
