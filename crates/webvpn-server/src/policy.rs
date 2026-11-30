@@ -152,10 +152,11 @@ pub trait Session: Send + Sync + 'static {
 
     /// Whether the session's UDP sockets take datagrams nobody asked for. `true`, the default, keeps a socket open to
     /// whoever sends to it. On `false` a socket takes only answers: a datagram from an address and port it sent a
-    /// datagram to in the last 5 minutes, counted from the last one it sent there, or, while it is connected, from its
-    /// peer. Addresses are compared as the datagrams went out and came in, so a datagram the relay turned onto another
-    /// session's socket, through one of the relay's own addresses, is answered by that socket. Any other datagram is
-    /// dropped before [`relayed`](Self::relayed), so it is neither metered nor paced, and is counted as
+    /// datagram to in the last 5 minutes, counted from the last one it sent there. A connected socket follows the same
+    /// rule: the system keeps out all but its peer's datagrams, and those pass only as answers too. Addresses are
+    /// compared as the datagrams went out and came in, so a datagram the relay turned onto another session's socket,
+    /// through one of the relay's own addresses, is answered by that socket. Any other datagram is dropped before
+    /// [`relayed`](Self::relayed), so it is neither metered nor paced, and is counted as
     /// [`Counter::UdpDroppedUnasked`](crate::Counter::UdpDroppedUnasked).
     ///
     /// A socket notes where it sends whatever this answers, so a session that gives its identity up still takes the

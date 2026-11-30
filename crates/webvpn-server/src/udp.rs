@@ -106,12 +106,8 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                     continue;
                 }
             };
-            // The policy first, so that one that takes everything costs nothing more here. The system takes a
-            // connected socket's datagrams from its peer only, but keeps those that arrived before the connect.
-            if !session.policy.takes_unasked_udp()
-                && !asked.lock().unwrap().answers(from, Instant::now())
-                && !udp.peer_addr().is_ok_and(|peer| endpoint(peer) == endpoint(from))
-            {
+            // The policy first, so that one that takes everything costs nothing more here.
+            if !session.policy.takes_unasked_udp() && !asked.lock().unwrap().answers(from, Instant::now()) {
                 metrics.count(Counter::UdpDroppedUnasked);
                 continue;
             }
@@ -1329,7 +1325,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_connected_socket_takes_its_peer_s_datagrams_and_the_system_keeps_the_others_out() {
+    async fn a_connected_socket_takes_its_peer_s_answers_and_the_system_keeps_the_others_out() {
         let opening = Opening { local: sa("0.0.0.0:0"), ..Opening::new(Probe::answers_only()) };
         let (mut harness, local, mut stream) = opening.bind().await;
         let on_loopback = sa(&format!("127.0.0.1:{}", local.port()));
@@ -1338,21 +1334,41 @@ mod tests {
 
         let connect = ClientPacket::UdpConnect { id: 2, socket: SOCKET, remote: peer_address };
         assert_eq!(harness.ask(connect).await, RelayPacket::Ok { id: 2 });
-        // the peer the client named reaches it before the client sent it anything, and the stranger's datagram never
+        // a connect sends the peer nothing, so what it sends first is unasked, and the stranger's datagram never
         // reaches the relay
         stranger.send_to(b"stray", on_loopback).await.unwrap();
         peer.send_to(b"first", on_loopback).await.unwrap();
-        assert_eq!(stream.next().await, (Some(peer_address), b"first".to_vec()));
-        assert_eq!(harness.metric(Counter::UdpDroppedUnasked), 0);
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
 
         stream.send(None, b"up").await;
         assert_eq!(receive(&peer).await, (b"up".to_vec(), on_loopback));
+        peer.send_to(b"answer", on_loopback).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), b"answer".to_vec()));
+        assert_eq!(harness.metric(Counter::UdpDroppedUnasked), 1);
         assert_eq!(harness.ask(ClientPacket::UdpDisconnect { id: 3, socket: SOCKET }).await, RelayPacket::Ok { id: 3 });
         // once disconnected, the peer is answered for what the socket sent it while connected
         stranger.send_to(b"unasked", on_loopback).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 2).await;
+        peer.send_to(b"answer again", on_loopback).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), b"answer again".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_connected_socket_s_peer_passes_only_for_five_minutes_from_the_last_datagram_sent_to_it() {
+        let (mut harness, local, mut stream) = Opening::new(Probe::answers_only()).bind().await;
+        let (peer, peer_address) = outside().await;
+        let connect = ClientPacket::UdpConnect { id: 2, socket: SOCKET, remote: peer_address };
+        assert_eq!(harness.ask(connect).await, RelayPacket::Ok { id: 2 });
+
+        stream.send(None, b"up").await;
+        receive(&peer).await;
+        let margin = Duration::from_secs(10);
+        later(UDP_LIFE - margin).await;
+        peer.send_to(b"in time", local).await.unwrap();
+        assert_eq!(stream.next().await.1, b"in time");
+        later(margin).await;
+        peer.send_to(b"too late", local).await.unwrap();
         until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
-        peer.send_to(b"answer", on_loopback).await.unwrap();
-        assert_eq!(stream.next().await, (Some(peer_address), b"answer".to_vec()));
     }
 
     // The datagram goes to the other socket's loopback address and its answer comes from there, while each client sees
