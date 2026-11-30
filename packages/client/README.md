@@ -41,5 +41,5 @@ session, for code written for Node.
 - A relay to connect to: [run your own](https://webvpn.dev/docs/running-a-relay/).
 - A browser with WebTransport or WebSocket. The tests run in Chromium and in Firefox.
 
-Version 0 of the protocol is not stable: a new minor version of this package may change the wire and its own
-interfaces.
+Version 0 of the protocol is not stable: a new minor version of this package may change its own interfaces, and the
+wire apart from [what every version keeps](https://webvpn.dev/docs/protocol/#what-every-version-keeps).

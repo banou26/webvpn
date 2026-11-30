@@ -20,7 +20,7 @@ Both carry the same protocol. When a session ends, every socket on it closes.
 
 ## The protocol
 
-**Setup.** The relay opens the session's first stream, the control stream, and writes its hello: the protocol's version, the optional parts it offers, and the name of its implementation for a person. The optional parts are listening ports, name lookups, credentials and IP tunnels, and the hello says whether the relay requires a credential. The client answers with its own hello. A side whose peer's version does not suit it closes the session with `VERSION_MISMATCH`. A relay that turns a client away writes a `Bye` instead of its hello.
+**Setup.** The relay opens the session's first stream, the control stream, and writes its hello: the protocol's version, the optional parts it offers, and the name of its implementation for a person. The optional parts are listening ports, name lookups, credentials and IP tunnels, and the hello says whether the relay requires a credential. The client answers with its own hello. A side whose peer's version does not suit it closes the session with `VERSION_MISMATCH`. A relay that turns a client away writes a `Bye` instead of its hello. Every later version keeps the start of this setup, as [what every version keeps](/docs/protocol/#what-every-version-keeps) says, so a client never takes a relay that serves none of its versions for a broken one.
 
 **Control frames.** Everything else on the control stream is a frame: a one-byte type, a length, then big-endian fields. The client asks to:
 

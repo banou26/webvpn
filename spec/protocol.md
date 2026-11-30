@@ -4,7 +4,8 @@ WebVPN gives a client real TCP and UDP sockets through a relay. The client asks 
 relay opens the operating system socket, and the socket's bytes travel on a stream of their own. A relay may also
 carry whole IP packets, for a client that brings its own network stack.
 
-Version 0 is not stable: the wire may change between minor versions, and peers need the same minor. Every integer is
+Version 0 is not stable: the wire may change between minor versions, except for what the section
+[What every version keeps](#what-every-version-keeps) names, and peers need the same minor. Every integer is
 big-endian. A boolean is one byte, 0 for false and any other value for true.
 
 ## Session
@@ -20,6 +21,46 @@ opens every stream. The first bidirectional stream it opens is the control strea
 
 Either side may close the session at any time. Closing it closes every socket it holds.
 
+## What every version keeps
+
+Version 0 is not stable, but every later version keeps what this section names, so that a client never takes a relay
+of another version for a broken one. It holds for every session over WebTransport or the WebSocket mux, except one
+whose client asks for a WebTransport protocol or a WebSocket subprotocol that a later version defines: that version
+opens such a session in its own way.
+
+A relay:
+
+- Opens the session whatever version its client speaks. It may turn a client away before the session opens, as when
+  too many sessions are setting up, but never because of its version.
+- Over WebTransport, opens the control stream as its first bidirectional stream, and no other bidirectional stream
+  before it has read the client's `Hello`. Over the mux, the control stream is stream 0, and its bytes travel in
+  binary messages `[u8 1][u32 0][bytes]`.
+- Writes its first frame on the control stream at once, without waiting for the client. The frame is one of:
+  - `Hello`: type `0x00`, a `u32` length of 10 to 131072, and a body that starts with `WVPN`, `u8 major` and
+    `u8 minor`. It offers the version it names, and whatever else a later version lets a `Hello` offer.
+  - `Bye`: type `0x21`, a `u32` length of 4 to 131072, and a body that starts with `u32 code`, a session close code.
+- After its `Hello`, writes nothing on the control stream before it has read the client's `Hello`, except such a
+  `Bye`, and does not close the session before the client has answered or closed, except after such a `Bye` or when
+  its setup time runs out.
+- After such a `Bye`, over WebTransport, does not close the session before the client has closed it or stopped the
+  control stream, or a second has passed; over the mux, closes the WebSocket with close code 4000 plus the `Bye`'s
+  code.
+- Offers in its `Hello` only versions it serves.
+
+A client:
+
+- Ends the session with the code of a `Bye` that is the relay's first frame.
+- Closes the session with `VERSION_MISMATCH`, and writes nothing on the control stream, after a `Hello` that offers
+  no version it speaks.
+- Writes its own `Hello` only in a version the relay's `Hello` offered.
+
+The session close codes keep their numbers and meanings; a later version may add codes under 1000, so that 4000 plus
+a code stays a code a WebSocket may close with.
+
+Everything else may change: the addresses, paths and ports a relay serves; what happens before a session opens,
+other than a refusal for the version; the meaning of the 4 bytes after `minor` (today's `features`) and the `Hello`
+body after them; the `Bye` reason; other carriers; and everything after the client's `Hello`.
+
 ## Control frames
 
 ```
@@ -31,7 +72,7 @@ Either side may close the session at any time. Closing it closes every socket it
 - A receiver ignores bytes that follow the fields it knows, so a later version may append fields.
 - Every request body starts with `id u32`, chosen by the client and unique among its unanswered requests. Every reply
   starts with the id it answers. A relay answers a request type it does not know with `Error` and `UNSUPPORTED`.
-- A client skips a relay frame whose type it does not know.
+- After the relay's `Hello`, a client skips a relay frame whose type it does not know.
 
 ### Addresses
 
@@ -50,6 +91,8 @@ Type `0x00` in both directions.
 | `major`, `minor` | `u8`, `u8` | the version, `0`, `1` |
 | `features` | `u32` | a bit set; a client sends 0 |
 | `agent` | the rest, UTF-8, at most 255 bytes | names the implementation for a person; nothing branches on it |
+
+A receiver reads the version first, then at most 255 bytes of `agent`, and never fails on its encoding.
 
 Feature bits a relay sets:
 
@@ -329,9 +372,9 @@ Before the relay closes a session on its own, it sends `Bye` on the control stre
 it. `Bye` holds the code and the reason the relay closes with, and is the last frame on the control stream. A relay
 that closes a session before its `Hello` opens the control stream for the `Bye` alone.
 
-A client that read a `Bye` closes the session at once. Over WebTransport the relay waits for that close, at most a
-second, before its own: a browser may drop a stream it already received when the connection's close comes right
-behind it.
+A client that read a `Bye` closes the session at once. Over WebTransport the relay waits for that close, or for the
+client to stop the control stream, at most a second, before its own: a browser may drop a stream it already received
+when the connection's close comes right behind it.
 
 A client that read a `Bye` takes the code and the reason from it. It takes the carrier's own only when no `Bye` came:
 WebTransport carries a code and a reason in its session close, and a WebSocket closes with close code 4000 plus the

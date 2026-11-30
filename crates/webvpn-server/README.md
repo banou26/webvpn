@@ -16,4 +16,5 @@ tunnels over a TUN device, on Linux only; elsewhere it adds nothing.
 The relay runs on Linux and on macOS. [Running a relay](https://webvpn.dev/docs/running-a-relay/#on-macos) lists what a
 client sees differently on macOS.
 
-Version 0 of the protocol is not stable: a new minor version of this crate may change the wire and its own interfaces.
+Version 0 of the protocol is not stable: a new minor version of this crate may change its own interfaces, and the
+wire apart from [what every version keeps](https://webvpn.dev/docs/protocol/#what-every-version-keeps).

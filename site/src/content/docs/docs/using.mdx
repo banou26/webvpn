@@ -168,7 +168,7 @@ The codes a page reads in `closed`:
 | 4 | `RESTARTING` | The relay stopped. A new session may open at once. |
 | 5 | `LOST` | The connection ended with no code, as a lost network does. |
 
-A session that ends in its setup makes `connect` reject instead, with the code in `closeCode`: `SESSION_LIMIT` for a relay that holds as many sessions as it allows, `VERSION_MISMATCH` for a relay whose version does not suit, and `RESTARTING` for a relay that is stopping. [Closing a session](/docs/protocol/#closing-a-session) lists every code.
+A session that ends in its setup makes `connect` reject instead, with the code in `closeCode`: `SESSION_LIMIT` for a relay that holds as many sessions as it allows, `VERSION_MISMATCH` for a relay whose version does not suit, and `RESTARTING` for a relay that is stopping. [Closing a session](/docs/protocol/#closing-a-session) lists every code. To tell a relay of another version from one that is broken or out of reach, read `closeCode`, never the message, which is for a person: a relay of any version that serves no version this client speaks ends the setup in `VERSION_MISMATCH`, unless it is full or stopping, as [what every version keeps](/docs/protocol/#what-every-version-keeps) says.
 
 ## Node's net and dgram
 
