@@ -92,8 +92,8 @@ pub(crate) async fn bind<T: Transport, S: Session>(
         },
     };
 
-    // The lease of the route the socket is connected over, when that route leads to a socket bound on this relay.
-    let connected = Mutex::new(None::<Lease>);
+    let connected = Connected::default();
+    let lease = || connected.lock().unwrap().and_then(|(_, lease)| lease);
     let asked = Mutex::new(Asked::default());
 
     let mut download = Box::pin(async {
@@ -113,7 +113,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
             }
             metrics.add(Counter::BytesDown, size as u64);
             session.policy.relayed(Direction::Down, size).await;
-            if connected.lock().unwrap().is_some_and(|lease| !hairpin.is_live(&lease)) && udp.peer_addr().is_ok() {
+            if lease().is_some_and(|lease| !hairpin.is_live(&lease)) && udp.peer_addr().is_ok() {
                 debug!(socket, "the relay socket a UDP socket is connected to closed, so it closes too");
                 return;
             }
@@ -156,7 +156,9 @@ pub(crate) async fn bind<T: Transport, S: Session>(
             let is_connected = peer.is_some();
             let (sent, to) = if let Some(peer) = peer {
                 session.policy.relayed(Direction::Up, data.len()).await;
-                (send_revalidated(&udp, None, || *connected.lock().unwrap(), hairpin, &data).await, peer)
+                let sent = send_revalidated(&udp, None, lease, hairpin, &data).await;
+                // a connect while the datagram waited moved its peer
+                (sent, connected.lock().unwrap().map_or(peer, |(peer, _)| peer))
             } else {
                 let Some(remote) = remote else {
                     debug!(socket, "a packet with no destination, on a socket with no peer, was dropped");
@@ -337,9 +339,13 @@ fn kernel_disconnect(udp: &UdpSocket) -> std::io::Result<()> {
     }
 }
 
+/// The peer a socket is connected to, and the lease of the route to it when that route leads to a socket bound on this
+/// relay.
+type Connected = Mutex<Option<(SocketAddr, Option<Lease>)>>;
+
 /// Drops the socket's peer, and says whether the socket lost its address or port doing so, in which case it must
 /// close alone: the client was told that address and port.
-fn disconnect(udp: &UdpSocket, bound: SocketAddr, connected: &Mutex<Option<Lease>>) -> (Result<(), Refusal>, bool) {
+fn disconnect(udp: &UdpSocket, bound: SocketAddr, connected: &Connected) -> (Result<(), Refusal>, bool) {
     if udp.peer_addr().is_err() {
         // never connected, or disconnected already: a disconnect now would free the port
         return (Ok(()), false);
@@ -347,7 +353,7 @@ fn disconnect(udp: &UdpSocket, bound: SocketAddr, connected: &Mutex<Option<Lease
     if let Err(failure) = kernel_disconnect(udp) {
         return (Err(Refusal::from_io(&failure)), false);
     }
-    // the lease goes only once the peer is gone
+    // the peer and its lease go only once the system dropped the peer
     *connected.lock().unwrap() = None;
     #[cfg(target_os = "linux")]
     {
@@ -389,14 +395,14 @@ async fn connect<S: Session>(
     udp: &UdpSocket,
     hairpin: &Hairpin,
     policy: &S,
-    connected: &Mutex<Option<Lease>>,
+    connected: &Connected,
     remote: SocketAddr,
 ) -> Result<(), Refusal> {
     let route = crate::hairpin::route(hairpin, policy, Proto::Udp, remote)?;
     #[cfg(not(target_os = "linux"))]
     let route = crate::hairpin::Route { dial: in_family(udp, route.dial), ..route };
     udp.connect(route.dial).await.map_err(|failure| Refusal::from_io(&failure))?;
-    *connected.lock().unwrap() = route.lease;
+    *connected.lock().unwrap() = Some((route.dial, route.lease));
     Ok(())
 }
 
@@ -1005,6 +1011,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_send_to_a_relay_socket_that_closed_while_it_waited_makes_nothing_an_answer() {
+        let relay = Shared::new(Config { own_addresses: vec![ip(OWN)], ..Config::default() });
+        let policy = Probe { unasked: AtomicBool::new(false), ..Probe::holding() };
+        let (a, a_local, mut a_stream) = Opening { relay: relay.clone(), ..Opening::new(policy) }.bind().await;
+        let (mut b, b_local, _b_stream) = Opening { relay, ..Opening::new(Probe::open()) }.bind().await;
+        let (peer, peer_address) = outside().await;
+
+        a_stream.send(Some(sa(&format!("{OWN}:{}", b_local.port()))), b"held").await;
+        until(|| a.handle.policy.paced().len() == 1).await;
+        assert_eq!(b.ask(ClientPacket::UdpClose { id: 2, socket: SOCKET }).await, RelayPacket::Ok { id: 2 });
+        a_stream.send(Some(peer_address), b"next").await;
+        a.handle.policy.up.add_permits(2);
+        assert_eq!(receive(&peer).await.0, b"next");
+        assert_eq!(a.metric(Counter::BytesUp), 4, "the held datagram was not sent");
+        // the next holder of the port is not answered for the datagram that never went to it
+        let next = std::net::UdpSocket::bind(sa(&format!("127.0.0.1:{}", b_local.port()))).unwrap();
+        next.send_to(b"unasked", sa(&format!("127.0.0.1:{}", a_local.port()))).unwrap();
+        until(|| a.metric(Counter::UdpDroppedUnasked) == 1).await;
+    }
+
+    #[tokio::test]
     async fn a_socket_connected_onto_a_relay_socket_that_closed_ends_at_its_next_packet_and_says_so() {
         let relay = Shared::new(Config { own_addresses: vec![ip(OWN)], ..Config::default() });
         let (mut a, _, mut a_stream) = Opening { relay: relay.clone(), ..Opening::new(Probe::open()) }.bind().await;
@@ -1061,7 +1088,7 @@ mod tests {
         let hairpin = Hairpin::new(vec![ip(OWN)], Vec::new());
         let _bound = hairpin.register(Proto::Udp, bound);
         let route = hairpin.own_route(Proto::Udp, sa(&format!("{OWN}:{}", bound.port()))).unwrap().unwrap();
-        let connected = Mutex::new(route.lease);
+        let connected = Mutex::new(Some((route.dial, route.lease)));
 
         assert_eq!(disconnect(&udp, bound, &connected), (Ok(()), false));
         assert!(connected.lock().unwrap().is_some(), "a socket with no peer keeps its lease");
@@ -1369,6 +1396,86 @@ mod tests {
         later(margin).await;
         peer.send_to(b"too late", local).await.unwrap();
         until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_send_held_by_pacing_across_a_reconnect_notes_the_peer_it_went_to() {
+        let policy = Probe { unasked: AtomicBool::new(false), ..Probe::holding() };
+        policy.down.add_permits(1);
+        let (mut harness, local, mut stream) = Opening::new(policy).bind().await;
+        let (first, first_address) = outside().await;
+        let (second, second_address) = outside().await;
+        let connect = |id, remote| ClientPacket::UdpConnect { id, socket: SOCKET, remote };
+
+        assert_eq!(harness.ask(connect(2, first_address)).await, RelayPacket::Ok { id: 2 });
+        stream.send(None, b"held").await;
+        until(|| harness.handle.policy.paced().len() == 1).await;
+        assert_eq!(harness.ask(connect(3, second_address)).await, RelayPacket::Ok { id: 3 });
+        harness.handle.policy.up.add_permits(1);
+        assert_eq!(receive(&second).await.0, b"held");
+        second.send_to(b"answer", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(second_address), b"answer".to_vec()));
+
+        assert_eq!(harness.ask(ClientPacket::UdpDisconnect { id: 4, socket: SOCKET }).await, RelayPacket::Ok { id: 4 });
+        first.send_to(b"never sent to", local).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_datagram_of_length_0_is_noted_and_judged_as_any_other() {
+        let (harness, local, mut stream) = Opening::new(Probe::answers_only()).bind().await;
+        let (peer, peer_address) = outside().await;
+        let (stranger, _) = outside().await;
+        stranger.send_to(b"", local).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+        stream.send(Some(peer_address), b"").await;
+        assert_eq!(receive(&peer).await.0, b"");
+        peer.send_to(b"", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn a_send_in_the_ipv4_mapped_spelling_is_answered() {
+        let opening = Opening { local: sa("[::]:0"), ..Opening::new(Probe::answers_only()) };
+        let (harness, local, mut stream) = opening.bind().await;
+        let (peer, peer_address) = outside().await;
+        let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), peer_address.port()));
+        stream.send(Some(mapped), b"up").await;
+        assert_eq!(receive(&peer).await.0, b"up");
+        peer.send_to(b"answer", sa(&format!("127.0.0.1:{}", local.port()))).await.unwrap();
+        assert_eq!(stream.next().await.1, b"answer");
+        assert_eq!(harness.metric(Counter::UdpDroppedUnasked), 0);
+    }
+
+    // The client's datagrams come outside the socket's stream on both carriers, and the answers go on a stream toward
+    // the client or as datagrams.
+    #[tokio::test]
+    async fn the_stream_only_carrier_and_the_datagram_fallback_take_answers_only() {
+        for (carrier, refuse_streams) in [(UdpCarrier::UniStreamRequired, false), (UdpCarrier::Bidi, true)] {
+            let opening = Opening { carrier, refuse_streams, ..Opening::new(Probe::answers_only()) };
+            let (mut harness, reply) = opening.start().await;
+            let RelayPacket::Socket { local, .. } = reply else { panic!("{reply:?}") };
+            let stream = match refuse_streams {
+                true => None,
+                false => Some(UdpStream::take(&mut harness.client, Opened::Uni).await),
+            };
+            let (peer, peer_address) = outside().await;
+            let (stranger, _) = outside().await;
+            stranger.send_to(b"unasked", local).await.unwrap();
+            until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+            harness.queue(peer_address, b"up").await;
+            assert_eq!(receive(&peer).await.0, b"up");
+            peer.send_to(b"answer", local).await.unwrap();
+            let answer = match stream {
+                Some(mut stream) => stream.next().await,
+                None => {
+                    let datagram = harness.client.datagram().await;
+                    let packet = UdpPacket::decode(&datagram).unwrap();
+                    (packet.remote, packet.data.to_vec())
+                }
+            };
+            assert_eq!(answer, (Some(peer_address), b"answer".to_vec()), "{carrier:?}");
+        }
     }
 
     // The datagram goes to the other socket's loopback address and its answer comes from there, while each client sees
