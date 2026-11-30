@@ -59,7 +59,7 @@ For each socket the relay opens a real operating system socket, from its own add
 - **A UDP socket** is bound on the relay, and its datagrams leave from the relay's address.
 - **A listening port** is a port on the relay's address. Each connection to it is announced on the control stream and carried on a new stream.
 - **A name** is looked up by the relay. The client sends a whole DNS query, the relay sends it over HTTPS to the resolver its operator set, and passes the whole answer back. A relay with no resolver set looks no name up.
-- **An IP tunnel** is routed by the relay. It forwards the client's packets as a router does, under the same rules as a socket's destination, and sends back only what answers them, or what reaches a public port it gave the tunnel.
+- **An IP tunnel** is routed by the relay. It forwards the client's packets as a router does, under the same rules as a socket's destination, and sends back only what answers them, or a datagram or a new TCP connection to a public port it gave the tunnel.
 
 The relay's policy decides which addresses a session may reach and which ports it may bind, and may pace and count its bytes. The default rules of `webvpnd` reach public addresses only, bind ports from 1024 up, and neither pace nor count: see [what the default rules allow](/docs/running-a-relay/#what-the-default-rules-allow).
 

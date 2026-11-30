@@ -15,13 +15,13 @@
 # again, which counts from nothing and puts the connections open at that moment back on the node's timeouts. A new MTU
 # is set on the device and keeps the table. A new user takes effect only after down, since up keeps a device that
 # exists, with its owner. A new device name makes a second device and table beside the first. down leaves the
-# connections the kernel tracks for the pool, which no ceiling counts any more, for up to the node's timeouts, 5 days
-# for an open TCP connection: conntrack -D --orig-src ADDRESS and conntrack -D --reply-src ADDRESS clear those of a
-# tunnel address. To change a setting, run down, then up, with the relay stopped. Going back to an earlier version of
-# this script starts with down as well: an earlier version may leave the device in the interface group (see
-# WEBVPN_OWN_ADDRESSES) under rules that let other setups' tunnels reach its tunnels at every address of the host. Run
-# down only with the relay stopped: a relay whose device went away refuses every new tunnel until it restarts, even
-# once up made the device again. Set with variables:
+# connections the kernel tracks for the pool, which no ceiling counts any more, for up to the node's timeouts, for an
+# open TCP connection 5 days by default, which some container platforms set to 1 day: conntrack -D --orig-src ADDRESS
+# and conntrack -D --reply-src ADDRESS clear those of a tunnel address. To change a setting, run down, then up, with the
+# relay stopped. Going back to an earlier version of this script starts with down as well: an earlier version may leave
+# the device in the interface group (see WEBVPN_OWN_ADDRESSES) under rules that let other setups' tunnels reach its
+# tunnels at every address of the host. Run down only with the relay stopped: a relay whose device went away refuses
+# every new tunnel until it restarts, even once up made the device again. Set with variables:
 #
 #   WEBVPN_IP_DEVICE   the TUN device's name, as the relay is given it. Default: webvpn0
 #   WEBVPN_IP_POOL     the device's IPv4 network, as the relay is given it, such as 198.18.0.0/28. Required for up.
@@ -87,8 +87,9 @@
 # that peer then sends to that port, and from another tunnel's public port, that tunnel's. The span lies above the
 # node's local port range (net.ipv4.ip_local_port_range), where the node gives its own sockets their ports, and up
 # refuses a local port range that reaches 61000. Keep programs that bind a fixed port, such as a VPN between hosts, out
-# of the span as well. No public port lies there, since the relay refuses public ports from 49152 up. All the tunnels
-# of the host share the span's 4536 ports toward one peer address and port.
+# of the span as well. No public port lies there, since the relay refuses public ports from 49152 up. All the tunnels of
+# the host hold at most 4536 connections open at once, or UDP flows tracked at once, toward one peer address, port and
+# protocol, from ports that are not public ones.
 #
 # up loads one nftables table of its own, named after the device, which needs a kernel with connection tracking timeout
 # policies (CONFIG_NF_CONNTRACK_TIMEOUT). The table's comment needs kernel 5.10 and nft 0.9.7 or later. It does not

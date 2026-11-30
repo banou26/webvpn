@@ -88,7 +88,7 @@ An address's `ip` holds 4 bytes for IPv4 or 16 for IPv6. `parseIp(text)` reads a
 
 ## Use UDP
 
-`session.udpBind(local)` binds a UDP socket on the relay. Port `0` takes a free port. Other computers send to the relay's address on `socket.local.port`.
+`session.udpBind(local)` binds a UDP socket on the relay. Port `0` takes a free port. `webvpnd` refuses the ports it refuses a listener, as above. Other computers send to the relay's address on `socket.local.port`.
 
 <Code code={udpExample} lang="ts" />
 

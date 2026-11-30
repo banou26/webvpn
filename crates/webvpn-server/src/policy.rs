@@ -138,8 +138,8 @@ pub trait Session: Send + Sync + 'static {
     ///
     /// Never called for the relay's own addresses: the server decides about those itself. It routes them to the
     /// sockets other sessions bound on it; sends a TCP connection, or an IP tunnel's TCP or UDP packet, on one of the
-    /// host's public ports to that address, which the host sends on to the tunnel that holds the port, and a tunnel's
-    /// answers to what reached it there; and refuses the rest.
+    /// host's public ports to that address, which the forwarder's network must send on to the tunnel that holds the
+    /// port, and a tunnel's answers to what reached it there; and refuses the rest.
     fn check_egress(&self, proto: Proto, target: SocketAddr) -> Result<(), Refusal>;
 
     /// Whether the session may bind `local`, for a UDP socket or a listener. Port 0 asks for any free port. An IP
