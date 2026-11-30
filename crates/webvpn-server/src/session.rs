@@ -16,7 +16,7 @@ use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
-use webvpn_proto::{close, ClientPacket, DecodeError, ErrorCode, Hello, RelayPacket, UdpPacket};
+use webvpn_proto::{close, ClientPacket, DecodeError, ErrorCode, Hello, RelayPacket, UdpPacket, MAX_RELAY_FRAME_BYTES};
 
 use crate::dns::{self, MAX_LOOKUPS_PER_SESSION};
 use crate::metrics::{Counter, Metrics};
@@ -288,8 +288,10 @@ pub(crate) async fn refuse(transport: &impl Transport, code: u32, reason: &str) 
 }
 
 /// Writes `Bye` as the last frame of the control stream and waits for the carrier to deliver it. Unbounded: the
-/// caller bounds it with [`BYE_WAIT`].
+/// caller bounds it with [`BYE_WAIT`]. A reason longer than a relay frame holds after the code is cut on a character,
+/// so that a client of any version reads the `Bye`.
 async fn say_bye(send: &mut impl SendHalf, code: u32, reason: &str) -> std::io::Result<()> {
+    let reason = &reason[..reason.floor_char_boundary(MAX_RELAY_FRAME_BYTES - 4)];
     write(send, &RelayPacket::Bye { code, reason: reason.to_owned() }).await?;
     send.deliver().await;
     Ok(())
@@ -622,8 +624,11 @@ impl<T: Transport, S: Session> State<T, S> {
     }
 }
 
+/// The `Error` that answers request `id` with `refusal`, whose message is cut on a character to what a relay frame
+/// holds after the id and the code.
 pub(crate) fn error(id: u32, refusal: Refusal) -> RelayPacket {
-    RelayPacket::Error { id, code: refusal.code, message: refusal.message.into_owned() }
+    let message = &refusal.message[..refusal.message.floor_char_boundary(MAX_RELAY_FRAME_BYTES - 6)];
+    RelayPacket::Error { id, code: refusal.code, message: message.to_owned() }
 }
 
 /// The sockets of one session.
@@ -1201,6 +1206,20 @@ mod tests {
         assert!(!harness.client.stream_waiting(), "the relay opened a stream before the client's hello");
         harness.control.send(client_hello()).await;
         assert_eq!(harness.control.next().await, Some(RelayPacket::Draining));
+    }
+
+    // A client reads no longer frame, and a policy's message has no bound of its own.
+    #[test]
+    fn an_error_s_message_longer_than_a_relay_frame_holds_is_cut_on_a_character() {
+        let message = format!("a{}", "é".repeat(70_000));
+        let mut frame = Vec::new();
+        error(1, Refusal::new(ErrorCode::REFUSED, message.clone())).encode(&mut frame);
+        let Ok(Some((RelayPacket::Error { message: cut, .. }, _))) = RelayPacket::decode(&frame) else {
+            panic!("a client does not read the frame")
+        };
+        // the "a" puts every character boundary after it on an odd byte
+        assert_eq!(cut.len(), MAX_RELAY_FRAME_BYTES - 7);
+        assert!(message.starts_with(&cut));
     }
 
     #[tokio::test]

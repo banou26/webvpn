@@ -355,7 +355,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
-    use webvpn_proto::{ClientPacket, Hello, RelayPacket};
+    use webvpn_proto::{ClientPacket, ErrorCode, Hello, RelayPacket, MAX_RELAY_FRAME_BYTES};
 
     use super::*;
     use crate::metrics::Counter;
@@ -433,6 +433,17 @@ mod tests {
         }
     }
 
+    /// A policy that turns every client away with its message.
+    struct Refusing(String);
+
+    impl Policy for Refusing {
+        type Session = BasicSession;
+
+        fn admit(&self, _: IpAddr) -> Result<BasicSession, Refusal> {
+            Err(Refusal::new(ErrorCode::CAPACITY, self.0.clone()))
+        }
+    }
+
     fn stop(relay: &Relay<Basic>, grace: Duration) -> JoinHandle<()> {
         let relay = relay.clone();
         tokio::spawn(async move { relay.stop(grace).await })
@@ -496,6 +507,22 @@ mod tests {
         assert_eq!(said, (close::SESSION_LIMIT, refusal.message.into_owned()));
         within(serving).await.unwrap();
         assert_eq!(relay.sessions(), 0);
+    }
+
+    // A client of any version reads a `Bye` that fits a relay frame (spec/protocol.md, What every version keeps).
+    #[tokio::test]
+    async fn a_refusal_s_message_longer_than_a_bye_holds_is_cut_on_a_character() {
+        let message = format!("a{}", "é".repeat(70_000));
+        let relay = Relay::new(Refusing(message.clone()), Config::default());
+        let (mut client, serving) = arrive(&relay);
+        let mut control = client.control().await;
+        let Some(RelayPacket::Bye { code, reason }) = control.next().await else {
+            panic!("the relay said no Bye")
+        };
+        // the "a" puts every character boundary after it on an odd byte
+        assert_eq!((code, reason.len()), (close::SESSION_LIMIT, MAX_RELAY_FRAME_BYTES - 5));
+        assert!(message.starts_with(&reason));
+        within(serving).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
