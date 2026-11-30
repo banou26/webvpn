@@ -465,6 +465,8 @@ mod tests {
         before.hello().await;
     }
 
+    // As a client of any version reads it (spec/protocol.md, What every version keeps): a binary message of DATA (1)
+    // on stream 0 that holds a `Bye`, of type 0x21, its length, its code, then the reason.
     #[tokio::test]
     async fn a_refused_admission_reaches_the_client_as_a_bye_then_a_close_with_the_session_code_and_message() {
         let policy = Basic { max_sessions: 0, ..Basic::default() };
@@ -472,8 +474,20 @@ mod tests {
         let relay = Relay::new(policy, Config::default());
         let (address, _serving) = start(&relay, Options::default()).await;
         let mut client = connect(address).await;
-        let bye = RelayPacket::Bye { code: close::SESSION_LIMIT, reason: refusal.message.to_string() };
-        assert_eq!(client.next().await, Received::Control(bye));
+        let reason = refusal.message.as_bytes();
+        let mut bye = vec![1, 0, 0, 0, 0, 0x21];
+        bye.extend_from_slice(&(4 + reason.len() as u32).to_be_bytes());
+        bye.extend_from_slice(&close::SESSION_LIMIT.to_be_bytes());
+        bye.extend_from_slice(reason);
+        let first = within(async {
+            loop {
+                if let Message::Binary(data) = client.ws.next().await.expect("an open WebSocket").unwrap() {
+                    return data;
+                }
+            }
+        })
+        .await;
+        assert_eq!(first[..], bye[..]);
         let close = client.closed().await;
         assert_eq!(u16::from(close.code), 4003);
         assert_eq!(close.reason.as_str(), refusal.message);

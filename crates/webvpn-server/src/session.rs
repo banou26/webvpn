@@ -1177,14 +1177,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_client_hello_of_another_minor_version_closes_with_version_mismatch() {
+    async fn a_client_hello_of_another_version_closes_with_version_mismatch() {
+        for (major, minor) in [(VERSION.0, VERSION.1 + 1), (VERSION.0 + 1, VERSION.1)] {
+            let mut harness = Harness::start(Config::default(), Auth::None, UdpCarrier::Bidi).await;
+            let hello = Hello { major, minor, ..Hello::new(0, "client under test") };
+            harness.control.send(ClientPacket::Hello(hello)).await;
+            let code = testing::bye(&mut harness.control, &mut harness.client).await.0;
+            assert_eq!(code, close::VERSION_MISMATCH, "{major}.{minor}");
+            assert!(ended(harness.ended).await.is_err());
+            assert_eq!(harness.setup_slots.available_permits(), 1);
+            assert_eq!(harness.relay.metrics.get(Counter::Sessions), 0);
+        }
+    }
+
+    // What every version keeps (spec/protocol.md): a client of another version reads the hello and closes, so the
+    // relay says nothing more until the client's hello, here not even the `Draining` of a stop that began meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn after_its_hello_the_relay_writes_nothing_and_opens_no_stream_until_the_client_s_hello() {
         let mut harness = Harness::start(Config::default(), Auth::None, UdpCarrier::Bidi).await;
-        let hello = Hello { minor: VERSION.1 + 1, ..Hello::new(0, "client under test") };
-        harness.control.send(ClientPacket::Hello(hello)).await;
-        assert_eq!(testing::bye(&mut harness.control, &mut harness.client).await.0, close::VERSION_MISMATCH);
-        assert!(ended(harness.ended).await.is_err());
-        assert_eq!(harness.setup_slots.available_permits(), 1);
-        assert_eq!(harness.relay.metrics.get(Counter::Sessions), 0);
+        harness.relay.stopping.cancel();
+        let said = timeout(Duration::from_secs(4), harness.control.next()).await;
+        assert!(said.is_err(), "the relay wrote after its hello");
+        assert!(!harness.client.stream_waiting(), "the relay opened a stream before the client's hello");
+        harness.control.send(client_hello()).await;
+        assert_eq!(harness.control.next().await, Some(RelayPacket::Draining));
     }
 
     #[tokio::test]

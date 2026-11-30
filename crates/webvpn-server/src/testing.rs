@@ -161,6 +161,11 @@ impl Client {
         timeout(WAIT, self.opened.recv()).await.expect("the relay opens a stream in time").expect("the relay is gone")
     }
 
+    /// Whether the relay opened a stream that the client has not taken yet.
+    pub(crate) fn stream_waiting(&self) -> bool {
+        !self.opened.is_empty()
+    }
+
     /// The control stream, which the relay opens before any other.
     pub(crate) async fn control(&mut self) -> Control {
         let stream = self.next_stream().await;
