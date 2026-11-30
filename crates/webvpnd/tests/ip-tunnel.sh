@@ -217,7 +217,7 @@ echo "ok: the same pool and ceiling with no public ports are taken"
 # The lines of the rules that let a tunnel reach another tunnel's public port, and a TCP connection of the host reach
 # one, at the host's own addresses. The device joins an interface group with them.
 reach_rules() {
-	nft list table inet webvpn_webvpn0 |
+	nft list table inet webvpn_webvpn0 | grep -v 'ct state related' |
 		grep -cE 'iifgroup|oifgroup|chain output|snat ip to ct original|ct direction reply' || true
 }
 in_group() {
@@ -256,6 +256,12 @@ nft list chain inet webvpn_webvpn0 forward | grep -q 'iifname "webvpn0" ct state
 	exit 1
 }
 echo "ok: an up with no public ports drops the packets connection tracking does not follow"
+nft list chain inet webvpn_webvpn0 forward | grep -q 'iifname "webvpn0" ct state related oifgroup 1597 drop' || {
+	nft list chain inet webvpn_webvpn0 forward >&2
+	echo "an up with no public ports lets its tunnels' ICMP errors into the tunnels of setups with the reach rules" >&2
+	exit 1
+}
+echo "ok: an up with no public ports keeps its tunnels' ICMP errors out of the tunnels of setups with the reach rules"
 
 # The pool is a public network, outside the setup's reserved destinations, so that only the rule that drops packets
 # from the device to the device keeps one tunnel from another (check 7). Each of the five tunnel addresses holds 8

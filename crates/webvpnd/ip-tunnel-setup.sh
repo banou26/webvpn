@@ -71,13 +71,11 @@
 #                      port of 61000 to 65535, or the port of the program's socket. A connection from a tunnel counts
 #                      toward the sender's own ceiling, and every one toward the receiver's ceiling of connections to
 #                      its public ports. The addresses must be outside the reserved destinations, which these rules
-#                      check against the address a tunnel wrote. An ICMP error a tunnel writes goes on as part of the
-#                      connection it quotes, to where that connection's translation leads: these rules let none into a
-#                      tunnel or to a reserved address. Nothing from a device opens a connection to the node itself: it
-#                      takes from a device only TCP that answers a connection one of its programs opened to a public
-#                      port, and maps no UDP of its programs. Once its table is loaded, the device joins the interface
-#                      group 1597, the same for every setup of the host: a tunnel's connection that any table maps
-#                      leaves only by a device of that group, so keep every other device out of it. Without public
+#                      check against the address a tunnel wrote. Nothing from a device opens a connection to the node
+#                      itself: it takes from a device only TCP that answers a connection one of its programs opened to a
+#                      public port, and maps no UDP of its programs. Once its table is loaded, the device joins the
+#                      interface group 1597, the same for every setup of the host: a tunnel's connection that any table
+#                      maps leaves only by a device of that group, so keep every other device out of it. Without public
 #                      ports or an IPv4 address here, up loads none of these rules, and the device leaves the group.
 #
 # In every setup, a tunnel's TCP or UDP source port that is not one of its public ports leaves the node as a port of
@@ -97,7 +95,9 @@
 # and 99, in postrouting, one ahead of other programs' at the usual dstnat and srcnat, so that another table's rules at
 # those priorities do not override it; it translates only its own pool's connections and its own public ports. A table
 # that runs earlier still translates first, and the forward rules then judge where its packets go. The table drops the
-# packets from the device that connection tracking does not follow, which another table may make.
+# packets from the device that connection tracking does not follow, which another table may make. An ICMP error a tunnel
+# writes goes on as part of the connection it quotes, to where that connection's translation leads: the table lets none
+# into a tunnel of its own, into a device of the interface group (see WEBVPN_OWN_ADDRESSES) or to a reserved address.
 
 set -eu
 
@@ -226,6 +226,9 @@ $device_to_device
 		# a packet another table took out of connection tracking would pass every rule here that reads its connection,
 		# and leave with its pool address: no translation applies to it, and no ceiling counts it
 		iifname "$device" ct state untracked drop
+		# an ICMP error goes on as part of the connection its quote names, to where that connection's translation sends
+		# it, which the rules below do not read: none goes into a tunnel of a setup with the reach rules
+		iifname "$device" ct state related oifgroup $group drop
 $reserved_drop
 		# only the packet that makes a connection: one sent again before an answer still has the state new, and right
 		# after a refused attempt the address's count stands over its ceiling for a moment
@@ -404,9 +407,7 @@ reach_rules() {
 		# \"ct status != dnat\" compares the whole word, and so would drop every packet
 		iifname \"$device\" oifname \"$device\" ct status & dnat == 0 drop"
 	reserved_drop="
-		# an ICMP error goes on as part of the connection its quote names, to where that connection's translation
-		# sends it, which the checks below do not read: none goes into a tunnel or to a reserved address
-		iifname \"$device\" ct state related oifgroup $group drop
+		# nor, from a tunnel of this setup, to a reserved address
 		iifname \"$device\" ct state related ip daddr @reserved drop
 		# the address the tunnel wrote: the destination of a connection it opens, before a map sent it on, or the peer
 		# it answers. So a tunnel of a reserved pool is reached through a public port, and only so.
