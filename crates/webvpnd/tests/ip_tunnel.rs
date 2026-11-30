@@ -1213,6 +1213,10 @@ async fn public_ports(session: &mut Session) {
         PRIVATE_PORTS.end()
     );
 
+    // Each to a peer's port of its own from here on: toward one port of the peer, the port the host gave an earlier
+    // connection could be the very one the next means to keep.
+    let peer = peer_socket(0);
+    let at = (PEER, peer.local_addr().unwrap().port());
     next.send(&udp_packet((next.address, 61027), at, b"kept")).await;
     let (_, from) = within(peer.recv_from(&mut seen)).await.unwrap();
     assert_eq!(from, SocketAddr::from((OUTSIDE, 61027)), "the port is kept");
@@ -1220,6 +1224,8 @@ async fn public_ports(session: &mut Session) {
 
     // Four times: a port taken from all of 1024 to 65535 would be one of PRIVATE_PORTS one time in fourteen.
     for port in 61028..61032 {
+        let peer = peer_socket(0);
+        let at = (PEER, peer.local_addr().unwrap().port());
         next.send(&udp_packet((next.address, port), at, b"first")).await;
         let (_, first) = within(peer.recv_from(&mut seen)).await.unwrap();
         assert_eq!(first, SocketAddr::from((OUTSIDE, port)), "the first keeps the port");
