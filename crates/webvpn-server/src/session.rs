@@ -25,8 +25,10 @@ use crate::relay::{Shared, STOPPING};
 use crate::transport::{SendHalf, Transport};
 
 /// How a session's UDP sockets reach the client, which a carrier picks once for each session it hands to
-/// [`Relay::serve`](crate::Relay::serve). It must match what the carrier's clients read.
+/// [`Relay::serve`](crate::Relay::serve). It must match what the carrier's clients read. A later carrier may reach its
+/// clients another way, so a match over it has a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum UdpCarrier {
     /// One stream both ways for each socket ([`Transport::open_udp_bi`]), as over WebTransport. A socket whose
     /// stream cannot be opened in time sends its packets as datagrams ([`Transport::send_datagram`]) instead, so

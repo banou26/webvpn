@@ -1,9 +1,11 @@
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// What a relay counts. None of them carries anything about a client or a destination.
+/// What a relay counts. None of them carries anything about a client or a destination. A later release may count
+/// more, so a match over it has a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
+#[non_exhaustive]
 pub enum Counter {
     /// Sessions that finished the hello exchange.
     Sessions,

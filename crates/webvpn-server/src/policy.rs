@@ -54,8 +54,10 @@ pub enum Proto {
     Other(u8),
 }
 
-/// What a socket permit is asked for.
+/// What a socket permit is asked for. A later release may carry another kind of socket, so a match over it has a
+/// wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SocketKind {
     /// One TCP connection, dialed by the client or accepted by one of its listeners.
     Tcp,
