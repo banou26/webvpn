@@ -148,6 +148,26 @@ pub trait Session: Send + Sync + 'static {
     /// or decides itself.
     fn check_bind(&self, proto: Proto, local: SocketAddr) -> Result<(), Refusal>;
 
+    /// Whether the session's UDP sockets take datagrams nobody asked for. `true`, the default, keeps a socket open to
+    /// whoever sends to it. On `false` a socket takes only answers: a datagram from an address and port it sent a
+    /// datagram to in the last 5 minutes, counted from the last one it sent there, or, while it is connected, from its
+    /// peer. Addresses are compared as the datagrams went out and came in, so a datagram the relay turned onto another
+    /// session's socket, through one of the relay's own addresses, is answered by that socket. Any other datagram is
+    /// dropped before [`relayed`](Self::relayed), so it is neither metered nor paced, and is counted as
+    /// [`Counter::UdpDroppedUnasked`](crate::Counter::UdpDroppedUnasked).
+    ///
+    /// A socket notes where it sends whatever this answers, so a session that gives its identity up still takes the
+    /// answers to what it sent before. It remembers at most 1792 addresses and ports: one more first forgets those
+    /// past their 5 minutes, then, when that leaves too few free, the eighth sent to longest ago, and an answer from
+    /// one it forgot is dropped as unasked.
+    ///
+    /// Called for every datagram a UDP socket of the session receives, from that socket's task, so that what
+    /// [`authenticate`](Self::authenticate) and [`clear_auth`](Self::clear_auth) change applies to the sockets open
+    /// already from their next datagram on. It must be cheap and must not block, as a read of an atomic is.
+    fn takes_unasked_udp(&self) -> bool {
+        true
+    }
+
     /// `bytes` are about to be relayed. The future resolves when they may move, so a policy that paces waits here
     /// and a policy that meters counts here. Called for both directions of every socket, for each packet of an IP
     /// tunnel with its whole length, and for a DNS answer as `Down`.

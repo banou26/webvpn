@@ -92,9 +92,12 @@ pub enum Counter {
     IpDroppedDownDestination,
     /// IP tunnel packets from the forwarder that answer no flow their tunnel sent.
     IpDroppedUnasked,
+    /// UDP packets toward the client that answer nothing their socket sent, dropped because the session takes only
+    /// answers ([`Session::takes_unasked_udp`](crate::Session::takes_unasked_udp)).
+    UdpDroppedUnasked,
 }
 
-const COUNTERS: usize = Counter::IpDroppedUnasked as usize + 1;
+const COUNTERS: usize = Counter::UdpDroppedUnasked as usize + 1;
 
 /// A relay's counters, read one by one with [`get`](Self::get) or all at once with [`render`](Self::render). Each
 /// relay has its own.
@@ -174,6 +177,7 @@ impl Metrics {
                 (r#"{reason="stream_write"}"#, get(UdpDeliverFailed)),
                 (r#"{reason="os_send"}"#, get(UdpSendFailed)),
                 (r#"{reason="id_mismatch"}"#, get(UdpUploadIdMismatch)),
+                (r#"{reason="unasked"}"#, get(UdpDroppedUnasked)),
             ],
         );
         family(

@@ -1,7 +1,8 @@
 //! A UDP socket: the socket the relay holds for a client, and the two pumps between it and the client.
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
@@ -9,9 +10,11 @@ use socket2::{SockAddr, SockRef};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tracing::debug;
 use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket, UdpOption, UdpPacket, MAX_UDP_PAYLOAD_BYTES};
 
+use crate::flow::UDP_LIFE;
 use crate::hairpin::{Hairpin, Lease};
 use crate::metrics::Counter;
 use crate::policy::{Direction, Proto, Refusal, Session};
@@ -23,6 +26,10 @@ use crate::transport::{open_udp_bi_with_prefix, open_uni_with_prefix, SendHalf, 
 /// that frees it and the bind that locks it.
 #[cfg(target_os = "linux")]
 const UDP_PORT_LOCK_ATTEMPTS: usize = 3;
+
+/// The addresses and ports one socket remembers sending to: the most a hash table of 2048 slots holds. One and the
+/// time it was last sent to take 40 bytes and a slot one more, so a socket at the ceiling holds about 82 KiB for them.
+const MAX_ASKED: usize = 1792;
 
 /// Runs a socket a client asked for. `requests` yields its `UdpBind` first. `datagrams` yields the client's packets
 /// for this socket that came outside its own stream, and `queue` is where the socket puts the ones its stream
@@ -87,6 +94,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
 
     // The lease of the route the socket is connected over, when that route leads to a socket bound on this relay.
     let connected = Mutex::new(None::<Lease>);
+    let asked = Mutex::new(Asked::default());
 
     let mut download = Box::pin(async {
         let mut buffer = vec![0; MAX_UDP_PAYLOAD_BYTES];
@@ -98,6 +106,15 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                     continue;
                 }
             };
+            // The policy first, so that one that takes everything costs nothing more here. The system takes a
+            // connected socket's datagrams from its peer only, but keeps those that arrived before the connect.
+            if !session.policy.takes_unasked_udp()
+                && !asked.lock().unwrap().answers(from, Instant::now())
+                && !udp.peer_addr().is_ok_and(|peer| endpoint(peer) == endpoint(from))
+            {
+                metrics.count(Counter::UdpDroppedUnasked);
+                continue;
+            }
             metrics.add(Counter::BytesDown, size as u64);
             session.policy.relayed(Direction::Down, size).await;
             if connected.lock().unwrap().is_some_and(|lease| !hairpin.is_live(&lease)) && udp.peer_addr().is_ok() {
@@ -139,10 +156,11 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                 metrics.count(Counter::UdpUploadIdMismatch);
                 continue;
             }
-            let is_connected = udp.peer_addr().is_ok();
-            let sent = if is_connected {
+            let peer = udp.peer_addr().ok();
+            let is_connected = peer.is_some();
+            let (sent, to) = if let Some(peer) = peer {
                 session.policy.relayed(Direction::Up, data.len()).await;
-                send_revalidated(&udp, None, || *connected.lock().unwrap(), hairpin, &data).await
+                (send_revalidated(&udp, None, || *connected.lock().unwrap(), hairpin, &data).await, peer)
             } else {
                 let Some(remote) = remote else {
                     debug!(socket, "a packet with no destination, on a socket with no peer, was dropped");
@@ -156,10 +174,12 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                     }
                 };
                 session.policy.relayed(Direction::Up, data.len()).await;
-                send_revalidated(&udp, Some(route.dial), || route.lease, hairpin, &data).await
+                (send_revalidated(&udp, Some(route.dial), || route.lease, hairpin, &data).await, route.dial)
             };
             match sent {
                 LeaseSend::Sent(sent) => {
+                    // noted before the next await, so that no answer is read before it
+                    asked.lock().unwrap().sent(to, Instant::now());
                     metrics.add(Counter::BytesUp, sent as u64);
                     metrics.add(Counter::UdpBytesDelivered, sent as u64);
                 }
@@ -458,9 +478,47 @@ async fn send_revalidated(
     }
 }
 
+/// Where a socket sent datagrams, and when it last sent to each: what an answer comes from, for a session that takes
+/// answers only. At most [`MAX_ASKED`] of them.
+#[derive(Default)]
+struct Asked(HashMap<(IpAddr, u16), Instant>);
+
+impl Asked {
+    /// Notes a datagram sent to `to` at `now`. One more address at the ceiling first forgets those past their life
+    /// and, if that frees too few, an eighth of them at once, the ones sent to longest ago, so that a socket that
+    /// sends to a new address with every datagram costs a few steps a datagram.
+    fn sent(&mut self, to: SocketAddr, now: Instant) {
+        let to = endpoint(to);
+        if self.0.len() >= MAX_ASKED && !self.0.contains_key(&to) {
+            // Taken out and put back: removed one at a time, they leave marks in the table that make it grow to twice
+            // its slots under a steady stream of new addresses.
+            let mut kept: Vec<_> = self.0.drain().filter(|&(_, sent)| sent + UDP_LIFE > now).collect();
+            let keep = MAX_ASKED - MAX_ASKED / 8;
+            if kept.len() > keep {
+                let pushed = kept.len() - keep;
+                kept.select_nth_unstable_by_key(pushed - 1, |&(_, sent)| sent);
+                kept.drain(..pushed);
+            }
+            self.0.extend(kept);
+        }
+        self.0.insert(to, now);
+    }
+
+    /// Whether a datagram from `from` at `now` answers one sent there within [`UDP_LIFE`].
+    fn answers(&self, from: SocketAddr, now: Instant) -> bool {
+        self.0.get(&endpoint(from)).is_some_and(|&sent| sent + UDP_LIFE > now)
+    }
+}
+
+/// `address` as the system sends to it and receives from it: an IPv4 address in its IPv6 form is that IPv4 address,
+/// and an IPv6 flow label or scope is not part of it.
+fn endpoint(address: SocketAddr) -> (IpAddr, u16) {
+    (address.ip().to_canonical(), address.port())
+}
+
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, DuplexStream};
@@ -484,10 +542,11 @@ mod tests {
         text.parse().unwrap()
     }
 
-    /// A policy for these tests: it allows every destination but `refuses`, and records each pacing call before it
-    /// waits on that direction's gate.
+    /// A policy for these tests: it allows every destination but `refuses`, takes unasked datagrams while `unasked`
+    /// holds, and records each pacing call before it waits on that direction's gate.
     struct Probe {
         refuses: Option<SocketAddr>,
+        unasked: AtomicBool,
         up: Semaphore,
         down: Semaphore,
         paced: Mutex<Vec<(Direction, usize)>>,
@@ -496,7 +555,15 @@ mod tests {
     impl Probe {
         fn with_gates(permits: usize) -> Self {
             let gate = || Semaphore::new(permits);
-            Self { refuses: None, up: gate(), down: gate(), paced: Mutex::default() }
+            Self { refuses: None, unasked: AtomicBool::new(true), up: gate(), down: gate(), paced: Mutex::default() }
+        }
+
+        fn answers_only() -> Self {
+            Self { unasked: AtomicBool::new(false), ..Self::open() }
+        }
+
+        fn take_unasked(&self, takes: bool) {
+            self.unasked.store(takes, Ordering::Relaxed);
         }
 
         fn open() -> Self {
@@ -533,6 +600,10 @@ mod tests {
 
         fn check_bind(&self, _proto: Proto, _local: SocketAddr) -> Result<(), Refusal> {
             Ok(())
+        }
+
+        fn takes_unasked_udp(&self) -> bool {
+            self.unasked.load(Ordering::Relaxed)
         }
 
         async fn relayed(&self, direction: Direction, bytes: usize) {
@@ -1143,5 +1214,244 @@ mod tests {
         assert!(harness.ended().await.is_ok());
         let read = timeout(WAIT, stream.recv.read(&mut [0; 1])).await.expect("the stream ends in time");
         assert_eq!(read.unwrap(), 0);
+    }
+
+    /// Moves the runtime's clock on by `by` at once, then lets it run in real time again.
+    async fn later(by: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn under_the_default_policy_a_socket_takes_a_datagram_from_anyone() {
+        let (harness, local, mut stream) = Opening::new(admitted(true)).bind().await;
+        let (stranger, stranger_address) = outside().await;
+        stranger.send_to(b"unasked", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(stranger_address), b"unasked".to_vec()));
+        assert_eq!(harness.metric(Counter::UdpDroppedUnasked), 0);
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_takes_answers_only_drops_and_counts_what_comes_unasked_and_meters_none_of_it() {
+        let opening = Opening { local: sa("[::]:0"), ..Opening::new(Probe::answers_only()) };
+        let (harness, local, mut stream) = opening.bind().await;
+        let port = local.port();
+        let (peer, peer_address) = outside().await;
+        let stranger = UdpSocket::bind("[::1]:0").await.unwrap();
+
+        stranger.send_to(b"unasked", sa(&format!("[::1]:{port}"))).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+        stream.send(Some(peer_address), b"up").await;
+        assert_eq!(receive(&peer).await.0, b"up");
+        peer.send_to(b"answer", sa(&format!("127.0.0.1:{port}"))).await.unwrap();
+        // the answer comes to an IPv6 socket, which spells the IPv4 address it was sent to in its IPv6 form
+        let spelled = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), peer_address.port()));
+        assert_eq!(stream.next().await, (Some(spelled), b"answer".to_vec()));
+
+        assert_eq!(harness.handle.policy.paced(), [(Direction::Up, 2), (Direction::Down, 6)]);
+        let counted = [Counter::BytesUp, Counter::BytesDown, Counter::UdpBytesDelivered].map(|c| harness.metric(c));
+        assert_eq!(counted, [2, 6, 8]);
+        let line = r#"webvpn_udp_dropped_total{reason="unasked"} 1"#;
+        let rendered = harness.handle.relay.render_metrics(1);
+        assert!(rendered.lines().any(|rendered| rendered == line), "{line:?} is not in\n{rendered}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_comes_from_the_port_the_socket_sent_to() {
+        let (harness, local, mut stream) = Opening::new(Probe::answers_only()).bind().await;
+        let (peer, peer_address) = outside().await;
+        let (next_door, next_door_address) = outside().await;
+        assert_eq!(next_door_address.ip(), peer_address.ip());
+
+        stream.send(Some(peer_address), b"up").await;
+        assert_eq!(receive(&peer).await.0, b"up");
+        next_door.send_to(b"another port", local).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+        peer.send_to(b"answer", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), b"answer".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn an_answer_passes_for_five_minutes_from_the_last_datagram_sent_there() {
+        let (harness, local, mut stream) = Opening::new(Probe::answers_only()).bind().await;
+        let (peer, peer_address) = outside().await;
+        let margin = Duration::from_secs(10);
+
+        stream.send(Some(peer_address), b"first").await;
+        receive(&peer).await;
+        later(UDP_LIFE - margin).await;
+        peer.send_to(b"in time", local).await.unwrap();
+        assert_eq!(stream.next().await.1, b"in time");
+        // the answer did not start the five minutes over
+        later(margin).await;
+        peer.send_to(b"too late", local).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+
+        // a send does
+        stream.send(Some(peer_address), b"again").await;
+        receive(&peer).await;
+        later(UDP_LIFE - margin).await;
+        peer.send_to(b"in time again", local).await.unwrap();
+        assert_eq!(stream.next().await.1, b"in time again");
+        assert_eq!(UDP_LIFE, Duration::from_secs(5 * 60));
+    }
+
+    #[tokio::test]
+    async fn a_change_of_the_policy_s_answer_holds_from_the_next_datagram_and_what_was_sent_before_stays_asked() {
+        let (harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
+        let policy = &harness.handle.policy;
+        let (peer, peer_address) = outside().await;
+        let (stranger, stranger_address) = outside().await;
+
+        stream.send(Some(peer_address), b"up").await;
+        assert_eq!(receive(&peer).await.0, b"up");
+        stranger.send_to(b"taken", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(stranger_address), b"taken".to_vec()));
+
+        // as when the session gives its identity up
+        policy.take_unasked(false);
+        stranger.send_to(b"dropped", local).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+        peer.send_to(b"answer", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), b"answer".to_vec()));
+
+        // as when it presents a credential again
+        policy.take_unasked(true);
+        stranger.send_to(b"taken again", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(stranger_address), b"taken again".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_connected_socket_takes_its_peer_s_datagrams_and_the_system_keeps_the_others_out() {
+        let opening = Opening { local: sa("0.0.0.0:0"), ..Opening::new(Probe::answers_only()) };
+        let (mut harness, local, mut stream) = opening.bind().await;
+        let on_loopback = sa(&format!("127.0.0.1:{}", local.port()));
+        let (peer, peer_address) = outside().await;
+        let (stranger, _) = outside().await;
+
+        let connect = ClientPacket::UdpConnect { id: 2, socket: SOCKET, remote: peer_address };
+        assert_eq!(harness.ask(connect).await, RelayPacket::Ok { id: 2 });
+        // the peer the client named reaches it before the client sent it anything, and the stranger's datagram never
+        // reaches the relay
+        stranger.send_to(b"stray", on_loopback).await.unwrap();
+        peer.send_to(b"first", on_loopback).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), b"first".to_vec()));
+        assert_eq!(harness.metric(Counter::UdpDroppedUnasked), 0);
+
+        stream.send(None, b"up").await;
+        assert_eq!(receive(&peer).await, (b"up".to_vec(), on_loopback));
+        assert_eq!(harness.ask(ClientPacket::UdpDisconnect { id: 3, socket: SOCKET }).await, RelayPacket::Ok { id: 3 });
+        // once disconnected, the peer is answered for what the socket sent it while connected
+        stranger.send_to(b"unasked", on_loopback).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+        peer.send_to(b"answer", on_loopback).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), b"answer".to_vec()));
+    }
+
+    // The datagram goes to the other socket's loopback address and its answer comes from there, while each client sees
+    // the relay's public spelling.
+    #[tokio::test]
+    async fn a_send_the_relay_turns_onto_another_session_s_socket_is_answered_by_that_socket() {
+        let relay = Shared::new(Config { own_addresses: vec![ip(OWN), ip("3000:1:2::1")], ..Config::default() });
+        let opening = |policy| Opening { relay: relay.clone(), local: sa("[::]:0"), ..Opening::new(policy) };
+        let (a, a_local, mut a_stream) = opening(Probe::answers_only()).bind().await;
+        let (_b, b_local, mut b_stream) = opening(Probe::open()).bind().await;
+
+        b_stream.send(Some(sa(&format!("{OWN}:{}", a_local.port()))), b"unasked").await;
+        until(|| a.metric(Counter::UdpDroppedUnasked) == 1).await;
+        for dialed in [OWN, "[::ffff:203.0.113.7]", "[3000:1:2::1]"] {
+            a_stream.send(Some(sa(&format!("{dialed}:{}", b_local.port()))), b"x").await;
+            let (a_as_b_sees_it, _) = b_stream.next().await;
+            b_stream.send(a_as_b_sees_it, b"y").await;
+            assert_eq!(a_stream.next().await.1, b"y", "an answer to {dialed}");
+        }
+        assert_eq!(a.metric(Counter::UdpDroppedUnasked), 1);
+    }
+
+    #[tokio::test]
+    async fn a_send_the_policy_refuses_asks_nothing_of_its_destination() {
+        let (refused, refused_address) = outside().await;
+        let policy = Probe { unasked: AtomicBool::new(false), ..Probe::refusing(refused_address) };
+        let (harness, local, mut stream) = Opening::new(policy).bind().await;
+        let (peer, peer_address) = outside().await;
+
+        stream.send(Some(refused_address), b"refused").await;
+        stream.send(Some(peer_address), b"up").await;
+        assert_eq!(receive(&peer).await.0, b"up");
+        refused.send_to(b"unasked", local).await.unwrap();
+        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
+        peer.send_to(b"answer", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), b"answer".to_vec()));
+    }
+
+    #[test]
+    fn an_address_sent_to_is_answered_for_its_life_from_the_last_send_in_any_spelling() {
+        const MS: Duration = Duration::from_millis(1);
+        let start = Instant::now();
+        let mut asked = Asked::default();
+        let to = sa("192.0.2.1:3478");
+        asked.sent(to, start);
+        assert!(asked.answers(to, start + UDP_LIFE - MS));
+        assert!(!asked.answers(to, start + UDP_LIFE));
+        assert!(!asked.answers(sa("192.0.2.1:3479"), start), "another port");
+        assert!(!asked.answers(sa("192.0.2.2:3478"), start), "another address");
+        asked.sent(to, start + UDP_LIFE);
+        assert!(asked.answers(to, start + 2 * UDP_LIFE - MS), "a send starts it over");
+
+        // an IPv6 socket spells an IPv4 address in its IPv6 form, and names the scope of a link-local source
+        assert!(asked.answers(sa("[::ffff:192.0.2.1]:3478"), start + UDP_LIFE));
+        asked.sent(sa("[::ffff:198.51.100.7]:53"), start);
+        assert!(asked.answers(sa("198.51.100.7:53"), start));
+        asked.sent(sa("[fe80::1]:5000"), start);
+        assert!(asked.answers(sa("[fe80::1%2]:5000"), start));
+    }
+
+    #[test]
+    fn a_socket_at_its_ceiling_forgets_first_where_it_sent_longest_ago_and_takes_answers_from_the_newest() {
+        let start = Instant::now();
+        let at = |n: usize| start + Duration::from_millis(n as u64);
+        let to = |n: usize| SocketAddr::from(([198, 51, 100, 1], 10000 + n as u16));
+        let mut asked = Asked::default();
+        for n in 0..MAX_ASKED {
+            asked.sent(to(n), at(n));
+        }
+        // sent again, the first is the newest
+        asked.sent(to(0), at(MAX_ASKED));
+        assert_eq!(asked.0.len(), MAX_ASKED);
+        assert!((0..MAX_ASKED).all(|n| asked.answers(to(n), at(MAX_ASKED))));
+
+        // one more frees an eighth at once, the ones sent to longest ago
+        asked.sent(to(MAX_ASKED), at(MAX_ASKED + 1));
+        let now = at(MAX_ASKED + 1);
+        assert_eq!(asked.0.len(), MAX_ASKED - MAX_ASKED / 8 + 1);
+        for n in 0..=MAX_ASKED {
+            assert_eq!(asked.answers(to(n), now), !(1..=MAX_ASKED / 8).contains(&n), "{n}");
+        }
+
+        // those past their life go first, and when that frees enough, alone
+        let mut asked = Asked::default();
+        let past = 300;
+        for n in 0..MAX_ASKED {
+            asked.sent(to(n), if n < past { start } else { start + UDP_LIFE / 2 });
+        }
+        asked.sent(to(MAX_ASKED), start + UDP_LIFE);
+        assert_eq!(asked.0.len(), MAX_ASKED - past + 1);
+        assert!((past..=MAX_ASKED).all(|n| asked.answers(to(n), start + UDP_LIFE)));
+    }
+
+    #[test]
+    fn what_a_socket_remembers_stays_in_the_table_its_ceiling_is_priced_at() {
+        assert_eq!(std::mem::size_of::<((IpAddr, u16), Instant)>(), 40);
+        // A new address with every datagram, many times the ceiling. The table's room is what it holds and what it
+        // can still take without growing, so it is the most 2048 slots hold, and twice that had it grown.
+        let start = Instant::now();
+        let mut asked = Asked::default();
+        for n in 0..40 * MAX_ASKED {
+            let to = SocketAddr::from((Ipv4Addr::from_bits(0xc633_0000 + n as u32), 4000));
+            asked.sent(to, start + Duration::from_micros(n as u64));
+            assert!(asked.0.len() <= MAX_ASKED);
+        }
+        assert_eq!(asked.0.capacity(), MAX_ASKED);
     }
 }

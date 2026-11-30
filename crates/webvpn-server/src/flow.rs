@@ -26,7 +26,7 @@ const TCP_ACK: u8 = 0x10;
 // closed (RFC 5382 asks 4 minutes for those).
 const TCP_OPEN_LIFE: Duration = Duration::from_secs(2 * 60 * 60 + 4 * 60);
 const TCP_TRANSITORY_LIFE: Duration = Duration::from_secs(2 * 60);
-const UDP_LIFE: Duration = Duration::from_secs(5 * 60);
+pub(crate) const UDP_LIFE: Duration = Duration::from_secs(5 * 60);
 const OTHER_LIFE: Duration = Duration::from_secs(2 * 60);
 
 /// The flows one tunnel holds at most: the most a hash table of 4096 slots holds. A flow and its entry take 48 bytes

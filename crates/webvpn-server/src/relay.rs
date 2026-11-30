@@ -680,6 +680,7 @@ mod tests {
             "webvpn_handshakes_total 1",
             r#"webvpn_bandwidth_bytes_total{direction="down"} 0"#,
             r#"webvpn_udp_dropped_total{reason="channel_full"} 0"#,
+            r#"webvpn_udp_dropped_total{reason="unasked"} 0"#,
             r#"webvpn_ip_packets_total{direction="up"} 0"#,
             r#"webvpn_ip_dropped_total{reason="queue_full"} 0"#,
             r#"webvpn_ip_dropped_total{reason="unasked"} 0"#,
