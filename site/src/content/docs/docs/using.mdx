@@ -40,7 +40,7 @@ Each package ships its JavaScript as an ES module, with its types. The types res
 <Code code={connectExample} lang="ts" />
 
 - `url` is the relay's WebTransport URL, and `webSocketUrl` its WebSocket URL. A [`webvpnd`](/docs/running-a-relay/#ports) relay on its default ports takes `https://<host>:4433` and `wss://<host>:8443`.
-- `transport` picks the carrier. `auto`, the default, takes WebTransport when the browser has it and `url` is given. It takes the WebSocket when either is missing, or when the WebTransport session does not open. `webtransport` and `websocket` take that carrier only. `session.carrier` names the carrier the session uses.
+- `transport` picks the carrier. `auto`, the default, takes WebTransport when the browser has it and `url` is given. It takes the WebSocket when either is missing, or when the WebTransport session does not open. When the WebTransport relay's version does not suit and the WebSocket fails too, `connect` rejects with that `VERSION_MISMATCH`, not with the WebSocket's failure. `webtransport` and `websocket` take that carrier only. `session.carrier` names the carrier the session uses.
 - `webTransportTimeoutMs` is how long WebTransport may take to be ready, 4000 by default.
 - `agent` is the client's name in its hello, `@webvpn/client` by default.
 

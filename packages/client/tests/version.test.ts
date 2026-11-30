@@ -1,10 +1,10 @@
 import type { Carrier } from '../src/context'
 
-import { describe, expect, it } from 'vite-plus/test'
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
-import { WebVpnError } from '../src'
+import { connect, WebVpnError } from '../src'
 import { concat } from '../src/context'
-import { CloseCode, VERSION } from '../src/protocol'
+import { CloseCode, CONTROL_STREAM, encodeRelayPacket, hello, MuxKind, VERSION } from '../src/protocol'
 import { openSession } from '../src/session'
 import { webSocketCarrier } from '../src/websocket'
 import { webTransportCarrier } from '../src/webtransport'
@@ -72,31 +72,37 @@ type RelayEnd = {
   closedWith: () => number | undefined,
 }
 
+/** A WebTransport that is ready at once, whose first stream is the control stream, of which the test is the relay. */
+const fakeWebTransport = () => {
+  let control!: ReadableStreamDefaultController<Uint8Array>
+  const written: Uint8Array[] = []
+  const closes: (number | undefined)[] = []
+  const transport = {
+    ready: Promise.resolve(),
+    closed: new Promise(() => {}),
+    incomingBidirectionalStreams: new ReadableStream({
+      start: (streams) => streams.enqueue({
+        readable: new ReadableStream({ start: (controller) => { control = controller } }),
+        writable: new WritableStream({ write: (chunk) => { written.push(chunk) } }),
+      }),
+    }),
+    incomingUnidirectionalStreams: new ReadableStream(),
+    datagrams: { readable: new ReadableStream(), createWritable: () => new WritableStream() },
+    close: ({ closeCode }: WebTransportCloseInfo) => { closes.push(closeCode) },
+    createUnidirectionalStream: async () => new WritableStream(),
+  } as unknown as WebTransport
+  return {
+    transport,
+    write: (bytes: Uint8Array) => control.enqueue(bytes),
+    written: () => written.length,
+    closedWith: () => closes[0],
+  }
+}
+
 const CARRIERS: Record<Carrier['kind'], () => Promise<RelayEnd>> = {
   webtransport: async () => {
-    let control!: ReadableStreamDefaultController<Uint8Array>
-    const written: Uint8Array[] = []
-    const closes: (number | undefined)[] = []
-    const transport = {
-      ready: Promise.resolve(),
-      closed: new Promise(() => {}),
-      incomingBidirectionalStreams: new ReadableStream({
-        start: (streams) => streams.enqueue({
-          readable: new ReadableStream({ start: (controller) => { control = controller } }),
-          writable: new WritableStream({ write: (chunk) => { written.push(chunk) } }),
-        }),
-      }),
-      incomingUnidirectionalStreams: new ReadableStream(),
-      datagrams: { readable: new ReadableStream(), createWritable: () => new WritableStream() },
-      close: ({ closeCode }: WebTransportCloseInfo) => { closes.push(closeCode) },
-      createUnidirectionalStream: async () => new WritableStream(),
-    } as unknown as WebTransport
-    return {
-      carrier: await webTransportCarrier(transport, 1000),
-      write: (bytes) => control.enqueue(bytes),
-      written: () => written.length,
-      closedWith: () => closes[0],
-    }
+    const { transport, ...relay } = fakeWebTransport()
+    return { carrier: await webTransportCarrier(transport, 1000), ...relay }
   },
   websocket: async () => {
     const socket = new FakeSocket()
@@ -125,4 +131,53 @@ describe('a relay of another version', () => {
       }
     })
   }
+})
+
+describe('connect with the transport on auto', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const BRANCHES = [
+    {
+      name: 'a relay of another version over WebTransport, then a WebSocket that does not open',
+      first: NEXT_MINOR,
+      webSocketOpens: false,
+      outcome: { closeCode: CloseCode.VERSION_MISMATCH },
+    },
+    {
+      name: 'another end over WebTransport, then a WebSocket that does not open',
+      first: bye(CloseCode.RESTARTING, 'the relay is stopping'),
+      webSocketOpens: false,
+      outcome: { message: 'the WebSocket did not open', closeCode: undefined },
+    },
+    {
+      name: 'a relay of another version over WebTransport, then a WebSocket session',
+      first: NEXT_MINOR,
+      webSocketOpens: true,
+      outcome: { carrier: 'websocket' },
+    },
+  ]
+
+  it('rejects with the version refusal only when the WebSocket fails too', async () => {
+    for (const { name, first, webSocketOpens, outcome } of BRANCHES) {
+      const webTransport = fakeWebTransport()
+      webTransport.write(first)
+      vi.stubGlobal('WebTransport', function () {
+        return webTransport.transport
+      })
+      const socket = new FakeSocket()
+      socket.readyState = webSocketOpens ? 1 : 0
+      vi.stubGlobal('WebSocket', function () {
+        // once the carrier listens: a relay of this client's version, or a connection that never opened
+        setTimeout(() => {
+          if (webSocketOpens) socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket(hello(0, 'relay')))
+          else socket.end(1006, '')
+        })
+        return socket
+      })
+      const opened = connect({ url: 'https://relay.test', webSocketUrl: 'wss://relay.test' })
+      expect(await opened.catch((error: unknown) => error), name).toMatchObject(outcome)
+    }
+  })
 })

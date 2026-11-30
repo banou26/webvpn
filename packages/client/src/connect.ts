@@ -1,5 +1,7 @@
 import type { Session } from './session'
 
+import { WebVpnError } from './context'
+import { CloseCode } from './protocol'
 import { openSession } from './session'
 import { webSocketCarrier } from './websocket'
 import { webTransportCarrier } from './webtransport'
@@ -14,7 +16,8 @@ export type ConnectOptions = {
   webSocketUrl?: string,
   /**
    * `auto`, the default, takes WebTransport when the page has it and `url` is given, and the WebSocket when either
-   * is missing or the WebTransport session does not open. The other two take that carrier only.
+   * is missing or the WebTransport session does not open. When the WebTransport relay's version did not suit and the
+   * WebSocket fails too, `connect` rejects with that `VERSION_MISMATCH`. The other two take that carrier only.
    */
   transport?: 'auto' | 'webtransport' | 'websocket',
   /** The certificate hashes of a relay with a self-signed certificate, for WebTransport only. */
@@ -29,14 +32,17 @@ export type ConnectOptions = {
 
 /**
  * Opens a session with a relay. Rejects with `TypeError` when the options name no URL for the carrier to take, and
- * otherwise with the last carrier's failure: a `WebVpnError` (the relay closed or refused the session, a version
- * that does not suit, a refused credential, a setup that took too long) or the browser's own error. A `WebVpnError`
- * the relay's close caused carries its `closeCode`, so a full relay (`SESSION_LIMIT`) or one that is stopping
+ * otherwise with the last carrier's failure, or with the first's when that is a version that does not suit: a
+ * `WebVpnError` (the relay closed or refused the session, a version that does not suit, a refused credential, a setup
+ * that took too long) or the browser's own error. A `WebVpnError` the session's end caused carries its `closeCode`,
+ * so a relay of another version (`VERSION_MISMATCH`), a full relay (`SESSION_LIMIT`) or one that is stopping
  * (`RESTARTING`) reads apart from one that could not be reached.
  */
 export const connect = async (options: ConnectOptions): Promise<Session> => {
   const { url, webSocketUrl, transport = 'auto', agent } = options
   let session: Session | undefined
+  // a WebTransport relay of another version: the WebSocket may reach one of this client's, and if not, this is why
+  let refusal: WebVpnError | undefined
   if (transport === 'webtransport' || (transport === 'auto' && url && typeof WebTransport === 'function')) {
     if (!url) throw new TypeError('WebTransport needs `url`')
     try {
@@ -45,11 +51,16 @@ export const connect = async (options: ConnectOptions): Promise<Session> => {
       session = await openSession(await webTransportCarrier(webTransport, webTransportTimeoutMs), { agent })
     } catch (error) {
       if (transport === 'webtransport' || !webSocketUrl) throw error
+      if (error instanceof WebVpnError && error.closeCode === CloseCode.VERSION_MISMATCH) refusal = error
     }
   }
   if (!session) {
     if (!webSocketUrl) throw new TypeError('the WebSocket needs `webSocketUrl`')
-    session = await openSession(await webSocketCarrier(new WebSocket(webSocketUrl)), { agent })
+    try {
+      session = await openSession(await webSocketCarrier(new WebSocket(webSocketUrl)), { agent })
+    } catch (error) {
+      throw refusal ?? error
+    }
   }
   if (options.credential) {
     const opened = session
