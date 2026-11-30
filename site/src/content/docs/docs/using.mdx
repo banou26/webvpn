@@ -60,6 +60,8 @@ A relay may require a credential. Until the client presents one, the relay answe
 
 `session.authenticate(credential)` presents a credential later, for example a renewed one, and `session.clearAuth()` gives it up. A refused credential leaves the session as it was.
 
+A relay may close, once the credential is given up, what the session could not open without it: a listener, a UDP socket or an IP tunnel. Each ends as when the relay closes it: its `closed` resolves with `{ by: 'relay', code: ErrorCode.AUTH_REQUIRED }`. `webvpnd` closes nothing. A relay built on the `webvpn-server` library closes only listeners and tunnels, and only those its rules keep from a session without a credential. The connections a listener accepted stay open.
+
 `session.features` holds the bits of the relay's hello: `Feature.LISTEN`, `Feature.DNS`, `Feature.AUTH`, `Feature.AUTH_REQUIRED` and `Feature.IP`. A call that needs a feature the relay does not offer rejects with `UNSUPPORTED`, and the client sends nothing.
 
 ## Open a TCP connection
@@ -88,14 +90,15 @@ An address's `ip` holds 4 bytes for IPv4 or 16 for IPv6. `parseIp(text)` reads a
 
 ## Use UDP
 
-`session.udpBind(local)` binds a UDP socket on the relay. Port `0` takes a free port. `webvpnd` refuses the ports it refuses a listener, as above. Other computers send to the relay's address on `socket.local.port`.
+`session.udpBind(local)` binds a UDP socket on the relay. Port `0` takes a free port. `webvpnd` refuses the ports it refuses a listener, as above. Other computers send to the relay's address on `socket.local.port`, though a relay may deliver only the answers to what the socket sent, as below.
 
 <Code code={udpExample} lang="ts" />
 
 - `writable` sends each `{ remote, data }` written to it as one datagram. It never waits: it drops a datagram the carrier cannot take at once, or one over 65536 bytes, as a network would.
-- `readable` gives each datagram the socket received, as `{ remote, data }`. Datagrams wait for the reader up to 4 MiB for the socket and 32 MiB for the session. Past that, they are dropped.
+- `readable` gives each datagram the relay delivers to the socket, as `{ remote, data }`. Datagrams wait for the reader up to 4 MiB for the socket and 32 MiB for the session. Past that, they are dropped.
 - `connect(remote)` fixes the peer: a datagram written with no `remote` goes to it, and only its datagrams arrive. `disconnect()` clears it.
-- On `webvpnd`, datagrams from anyone arrive. A relay with rules of its own may deliver only answers, to every session or to some, such as those without a credential: datagrams from an address and port the socket sent to. A relay built on the `webvpn-server` library keeps that for 5 minutes after the last datagram sent there, and also delivers the datagrams of a connected socket's peer. So a page can count on the answers to what it sends, and not on datagrams from a peer it never sent to: a page whose peers must reach it first cannot count on a UDP socket for that.
+- On `webvpnd`, datagrams from anyone arrive. A relay with rules of its own may deliver only answers, to every session or to some, such as those without a credential: datagrams from an address and port the socket sent to, for at least 2 minutes after the last datagram it sent there. It drops the others and says nothing, so a page whose peers must reach it first cannot count on a UDP socket for that.
+- A relay built on the `webvpn-server` library that does so keeps an address and port for 5 minutes after the last datagram the socket sent there, and a datagram that arrives from there does not extend them. It remembers at least the last 1568 addresses and ports the socket sent to. A connected socket is no exception: its peer is heard only as an answer, after the page sent to it. So a page hears the answers from where it sends, and two pages that each send to the other reach each other, as through a NAT. It does not hear a peer that answers from another address or port, the hosts that answer a query the page sent to a multicast group or a broadcast address, or a member of a group the socket joined that it did not send to. A page that only receives sends to its peer more often than every 5 minutes.
 - `setOption(option)` sets the broadcast flag, the TTLs, the multicast loopback and memberships, and the buffer sizes.
 - `close()` closes the socket, and `readable` ends. Cancelling `readable` closes the socket too.
 

@@ -110,7 +110,7 @@ Any request may be answered by `Error` instead.
 | 2 | `REFUSED` | the relay's policy refuses this target, port or option |
 | 3 | `CAPACITY` | a limit is reached; the same request may pass later |
 | 4 | `BUSY` | the socket has too many requests waiting; nothing was applied |
-| 5 | `AUTH_REQUIRED` | the relay takes this only after an `Auth` |
+| 5 | `AUTH_REQUIRED` | the relay takes this only after an `Auth`; in `Closed`, the session gave its identity up |
 | 6 | `AUTH_FAILED` | the credential was not accepted; the session is as it was |
 | 7 | `UNKNOWN_SOCKET` | no open socket has this id |
 | 8 | `NO_STREAM` | the relay could not open the socket's stream in time; the session has no room for more streams, and a new session has |
@@ -132,6 +132,9 @@ A client keeps a code it does not know and treats it as `OTHER`.
 A credential is opaque to the protocol: the relay's operator defines its bytes and what it grants. A client may send
 `Auth` at any time and again later, for example with a renewed credential. `Ok` means the session now carries that
 identity. `Error` leaves the session exactly as it was. `AuthClear` returns the session to no identity.
+
+A relay may then close what the session could not open without its identity: a listener, a UDP socket or a tunnel.
+It tells each one with `Closed` and `AUTH_REQUIRED`, after the `Ok` that answers `AuthClear`.
 
 A credential, like every request body, fits one client frame: it holds at most 4092 bytes, the frame's 4096 less the
 `id`.
@@ -186,8 +189,10 @@ relay has to end on its own is told with `Closed`, and is gone from then on.
 `Ok`. `UdpClose` ends the socket. A socket the relay has to end on its own is told with `Closed`.
 
 A relay may deliver to a UDP socket only the datagrams that answer it: those from an address and port the socket sent
-a datagram to, within a time the relay chooses after the last one. It drops the others and says nothing. A client
-that needs a peer it has not sent to to reach it first cannot count on a UDP socket for that.
+a datagram to. Such a relay keeps each address and port for a time it chooses, no less than two minutes after the
+last datagram the socket sent there, may forget the ones sent to longest ago when the socket sent to many, and drops
+the other datagrams and says nothing. A client cannot count on a UDP socket to hear first from a peer it has not sent
+to, and one that needs a quiet peer heard sends to it more often than every two minutes.
 
 A datagram travels as a `UdpPacket`:
 

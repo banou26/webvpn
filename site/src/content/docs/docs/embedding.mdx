@@ -30,7 +30,7 @@ Each carrier re-exports the crate its types come from, at the version `webvpn-se
 
 - `policy()` returns the policy, for a program that reads what its policy counted.
 - `sessions()` is the number of sessions the policy admitted that have not ended, the ones still in their hello exchange included. A client still in its carrier's handshake is not counted.
-- `metrics()` returns the relay's counters, which `get(counter)` reads one by one. `render_metrics()` renders them all in the Prometheus text format.
+- `metrics()` returns the relay's counters, which `get(counter)` reads one by one. `render_metrics()` renders them all in the Prometheus text format. A later release may add counters, as it may add kinds of socket and UDP carriers, so a `match` over `Counter`, `SocketKind` or `UdpCarrier` has a wildcard arm.
 - `watch_own_ipv6()` reads the relay's own global IPv6 addresses from the system now and every second after, and treats each as an own address. It works on Linux only. Call it once, before the relay takes sessions.
 - `own_addresses()` returns the relay's own addresses now: the ones in its settings, then the IPv6 addresses `watch_own_ipv6()` last read.
 - `stop(grace)` [stops the relay](#stop).
@@ -97,7 +97,8 @@ Its methods take `&self`, and the relay may call them from several sockets' task
 - **`open_socket(kind)`** is called when the client asks for a TCP connection, a listener, a UDP socket or an IP tunnel (`SocketKind::Tcp`, `TcpListener`, `Udp` or `IpTunnel`), and when one of its listeners accepted a connection (`SocketKind::Tcp`). The relay calls it after its own checks, the credential, `max_sockets_per_session` and for a tunnel `max_tunnels_per_session`, and before the socket counts as open. `Ok` returns the socket's [permit](#permits). A refusal reaches the client under the request's id, or as `AcceptRefused` for an accepted connection, and leaves the session untouched.
 - **`check_egress(proto, target)`** decides whether the session may send to `target`, the literal address the bytes go to: a TCP connection's, after its name was looked up, the destination of every UDP datagram, a multicast group a socket joins, the limited broadcast address when a socket turns broadcast on, and the destination of every packet of an [IP tunnel](#ip-tunnels). The relay never asks it about its own addresses: it routes those to the sockets bound on the relay, sends a TCP connection, or an IP tunnel's TCP or UDP packet, to an IPv4 one on one of the host's public ports, and a tunnel's answers to what reached it there, to that address, which the forwarder's network sends on (see [`public_ports()`](#forwarder)), or refuses them itself.
 - **`check_bind(proto, local)`** decides whether the session may bind `local`, for a UDP socket or a listener. Port `0` asks for any free port. The relay also asks it about each of an IP tunnel's public ports, in TCP and in UDP at the relay's public IPv4 address, the first IPv4 address of `Config::own_addresses`: the tunnel is given its ports only when every answer is `Ok`, and has none otherwise. It has no default, so a policy that wraps another one forwards it or decides itself.
-- **`takes_unasked_udp()`** decides whether the session's UDP sockets take datagrams nobody asked for, as [unasked datagrams](#unasked-datagrams) says. The default, `true`, takes them.
+- **`takes_unasked_udp()`** decides whether the session's UDP sockets take datagrams nobody asked for, as [unasked datagrams](#unasked-datagrams) says. The default, `true`, takes them, so a policy that wraps another one forwards it.
+- **`keeps_after_clear_auth(kind)`** decides whether the session keeps its listeners and its IP tunnels once it gives its identity up, as [giving an identity up](#giving-an-identity-up) says. The default, `true`, keeps them, so a policy that wraps another one forwards it.
 - **`relayed(direction, bytes)`** is called before `bytes` move, in both directions of every socket, for each packet of an IP tunnel, and for a DNS answer as `Direction::Down`. The bytes move once the returned future resolves. The default resolves at once.
 
 ### Permits
@@ -118,13 +119,26 @@ Both go in `relayed`. A policy that meters adds `bytes` to its count and resolve
 
 ### Unasked datagrams
 
-`takes_unasked_udp()` decides whether the session's UDP sockets take datagrams nobody asked for. The default, `true`, delivers every datagram a socket receives. A policy that returns `false`, for example for a session with no credential, keeps peers from reaching that session first over UDP, as refusing it a listener does over TCP.
+`takes_unasked_udp()` decides whether the session's UDP sockets take datagrams nobody asked for. The default, `true`, delivers every datagram a socket receives. A policy that returns `false`, for example for a session with no credential, keeps peers from reaching that session's UDP sockets first, as refusing it a listener does over TCP. It leaves [IP tunnels](#ip-tunnels) alone: a tunnel's public ports take a datagram or a connection from anyone, so a policy that keeps a session from being reached first also refuses it those ports in `check_bind`, or tunnels in `open_socket`. The relay asks `check_bind` about the ports only when a tunnel opens, so a tunnel keeps them after `clear_auth`, unless the policy has the relay close the tunnel then, as [giving an identity up](#giving-an-identity-up) says.
 
-- A socket then delivers only answers: a datagram from an address and port it sent a datagram to in the last 5 minutes, counted from the last one it sent there, or, while it is connected, from its peer. A datagram to a multicast group the socket joined counts as any other, by where it comes from.
-- Addresses compare as the datagrams went out and came in. A datagram to one of the relay's own addresses reaches the socket a session bound on the relay at its loopback address, and that socket's answer comes from there, so it is an answer though the client sees the relay's public address. An IPv4 address in its IPv6 form counts as that IPv4 address.
+- A socket then delivers only answers: a datagram from an address and port it sent a datagram to in the last 5 minutes, counted from the last one it sent there. An answer does not start the 5 minutes over, as a packet either way does for a UDP flow of an [IP tunnel](#what-reaches-the-client), so a socket that only hears from a peer sends to it at least that often. A connected socket follows the same rule: the system keeps out every datagram but its peer's, and those pass only as answers, so naming a peer with a connect does not let it reach the socket first.
+- A datagram to a multicast group the socket joined counts as any other, by where it comes from, and so does the answer to a datagram sent to a group or a broadcast address: it comes from the member's own address, so it is dropped. Two sockets that each send to the other reach each other once both have sent, and what one sent before the other sent to it is dropped.
+- Addresses compare as the datagrams went out and came in. A datagram to one of the relay's own addresses reaches the socket a session bound on the relay, at its loopback address when that socket is bound to every address. That socket answers from the address the datagram went to or, when the sending socket is bound to one address, from that address. Either is an answer, though the client sees the relay's public address. An IPv4 address in its IPv6 form counts as that IPv4 address.
 - Any other datagram is dropped before `relayed`, so it is neither metered nor paced, and is counted as `unasked` in `webvpn_udp_dropped_total` (`Counter::UdpDroppedUnasked`).
 - The relay calls `takes_unasked_udp()` for every datagram a UDP socket of the session receives, from that socket's task, so what `authenticate` and `clear_auth` change applies to the sockets open already from their next datagram on. It must be cheap and must not block, as a read of an atomic is.
-- A socket notes where it sends whatever the answer, so a session that gives its identity up still takes the answers to what it sent before. It remembers at most 1792 addresses and ports, about 82 KiB at the ceiling. One more first forgets those past their 5 minutes, then, if that frees too few, the eighth sent to longest ago. An answer from one it forgot is dropped as unasked until the socket sends there again.
+- A socket notes where it sends whatever the answer, so a session that gives its identity up still takes the answers to what it sent before. It remembers at most 1792 addresses and ports, about 82 KiB at the ceiling. One more first forgets those past their 5 minutes, then, if that frees too few, the eighth sent to longest ago, so it never forgets one of the 1568 it sent to last before its 5 minutes are up. An answer from one it forgot is dropped as unasked until the socket sends there again.
+
+### Giving an identity up
+
+`keeps_after_clear_auth(kind)` decides what a session keeps of what it holds once it gives its identity up. The relay asks it right after `clear_auth()` returned, for a session that held an identity, about the two kinds of socket through which others reach a session first, `SocketKind::TcpListener` and `SocketKind::IpTunnel`, once for each kind the session holds then. A session that never held an identity is not asked. The default, `true`, keeps them.
+
+On `false` the relay closes every socket of that kind at once, as when it ends one itself:
+
+- a listener's port is free, and a tunnel's addresses and public ports go back to the forwarder;
+- the socket's place counts no longer, and its [permit](#permits) is dropped;
+- then the client is told `Closed` with `AUTH_REQUIRED`, after the `Ok` that answers its `AuthClear`.
+
+The connections a listener accepted stay open, as every TCP connection does, and a UDP socket stays open: `takes_unasked_udp()` decides what it takes from its next datagram on. So a policy that refuses listeners and tunnels to a session without a credential also returns `false` here for both, and the session loses those it opened with one.
 
 ### `Basic`
 
@@ -185,7 +199,7 @@ A flow is forgotten once it stays silent both ways for its life. An answer refre
 | UDP | 5 minutes, as RFC 4787 recommends |
 | Any other | 2 minutes |
 
-A new SYN from the client on a TCP flow starts it over. A SYN without ACK from the peer on a flow past a FIN or a RST opens the next connection on its ports, which then lives as one the peer answered. A tunnel holds at most 3584 flows, about 360 KiB when full. A new flow that finds them all held first forgets the flows past their life, then, if that frees too few, an eighth of the flows at once, so that a client that opens a new flow with every packet costs the relay a few steps a packet: first the flows only their peers sent on or that the tunnel only refused, then the ones silent longest, an open TCP connection last.
+A new SYN from the client on a TCP flow starts it over. A SYN without ACK from the peer on a flow past a FIN or a RST opens the next connection on its ports, which then lives as one the peer answered. A tunnel holds at most 3584 flows, about 360 KiB when full, and no more however many flows come and go. A new flow that finds them all held first forgets the flows past their life, then, if that frees too few, an eighth of the flows at once, so that a client that opens a new flow with every packet costs the relay a few steps a packet: first the flows only their peers sent on or that the tunnel only refused, then the ones silent longest, an open TCP connection last.
 
 ### Limits
 
