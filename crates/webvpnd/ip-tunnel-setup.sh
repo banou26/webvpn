@@ -18,10 +18,12 @@
 # connections the kernel tracks for the pool, which no ceiling counts any more, for up to the node's timeouts, for an
 # open TCP connection 5 days by default, which some container platforms set to 1 day: conntrack -D --orig-src ADDRESS
 # and conntrack -D --reply-src ADDRESS clear those of a tunnel address. To change a setting, run down, then up, with the
-# relay stopped. Going back to an earlier version of this script starts with down as well: an earlier version may leave
-# the device in the interface group (see WEBVPN_OWN_ADDRESSES) under rules that let other setups' tunnels reach its
-# tunnels at every address of the host. Run down only with the relay stopped: a relay whose device went away refuses
-# every new tunnel until it restarts, even once up made the device again. Set with variables:
+# relay stopped. Coming from an earlier version: up now reads WEBVPN_OWN_ADDRESSES, and refuses a range of public ports
+# and a local port range that an earlier version took, as the variables below say. Going back to an earlier version of
+# this script starts with down as well: an earlier version may leave the device in the interface group (see
+# WEBVPN_OWN_ADDRESSES) under rules that let other setups' tunnels reach its tunnels at every address of the host. Run
+# down only with the relay stopped: a relay whose device went away refuses every new tunnel until it restarts, even once
+# up made the device again. Set with variables:
 #
 #   WEBVPN_IP_DEVICE   the TUN device's name, as the relay is given it. Default: webvpn0
 #   WEBVPN_IP_POOL     the device's IPv4 network, as the relay is given it, such as 198.18.0.0/28. Required for up.
@@ -50,15 +52,15 @@
 #                      first + (k + 1) * size - 1, and the range ends at the last address's block, first + addresses *
 #                      size - 1: up refuses, as the relay does, any other end. A TCP or UDP packet from outside the
 #                      tunnels to one of the node's addresses on one of those ports goes to the address that holds it,
-#                      on the same port. A TCP connection there begins only with a SYN: any other segment that belongs
-#                      to no connection the node tracks is dropped, as the relay drops it. Those connections count
-#                      toward a ceiling of WEBVPN_IP_FLOWS_PER_ADDRESS of their own, apart from the tunnel's own. up
-#                      refuses a range that overlaps the node's local port range: keep it clear of every port something
-#                      on the node uses. A tunnel's TCP or UDP packet from one of its own public ports leaves the node
-#                      from that port, and from any other as below. The relay refuses a range that reaches 49152, where
-#                      a client's stack takes the ports of its own connections, which up does not check: the relay drops
-#                      a tunnel's packet from another tunnel's public port, so a connection from a private port in the
-#                      range would time out.
+#                      on the same port. A TCP connection there begins only with a SYN without ACK: any other segment
+#                      that belongs to no connection the node tracks goes to no tunnel, as the relay drops it. Those
+#                      connections count toward a ceiling of WEBVPN_IP_FLOWS_PER_ADDRESS of their own, apart from the
+#                      tunnel's own. up refuses a range that overlaps the node's local port range: keep it clear of
+#                      every port something on the node uses. A tunnel's TCP or UDP packet from one of its own public
+#                      ports leaves the node from that port, and from any other as below. The relay refuses a range that
+#                      reaches 49152, where a client's stack takes the ports of its own connections, which up does not
+#                      check: the relay drops a tunnel's packet from another tunnel's public port, so a connection from
+#                      a private port in the range would time out.
 #   WEBVPN_IP_PORTS_PER_TUNNEL
 #                      the size of a block, as the relay is given it. Default: 8
 #   WEBVPN_OWN_ADDRESSES

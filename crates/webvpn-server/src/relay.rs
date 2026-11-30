@@ -55,7 +55,7 @@ pub struct Config {
     pub setup_timeout: Duration,
     /// Where IP tunnels send their packets. `None` turns tunnels off: the relay's hello does not offer them, and
     /// `IpOpen` is answered `UNSUPPORTED`. With one, the relay binds no UDP socket or listener of a client on a port of
-    /// 61000 to 65535, which the host gives the tunnels' connections as their source ports, and answers
+    /// 61000 to 65535, where `webvpnd`'s setup script gives the tunnels' connections their source ports, and answers
     /// `ADDRESS_IN_USE`.
     pub forwarder: Option<Arc<dyn Forwarder>>,
     /// The public ports of the other relays on the same host, such as the one a rollout replaces: the ranges of ports
