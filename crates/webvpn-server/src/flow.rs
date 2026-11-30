@@ -170,8 +170,11 @@ impl Flows {
                 Names::Peer(protocol, peer) => self.peer_alive(protocol, peer, now),
                 Names::Flow(flow) => match self.flows.get_mut(&flow) {
                     Some(entry) if entry.until(flow.protocol) > now => {
+                        let flags = tcp_flags(&header);
+                        // a SYN on the ports of a connection that closed opens the next one, as the tunnel's own does
+                        entry.closing &= flags & (TCP_SYN | TCP_ACK) != TCP_SYN;
                         entry.answered = true;
-                        touch(&mut self.peers, flow, entry, tcp_flags(&header), now);
+                        touch(&mut self.peers, flow, entry, flags, now);
                         true
                     }
                     _ => {
@@ -599,6 +602,31 @@ mod tests {
         table.send_at(MINUTE, &up(TCP, &ports(40000, 443, TCP_SYN)));
         assert_eq!(table.admit_at(MINUTE, &answer(TCP_SYN | TCP_ACK)), Ok(()));
         assert_eq!(table.admit_at(MINUTE + TCP_OPEN_LIFE - MS, &answer(TCP_ACK)), Ok(()));
+    }
+
+    #[test]
+    fn a_peer_s_syn_on_the_ports_of_a_closed_connection_starts_its_flow_over() {
+        let mut table = Table::public(MAX_FLOWS, 30000, 8);
+        let peer = |source, flags| down(TCP, &ports(source, 30000, flags));
+        let tunnel = |target, flags| up(TCP, &ports(30000, target, flags));
+        // a connection the peer opens and both ends close
+        assert_eq!(table.admit(&peer(5000, TCP_SYN)), Ok(()));
+        table.send(&tunnel(5000, TCP_SYN | TCP_ACK));
+        assert_eq!(table.admit(&peer(5000, TCP_ACK)), Ok(()));
+        assert_eq!(table.admit(&peer(5000, TCP_FIN | TCP_ACK)), Ok(()));
+        table.send(&tunnel(5000, TCP_FIN | TCP_ACK));
+        assert_eq!(table.admit(&peer(5000, TCP_ACK)), Ok(()));
+        // 30 s later the peer opens the next connection from the same port, and another from a fresh one
+        let at = Duration::from_secs(30);
+        for source in [5000, 5001] {
+            assert_eq!(table.admit_at(at, &peer(source, TCP_SYN)), Ok(()), "{source}");
+            table.send_at(at, &tunnel(source, TCP_SYN | TCP_ACK));
+            assert_eq!(table.admit_at(at, &peer(source, TCP_ACK)), Ok(()), "{source}");
+        }
+        // both stay quiet longer than a closed connection's flow lives, then the peer sends on each
+        for source in [5001, 5000] {
+            assert_eq!(table.admit_at(at + 3 * MINUTE, &peer(source, TCP_ACK)), Ok(()), "{source}");
+        }
     }
 
     #[test]
