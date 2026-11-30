@@ -477,6 +477,27 @@ mod tests {
         assert_eq!(served.relay.sessions(), 0);
     }
 
+    // What every version keeps (spec/protocol.md): after a `Bye`, the relay closes only once the client closed or
+    // stopped the control stream, or a second passed, since a browser may drop a stream the close comes right behind.
+    #[tokio::test]
+    async fn a_refusal_closes_a_second_after_its_bye_or_once_the_client_stopped_the_control_stream() {
+        let served = served(Basic { max_sessions: 0, ..Basic::default() }, Config::default());
+        for stops in [false, true] {
+            let connection = served.connect().await.unwrap();
+            let (send, recv) = within(connection.accept_bi()).await.unwrap();
+            let mut control = Control { send, recv, buf: Vec::new() };
+            assert!(matches!(control.next().await, RelayPacket::Bye { code: close::SESSION_LIMIT, .. }));
+            let read = Instant::now();
+            if stops {
+                control.recv.stop(VarInt::from_u32(0));
+            } else {
+                assert!(timeout(Duration::from_millis(800), connection.closed()).await.is_err(), "closed early");
+            }
+            assert_eq!(closed(Ok(connection)).await.0, u64::from(close::SESSION_LIMIT));
+            assert_eq!(read.elapsed() < Duration::from_millis(500), stops, "closed after {:?}", read.elapsed());
+        }
+    }
+
     #[tokio::test]
     async fn a_stop_past_its_grace_says_bye_with_restarting_before_it_closes() {
         let served = served(Basic::default(), Config::default());
