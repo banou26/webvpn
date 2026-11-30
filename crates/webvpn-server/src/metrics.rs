@@ -1,6 +1,8 @@
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use webvpn_proto::ErrorCode;
+
 /// What a relay counts. None of them carries anything about a client or a destination. A later release may count
 /// more, so a match over it has a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,9 +99,38 @@ pub enum Counter {
     /// UDP packets toward the client that answer nothing their socket sent, dropped because the session takes only
     /// answers ([`Session::takes_unasked_udp`](crate::Session::takes_unasked_udp)).
     UdpDroppedUnasked,
+    /// `IpOpen` requests answered with a tunnel.
+    IpOpenGiven,
+    /// `IpOpen` requests answered `UNSUPPORTED`.
+    IpOpenUnsupported,
+    /// `IpOpen` requests answered `REFUSED`.
+    IpOpenRefused,
+    /// `IpOpen` requests answered `CAPACITY`.
+    IpOpenCapacity,
+    /// `IpOpen` requests answered `AUTH_REQUIRED`.
+    IpOpenAuthRequired,
+    /// `IpOpen` requests answered `NO_STREAM`.
+    IpOpenNoStream,
+    /// `IpOpen` requests answered with any other code: `OTHER`, as for a forwarder under 1280 bytes, or a code a policy
+    /// or a forwarder chose.
+    IpOpenOther,
 }
 
-const COUNTERS: usize = Counter::UdpDroppedUnasked as usize + 1;
+const COUNTERS: usize = Counter::IpOpenOther as usize + 1;
+
+impl Counter {
+    /// What counts an `IpOpen` refused with `code`.
+    pub(crate) fn ip_open_refused(code: ErrorCode) -> Self {
+        match code {
+            ErrorCode::UNSUPPORTED => Self::IpOpenUnsupported,
+            ErrorCode::REFUSED => Self::IpOpenRefused,
+            ErrorCode::CAPACITY => Self::IpOpenCapacity,
+            ErrorCode::AUTH_REQUIRED => Self::IpOpenAuthRequired,
+            ErrorCode::NO_STREAM => Self::IpOpenNoStream,
+            _ => Self::IpOpenOther,
+        }
+    }
+}
 
 /// A relay's counters, read one by one with [`get`](Self::get) or all at once with [`render`](Self::render). Each
 /// relay has its own.
@@ -270,6 +301,20 @@ impl Metrics {
                 (r#"{reason="down_invalid"}"#, get(IpDroppedDownInvalid)),
                 (r#"{reason="down_destination"}"#, get(IpDroppedDownDestination)),
                 (r#"{reason="unasked"}"#, get(IpDroppedUnasked)),
+            ],
+        );
+        family(
+            "webvpn_ip_open_requests_total",
+            "counter",
+            "IP tunnel requests answered since start, by outcome: a tunnel given, or the code that refused it.",
+            &[
+                (r#"{outcome="given"}"#, get(IpOpenGiven)),
+                (r#"{outcome="unsupported"}"#, get(IpOpenUnsupported)),
+                (r#"{outcome="refused"}"#, get(IpOpenRefused)),
+                (r#"{outcome="capacity"}"#, get(IpOpenCapacity)),
+                (r#"{outcome="auth_required"}"#, get(IpOpenAuthRequired)),
+                (r#"{outcome="no_stream"}"#, get(IpOpenNoStream)),
+                (r#"{outcome="other"}"#, get(IpOpenOther)),
             ],
         );
         family(

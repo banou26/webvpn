@@ -481,7 +481,12 @@ impl<T: Transport, S: Session> State<T, S> {
             }
             ClientPacket::UdpBind { id, .. } => self.open(id, SocketKind::Udp, true, packet),
             ClientPacket::IpOpen { id } => {
-                self.open(id, SocketKind::IpTunnel, self.handle.relay.config.forwarder.is_some(), packet)
+                let refused = self.open(id, SocketKind::IpTunnel, self.handle.relay.config.forwarder.is_some(), packet);
+                // the tunnel's task counts the answers it gives
+                if let Some(RelayPacket::Error { code, .. }) = &refused {
+                    self.handle.relay.metrics.count(Counter::ip_open_refused(*code));
+                }
+                refused
             }
             ClientPacket::TcpClose { id, socket }
             | ClientPacket::TcpReset { id, socket }

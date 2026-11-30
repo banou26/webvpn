@@ -147,6 +147,7 @@ pub(crate) async fn open<T: Transport, S: Session>(
         Err(refusal) => {
             let code = refusal.code.0;
             session.release(socket);
+            session.relay.metrics.count(Counter::ip_open_refused(refusal.code));
             session.reply(error(id, refusal)).await;
             bail!("the tunnel was not attached: code {code}");
         }
@@ -157,6 +158,7 @@ pub(crate) async fn open<T: Transport, S: Session>(
             // the addresses go back before the client is told, as after a close
             drop(end);
             session.release(socket);
+            session.relay.metrics.count(Counter::IpOpenNoStream);
             let refusal = Refusal::new(ErrorCode::NO_STREAM, "the tunnel's stream could not be opened in time");
             session.reply(error(id, refusal)).await;
             return Err(failure);
@@ -177,6 +179,7 @@ pub(crate) async fn open<T: Transport, S: Session>(
         first_port: end.first_port,
         ports: end.ports,
     };
+    session.relay.metrics.count(Counter::IpOpenGiven);
     session.reply(opened).await;
     run(&session, &*forwarder, socket, usize::from(mtu), (requests, ending), end, streams).await;
     Ok(())
@@ -446,6 +449,8 @@ mod tests {
         pace_up: Arc<Mutex<Option<Duration>>>,
         /// When set, it keeps no tunnel once the session gave its identity up.
         gives_up: Arc<AtomicBool>,
+        /// When set, it refuses every socket.
+        refuses: Arc<AtomicBool>,
     }
 
     impl Metered {
@@ -471,6 +476,9 @@ mod tests {
 
         fn open_socket(&self, kind: SocketKind) -> Result<Slot, Refusal> {
             self.kinds.lock().unwrap().push(kind);
+            if self.refuses.load(Ordering::SeqCst) {
+                return Err(Refusal::new(ErrorCode::REFUSED, "the test refuses every socket"));
+            }
             Ok(Slot::take(&self.held, usize::MAX).expect("no ceiling"))
         }
 
@@ -1357,6 +1365,44 @@ mod tests {
         let closed = RelayPacket::Closed { socket: tunnel.socket, code: ErrorCode::OTHER };
         assert_eq!(harness.control.next().await, Some(closed));
         harness.permits(0).await;
+    }
+
+    #[tokio::test]
+    async fn each_answer_to_a_tunnel_request_is_counted_under_its_outcome() {
+        let open = |id| ClientPacket::IpOpen { id };
+        let mut without = start(Config::default(), None, Auth::None, false).await;
+        assert_eq!(code(&without.ask(open(1)).await), (1, ErrorCode::UNSUPPORTED));
+
+        let mut harness = start(Config::default(), Some(TestForwarder::new(MTU, 2)), Auth::Required, false).await;
+        assert_eq!(code(&harness.ask(open(1)).await), (1, ErrorCode::AUTH_REQUIRED));
+        let accepted = harness.ask(ClientPacket::Auth { id: 2, credential: b"ok".to_vec() }).await;
+        assert_eq!(accepted, RelayPacket::Ok { id: 2 });
+        harness.policy.refuses.store(true, Ordering::SeqCst);
+        assert_eq!(code(&harness.ask(open(3)).await), (3, ErrorCode::REFUSED));
+        harness.policy.refuses.store(false, Ordering::SeqCst);
+        let _tunnel = harness.open(4, 0).await;
+        assert_eq!(code(&harness.ask(open(5)).await), (5, ErrorCode::CAPACITY), "one tunnel a session");
+
+        let mut no_stream = start(Config::default(), Some(TestForwarder::new(MTU, 1)), Auth::None, true).await;
+        assert_eq!(code(&no_stream.ask(open(1)).await), (1, ErrorCode::NO_STREAM));
+        let mut small = start(Config::default(), Some(TestForwarder::new(1279, 1)), Auth::None, false).await;
+        assert_eq!(code(&small.ask(open(1)).await), (1, ErrorCode::OTHER));
+
+        use Counter::*;
+        let outcomes = [
+            IpOpenGiven,
+            IpOpenUnsupported,
+            IpOpenRefused,
+            IpOpenCapacity,
+            IpOpenAuthRequired,
+            IpOpenNoStream,
+            IpOpenOther,
+        ];
+        let counted = |harness: &Harness| outcomes.map(|outcome| harness.count(outcome));
+        assert_eq!(counted(&without), [0, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(counted(&harness), [1, 0, 1, 1, 1, 0, 0]);
+        assert_eq!(counted(&no_stream), [0, 0, 0, 0, 0, 1, 0]);
+        assert_eq!(counted(&small), [0, 0, 0, 0, 0, 0, 1]);
     }
 
     #[tokio::test]

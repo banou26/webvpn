@@ -684,6 +684,9 @@ mod tests {
             r#"webvpn_ip_packets_total{direction="up"} 0"#,
             r#"webvpn_ip_dropped_total{reason="queue_full"} 0"#,
             r#"webvpn_ip_dropped_total{reason="unasked"} 0"#,
+            r#"webvpn_ip_open_requests_total{outcome="given"} 0"#,
+            r#"webvpn_ip_open_requests_total{outcome="auth_required"} 0"#,
+            r#"webvpn_ip_open_requests_total{outcome="other"} 0"#,
         ] {
             assert!(rendered.lines().any(|line| line == expected), "{expected:?} is not in\n{rendered}");
         }
