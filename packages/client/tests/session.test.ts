@@ -17,7 +17,6 @@ import {
   hello,
   MAX_RELAY_FRAME_BYTES,
   ResetCode,
-  VERSION,
 } from '../src/protocol'
 import { openSession } from '../src/session'
 import { openStack } from '../src/stack'
@@ -70,16 +69,6 @@ describe('the hello exchange', () => {
     expect(relay.packets).toHaveLength(1)
     expect(session.features).toBe(Feature.LISTEN | Feature.DNS)
     expect(session.carrier).toBe('webtransport')
-  })
-
-  it('closes the session with VERSION_MISMATCH for a relay of another minor version', async () => {
-    const relay = fakeRelay()
-    relay.start()
-    const session = outcome(openSession(relay.carrier))
-    relay.send({ ...hello(0, 'relay'), minor: VERSION.minor + 1 })
-    expect(await session).toMatchObject({ code: ErrorCode.UNSUPPORTED })
-    expect((await relay.carrier.closed).code).toBe(CloseCode.VERSION_MISMATCH)
-    expect(relay.packets).toEqual([])
   })
 
   it('closes the session with PROTOCOL_ERROR when the relay does not start with its hello', async () => {

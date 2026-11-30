@@ -2,7 +2,15 @@ import type { Carrier, CloseInfo, Duplex } from '../src/context'
 import type { Address, ClientPacket, Hello, RelayPacket, UdpPacket } from '../src/protocol'
 
 import { concat, framed, u32 } from '../src/context'
-import { decodeClientPacket, decodeUdpPacket, encodeRelayPacket, encodeUdpPacket, hello } from '../src/protocol'
+import {
+  decodeClientPacket,
+  decodeMuxFrame,
+  decodeUdpPacket,
+  encodeMuxFrame,
+  encodeRelayPacket,
+  encodeUdpPacket,
+  hello,
+} from '../src/protocol'
 import { openSession } from '../src/session'
 
 /** Lets every callback already due run, timers at 0 included. */
@@ -11,6 +19,45 @@ export const settle = async () => {
 }
 
 export const v4 = (text: string, port: number): Address => ({ ip: Uint8Array.from(text.split('.'), Number), port })
+
+/** A WebSocket that is open from the start and keeps what the client sends, as mux frames. */
+export class FakeSocket {
+  readyState = 1
+  bufferedAmount = 0
+  binaryType = 'blob'
+  sent: { kind: number, stream: number, payload: Uint8Array }[] = []
+  closedWith: [number, string] | undefined
+  onmessage: ((event: { data: ArrayBuffer }) => void) | undefined
+  onclose: ((event: { code: number, reason: string }) => void) | undefined
+  closeListeners: ((event: { code: number, reason: string }) => void)[] = []
+
+  send(data: Uint8Array) {
+    this.sent.push(decodeMuxFrame(data.slice())!)
+  }
+
+  /** Keeps the first close, as a browser ignores a close of a socket that is closing. */
+  close(code: number, reason: string) {
+    this.closedWith ??= [code, reason]
+  }
+
+  addEventListener(type: string, listener: (event: { code: number, reason: string }) => void) {
+    if (type === 'close') this.closeListeners.push(listener)
+  }
+
+  receive(kind: number, stream: number, payload?: Uint8Array) {
+    this.onmessage?.({ data: encodeMuxFrame(kind, stream, payload).buffer as ArrayBuffer })
+  }
+
+  end(code: number, reason: string) {
+    this.readyState = 3
+    this.onclose?.({ code, reason })
+    for (const listener of this.closeListeners) listener({ code, reason })
+  }
+
+  frames(kind: number, stream?: number) {
+    return this.sent.filter((frame) => frame.kind === kind && (stream === undefined || frame.stream === stream))
+  }
+}
 
 /** The relay's end of one stream: what it writes, and what the client did with its own side. */
 export type RelayStream = ReturnType<typeof relayStream>
