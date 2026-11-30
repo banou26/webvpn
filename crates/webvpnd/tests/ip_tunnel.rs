@@ -1373,7 +1373,7 @@ async fn own_address(session: &mut Session) {
     to_public_port(&mut d, &peer_socket(0)).await;
     println!(
         "ok 35: a TCP segment that is not a SYN, to a tunnel's public port from outside or from another tunnel, \
-         leaves no connection the host tracks and takes no place of that port's count"
+         leaves no connection the host tracks and takes no place of the count of that tunnel's public ports"
     );
 
     let mut other = Session::open(RELAY_2).await;
