@@ -319,7 +319,7 @@ The metrics include `webvpn_active_connections_total`, the open sessions, `webvp
 The WebSocket port answers `GET /load` with the open sessions, `WEBVPN_MAX_SESSIONS` and the relay's version, as JSON:
 
 ```json
-{"sessions":0,"maxSessions":1024,"version":"0.2.1"}
+{"sessions":0,"maxSessions":1024,"version":"0.3.0"}
 ```
 
 Any origin may read the answer, and nothing may cache it. The relay ignores the query string. The request takes the same TCP and TLS path as a session, so a client that times it measures the round trip its session would have. Every other request that is not a WebSocket upgrade is answered `404`.
