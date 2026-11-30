@@ -259,7 +259,9 @@ The own address must be a public one. The host checks the address a tunnel wrote
 
 ### Upgrading from an earlier version
 
-This version's `up` loads the table again, since its rules changed, and with the reach rules puts the device in the interface group 1597, so run it with the earlier relay stopped, or for a new device. Before it:
+From 0.4.0, this version's `up` keeps the table, whose rules did not change.
+
+From an earlier version, this version's `up` loads the table again, since its rules changed, and with the reach rules puts the device in the interface group 1597, so run it with the earlier relay stopped, or for a new device. Before it:
 
 - End `WEBVPN_IP_PORTS` under 49152 and exactly with the last tunnel address's block, at `first + addresses * WEBVPN_IP_PORTS_PER_TUNNEL - 1`. The relay now refuses a range that reaches 49152, and the relay and `up` one that runs past that block, such as the earlier example `20000-29999` with a `/28` pool, and name the port to end it at.
 - End the host's local port range, `net.ipv4.ip_local_port_range`, under 61000: `up` now refuses one that reaches 61000, also with no public ports. Move any program of the host that binds a fixed port of 61000 to 65535 out of that span, the relay's own ports too.
@@ -323,7 +325,7 @@ The metrics include `webvpn_active_connections_total`, the open sessions, `webvp
 The WebSocket port answers `GET /load` with the open sessions, `WEBVPN_MAX_SESSIONS` and the relay's version, as JSON:
 
 ```json
-{"sessions":0,"maxSessions":1024,"version":"0.4.0"}
+{"sessions":0,"maxSessions":1024,"version":"0.4.1"}
 ```
 
 Any origin may read the answer, and nothing may cache it. The relay ignores the query string. The request takes the same TCP and TLS path as a session, so a client that times it measures the round trip its session would have. Every other request that is not a WebSocket upgrade is answered `404`.

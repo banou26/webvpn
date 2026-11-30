@@ -27,7 +27,7 @@ tun = []
 features = ["tun"]
 
 [dependencies]
-webvpn-proto = { path = "../webvpn-proto", version = "0.4.0" }
+webvpn-proto = { path = "../webvpn-proto", version = "0.4.1" }
 anyhow = "1"
 bytes = "1"
 futures = { version = "0.3", optional = true }
