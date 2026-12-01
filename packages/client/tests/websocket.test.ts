@@ -26,14 +26,20 @@ const mux = async () => {
   const carrier = await webSocketCarrier(socket as unknown as WebSocket)
   const incoming = carrier.incoming.getReader()
   const control = (await incoming.read()).value!
-  const open = async (stream: number, type: number = MuxStreamType.TCP) => {
-    socket.receive(MuxKind.OPEN, stream, Uint8Array.of(type))
+  // with `window`, the OPEN gives the client that window toward the relay
+  const open = async (stream: number, type: number = MuxStreamType.TCP, window?: number) => {
+    const payload = window === undefined ? Uint8Array.of(type) : concat(Uint8Array.of(type), u32(window))
+    socket.receive(MuxKind.OPEN, stream, payload)
     return (await incoming.read()).value as Duplex
   }
   return { socket, carrier, control, open }
 }
 
 const credits = (socket: FakeSocket, stream: number) => socket.frames(MuxKind.CREDIT, stream).map(({ payload }) => readU32(payload))
+
+const sizes = (socket: FakeSocket, stream: number) => socket.frames(MuxKind.DATA, stream).map(({ payload }) => payload.byteLength)
+
+const total = (socket: FakeSocket, stream: number) => sizes(socket, stream).reduce((sum, size) => sum + size, 0)
 
 afterEach(() => {
   vi.useRealTimers()
@@ -110,6 +116,77 @@ describe('the WebSocket mux', () => {
     await vi.advanceTimersByTimeAsync(40)
     await written
     expect(socket.frames(MuxKind.DATA).map(({ stream }) => stream)).toEqual([3, 5, 3, 5, 3])
+  })
+
+  it('sends as before where the OPEN gives no window, and ignores a CREDIT there or on an unknown stream', async () => {
+    const { socket, open } = await mux()
+    const { writable } = await open(3)
+    socket.receive(MuxKind.CREDIT, 3, u32(1))
+    socket.receive(MuxKind.CREDIT, 9, u32(1))
+    await writable.getWriter().write(new Uint8Array(2 * 1024 * 1024))
+    expect(total(socket, 3)).toBe(2 * 1024 * 1024)
+  })
+
+  it('sends no byte past the window a stream\'s OPEN gives, and goes on with each CREDIT', async () => {
+    const { socket, open } = await mux()
+    const { writable } = await open(3, MuxStreamType.TCP, 300 * 1024)
+    let done = false
+    const written = writable.getWriter().write(new Uint8Array(1024 * 1024)).then(() => { done = true })
+    await settle()
+    expect(sizes(socket, 3)).toEqual([256 * 1024, 44 * 1024])
+    socket.receive(MuxKind.CREDIT, 3, u32(500 * 1024))
+    await settle()
+    expect(sizes(socket, 3)).toEqual([256 * 1024, 44 * 1024, 256 * 1024, 244 * 1024])
+    expect(done).toBe(false)
+    socket.receive(MuxKind.CREDIT, 3, u32(1024 * 1024))
+    await written
+    expect(total(socket, 3)).toBe(1024 * 1024)
+  })
+
+  it('counts a DATA frame shorter than 512 bytes as 512 against the window', async () => {
+    const { socket, open } = await mux()
+    const { writable } = await open(3, MuxStreamType.TCP, 1024)
+    const writer = writable.getWriter()
+    await writer.write(new Uint8Array(10))
+    await writer.write(new Uint8Array(10))
+    const third = writer.write(new Uint8Array(10))
+    await settle()
+    expect(sizes(socket, 3)).toEqual([10, 10])
+    socket.receive(MuxKind.CREDIT, 3, u32(512))
+    await third
+    expect(sizes(socket, 3)).toEqual([10, 10, 10])
+  })
+
+  it('gives the other streams their turns while one waits for credit', async () => {
+    const { socket, open } = await mux()
+    const [one, two] = [await open(3, MuxStreamType.TCP, 1024), await open(5)]
+    const waiting = one.writable.getWriter().write(new Uint8Array(4096))
+    await two.writable.getWriter().write(new Uint8Array(600 * 1024))
+    expect(socket.frames(MuxKind.DATA).map(({ stream, payload }) => [stream, payload.byteLength]))
+      .toEqual([[3, 1024], [5, 262144], [5, 262144], [5, 90112]])
+    socket.receive(MuxKind.CREDIT, 3, u32(3072))
+    await waiting
+    expect(sizes(socket, 3)).toEqual([1024, 3072])
+  })
+
+  it('rejects a write that waits for credit when the relay resets the stream', async () => {
+    const { socket, open } = await mux()
+    const { writable } = await open(3, MuxStreamType.TCP, 0)
+    const written = writable.getWriter().write(Uint8Array.of(1))
+    socket.receive(MuxKind.RESET, 3)
+    await expect(written).rejects.toThrow('the relay reset the stream')
+    expect(socket.frames(MuxKind.DATA, 3)).toEqual([])
+  })
+
+  it('goes on with an upload on a CREDIT that comes after the relay finished its side', async () => {
+    const { socket, open } = await mux()
+    const { readable, writable } = await open(3, MuxStreamType.TCP, 0)
+    socket.receive(MuxKind.FIN, 3)
+    expect(await readable.getReader().read()).toEqual({ done: true, value: undefined })
+    const written = writable.getWriter().write(Uint8Array.of(1, 2))
+    socket.receive(MuxKind.CREDIT, 3, u32(512))
+    await written
+    expect(socket.frames(MuxKind.DATA, 3).map(({ payload }) => payload)).toEqual([Uint8Array.of(1, 2)])
   })
 
   it('finishes and resets streams both ways', async () => {

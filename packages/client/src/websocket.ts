@@ -5,7 +5,9 @@ import { CloseCode, CONTROL_STREAM, decodeMuxFrame, encodeMuxFrame, ErrorCode, M
 
 const OPEN_TIMEOUT_MS = 6000
 const MAX_DATA_BYTES = 256 * 1024
-// what the WebSocket may hold unsent before bulk data waits here instead, so a control frame never queues behind it
+// the relay counts each DATA frame as at least this against a stream's window toward it
+const MIN_DATA_CHARGE = 512
+// what the WebSocket may hold unsent before bulk data waits here instead; a control frame still queues behind it
 const SOCKET_BUFFER_TARGET = 1024 * 1024
 // a datagram is dropped rather than queued past this
 const DATAGRAM_SHED_BYTES = 2 * 1024 * 1024
@@ -31,6 +33,8 @@ type MuxStream = {
   sent: boolean,
   failure?: unknown,
   sends: Send[],
+  /** What the client may still send toward the relay, or none when the stream's `OPEN` gave no window. */
+  window?: number,
   writable?: WritableStreamDefaultController,
 }
 
@@ -58,15 +62,18 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
   const ready: MuxStream[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
   let poll = POLL_MIN_MS
-  // one piece of at most 256 KiB per stream in turn
+  // one piece of at most 256 KiB per stream in turn; a stream whose window is spent leaves the turns until a CREDIT
   const pump = () => {
     timer = undefined
     let moved = false
     while (ready.length && socket.readyState === OPEN && socket.bufferedAmount < SOCKET_BUFFER_TARGET) {
       const stream = ready.shift()!
+      const room = stream.window ?? Infinity
+      if (room < MIN_DATA_CHARGE) continue
       const head = stream.sends[0]!
-      const end = Math.min(head.at + MAX_DATA_BYTES, head.chunk.byteLength)
+      const end = Math.min(head.at + MAX_DATA_BYTES, head.at + room, head.chunk.byteLength)
       send(MuxKind.DATA, stream.id, head.chunk.subarray(head.at, end))
+      if (stream.window !== undefined) stream.window -= Math.max(end - head.at, MIN_DATA_CHARGE)
       head.at = end
       moved = true
       if (end === head.chunk.byteLength) {
@@ -112,8 +119,8 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
     if (tellRelay) send(MuxKind.RESET, stream.id)
   }
 
-  const open = (id: number, both: boolean) => {
-    const stream: MuxStream = { id, chunks: [], unread: 0, finished: false, sent: !both, sends: [] }
+  const open = (id: number, both: boolean, window?: number) => {
+    const stream: MuxStream = { id, chunks: [], unread: 0, finished: false, sent: !both, sends: [], window }
     streams.set(id, stream)
     const readable = new ReadableStream<Uint8Array>({
       pull: async (controller) => {
@@ -150,14 +157,24 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
     const { kind, stream: id, payload } = frame
     if (kind === MuxKind.OPEN) {
       if (id === CONTROL_STREAM || streams.has(id)) return
-      if (payload[0] === MuxStreamType.TCP || payload[0] === MuxStreamType.IP) open(id, true)
+      const window = payload.byteLength >= 5 ? readU32(payload.subarray(1)) : undefined
+      if (payload[0] === MuxStreamType.TCP || payload[0] === MuxStreamType.IP) open(id, true, window)
       else if (payload[0] === MuxStreamType.UDP_DOWNLOAD) open(id, false)
       return
     }
     if (kind === MuxKind.DATA && id === CONTROL_STREAM) return control.enqueue(payload)
     const stream = streams.get(id)
     if (!stream) return
-    if (kind === MuxKind.DATA && payload.byteLength && !stream.finished) {
+    // also after the relay's FIN, which finishes its side only
+    if (kind === MuxKind.CREDIT) {
+      if (stream.window === undefined || payload.byteLength !== 4) return
+      stream.window += readU32(payload)
+      if (stream.sends.length && !ready.includes(stream)) {
+        ready.push(stream)
+        clearTimeout(timer)
+        pump()
+      }
+    } else if (kind === MuxKind.DATA && payload.byteLength && !stream.finished) {
       stream.unread += payload.byteLength
       if (stream.unread > STREAM_WINDOW_BYTES) return terminate(stream, new Error('the relay sent past the window'), true)
       stream.chunks.push(payload)
