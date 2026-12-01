@@ -4,9 +4,10 @@
 //! framing), so the session and socket code runs unchanged over [`Transport`].
 //!
 //! The reader never pauses, since that would stop the control stream with the rest and can deadlock the session.
-//! Backpressure toward the client comes from stream credit, the small bulk lane filling and [`MuxSend`] pending. What
-//! the client sends is held within byte bounds per stream and per session, and going over resets one backlogged stream
-//! rather than stalling the session.
+//! Backpressure toward the client comes from stream credit, the small bulk lane filling and [`MuxSend`] pending. On a
+//! TCP socket's stream, the relay's CREDIT holds back what the client sends: the stream's OPEN gives the client a
+//! window, and the relay credits each frame once it has read it. What the client sends is held within byte bounds per
+//! stream and per session, and going over resets one backlogged stream rather than stalling the session.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -62,6 +63,12 @@ const SESSION_INBOUND_BYTES: usize = 64 * 1024 * 1024;
 /// The least backlog a stream holds to be reset for the session's ceiling. Below it the ceiling is held by chunks of
 /// streams already gone and not yet read, and a reset would free nothing.
 const SESSION_VICTIM_FLOOR_BYTES: usize = INBOUND_STREAM_BYTES / 2;
+/// The window a TCP stream's OPEN gives the client toward the relay, in bytes. It stays under the victim floor, so a
+/// client that keeps to it is never reset by the stream bound, the session ceiling's victim rule or the item cap.
+const UPLOAD_WINDOW: u32 = 1_048_576;
+// Every chunk counts at least MIN_CHUNK_CHARGE, so this also keeps the window under INBOUND_STREAM_BYTES and
+// INBOUND_STREAM_CAP chunks.
+const _: () = assert!((UPLOAD_WINDOW as usize) < SESSION_VICTIM_FLOOR_BYTES);
 /// The control stream is a byte stream and must never lose bytes, so going over here means the control plane is stuck
 /// and the session ends. Its own byte pool keeps socket-stream backlog from failing a control enqueue.
 const INBOUND_CONTROL_CAP: usize = 4096;
@@ -131,12 +138,12 @@ impl Drop for ByteReservation {
 /// The reservations stay held through partial reads (`MuxRecv::leftover`) until the whole chunk is read.
 struct InboundChunk {
     data: Bytes,
-    _charges: [Option<ByteReservation>; 2],
+    charges: [Option<ByteReservation>; 2],
 }
 
 impl InboundChunk {
     fn empty() -> Self {
-        Self { data: Bytes::new(), _charges: [None, None] }
+        Self { data: Bytes::new(), charges: [None, None] }
     }
 }
 
@@ -146,10 +153,11 @@ struct InboundEntry {
     budget: Arc<ByteBudget>,
 }
 
-/// FIN and RESET frames owed to the client. `MuxSend::drop`, `MuxSend::fail` and the overflow path cannot wait for
-/// room in a lane, so they park here and the writer sends them ahead of the lanes, one per stream: a RESET replaces a
-/// FIN, and the first RESET stays. A terminal goes out only once its stream's OPEN is written and none of its DATA is
-/// still queued, which keeps OPEN, DATA, FIN in that order on the wire.
+/// FIN and RESET frames owed to the client, and the CREDIT owed for each stream's upload. `MuxSend::drop`,
+/// `MuxSend::fail`, the overflow path and `MuxRecv` cannot wait for room in a lane, so they park here and the writer
+/// sends them ahead of the lanes, a CREDIT first. A stream is owed one terminal: a RESET replaces a FIN, and the first
+/// RESET stays. A terminal goes out only once its stream's OPEN is written and none of its DATA is still queued, which
+/// keeps OPEN, DATA, FIN in that order on the wire. A CREDIT waits for its stream's OPEN only.
 #[derive(Default)]
 struct Terminals {
     state: Mutex<TerminalState>,
@@ -161,9 +169,32 @@ struct TerminalState {
     /// The FIN or RESET owed for each stream, with the frame's payload.
     pending: HashMap<u32, (u8, &'static [u8])>,
     queued_data: HashMap<u32, usize>,
+    /// The CREDIT owed for each stream, merged while the writer is busy.
+    credits: HashMap<u32, u64>,
 }
 
 impl Terminals {
+    fn credit(&self, id: u32, amount: u64) {
+        {
+            let mut state = self.state.lock().unwrap();
+            let owed = state.credits.entry(id).or_insert(0);
+            *owed = owed.saturating_add(amount);
+        }
+        self.notify.notify_one();
+    }
+
+    /// One CREDIT of at most `u32::MAX` bytes; what a stream is owed past that waits for the next.
+    fn pop_credit(&self, opened: &HashSet<u32>) -> Option<(u32, u32)> {
+        let mut state = self.state.lock().unwrap();
+        let id = state.credits.keys().copied().find(|id| opened.contains(id))?;
+        let owed = state.credits.remove(&id)?;
+        let amount = owed.min(u64::from(u32::MAX));
+        if owed > amount {
+            state.credits.insert(id, owed - amount);
+        }
+        Some((id, amount as u32))
+    }
+
     fn push(&self, id: u32, frame_kind: u8, payload: &'static [u8]) {
         {
             let mut state = self.state.lock().unwrap();
@@ -192,7 +223,8 @@ impl Terminals {
 
     fn has_eligible(&self, opened: &HashSet<u32>) -> bool {
         let state = self.state.lock().unwrap();
-        state.pending.keys().any(|id| opened.contains(id) && !state.queued_data.contains_key(id))
+        state.credits.keys().any(|id| opened.contains(id))
+            || state.pending.keys().any(|id| opened.contains(id) && !state.queued_data.contains_key(id))
     }
 
     fn pop_eligible(&self, opened: &HashSet<u32>) -> Option<(u32, u8, &'static [u8])> {
@@ -268,9 +300,9 @@ impl SendState {
     }
 }
 
-/// The relay's side of one mux stream. A write sends one DATA frame of at most 64 KiB and pends while the stream's
-/// window is spent or its lane is full; it fails once the stream is reset. Dropping it finishes the stream with FIN,
-/// unless it was shut down or reset.
+/// The relay's side of one mux stream. A write sends one DATA frame of at most `MAX_DATA_PAYLOAD` bytes and pends while
+/// the stream's window is spent or its lane is full; it fails once the stream is reset. Dropping it finishes the
+/// stream with FIN, unless it was shut down or reset.
 pub(crate) struct MuxSend {
     id: u32,
     lane: PollSender<Vec<u8>>,
@@ -417,18 +449,24 @@ impl Drop for MuxSend {
 }
 
 /// What the client sends on one mux stream. FIN, RESET and the end of the session all read as the end of the stream.
+/// On a stream whose OPEN gave the client a window (`credit` is set), each chunk read whole is credited for what its
+/// stream charge counted.
 pub(crate) struct MuxRecv {
     id: u32,
     inbound: mpsc::Receiver<InboundChunk>,
     registry: StreamRegistry,
     leftover: InboundChunk,
+    credit: Option<Arc<Terminals>>,
 }
 
 impl Drop for MuxRecv {
     fn drop(&mut self) {
         // The reader may have removed it already. Ids are never reused, so this then removes nothing.
-        if let Ok(mut map) = self.registry.lock() {
-            map.remove(&self.id);
+        let held = self.registry.lock().is_ok_and(|mut map| map.remove(&self.id).is_some());
+        // The entry was there: the client has neither finished nor reset its side, and a write of its may wait on its
+        // window. What it sends from now on is dropped, so the window opens in full.
+        if let (true, Some(terminals)) = (held, &self.credit) {
+            terminals.credit(self.id, u64::from(u32::MAX));
         }
     }
 }
@@ -447,7 +485,12 @@ impl AsyncRead for MuxRecv {
         buf.put_slice(&this.leftover.data[..n]);
         this.leftover.data.advance(n);
         if this.leftover.data.is_empty() {
+            let counted = this.leftover.charges[0].as_ref().map(|charge| charge.amount as u64);
+            // The charges go first, so what the client sends on the credit finds room in both budgets.
             this.leftover = InboundChunk::empty();
+            if let (Some(terminals), Some(amount)) = (&this.credit, counted) {
+                terminals.credit(this.id, amount);
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -529,7 +572,8 @@ impl WsTransport {
         }
     }
 
-    fn register_bidi(&self, id: u32, control: bool) -> (MuxSend, MuxRecv) {
+    /// `credited`: the stream's OPEN gives the client [`UPLOAD_WINDOW`], which the relay credits as it reads.
+    fn register_bidi(&self, id: u32, control: bool, credited: bool) -> (MuxSend, MuxRecv) {
         let (cap, bytes) = if control {
             (INBOUND_CONTROL_CAP, INBOUND_CONTROL_BYTES)
         } else {
@@ -539,16 +583,21 @@ impl WsTransport {
         let entry = InboundEntry { tx: in_tx, budget: ByteBudget::new(bytes) };
         self.inner.inbound.lock().unwrap().insert(id, entry);
         let send = self.make_send(id, control);
-        let recv =
-            MuxRecv { id, inbound: in_rx, registry: self.inner.inbound.clone(), leftover: InboundChunk::empty() };
+        let recv = MuxRecv {
+            id,
+            inbound: in_rx,
+            registry: self.inner.inbound.clone(),
+            leftover: InboundChunk::empty(),
+            credit: credited.then(|| self.inner.terminals.clone()),
+        };
         (send, recv)
     }
 
     /// OPEN goes on the priority lane so it reaches the client before the stream's DATA on the bulk lane.
-    async fn open(&self, id: u32, opened: u8) -> Result<()> {
+    async fn open(&self, id: u32, payload: &[u8]) -> Result<()> {
         self.inner
             .priority_tx
-            .send(mux::encode(kind::OPEN, id, &[opened]))
+            .send(mux::encode(kind::OPEN, id, payload))
             .await
             .map_err(|_| anyhow::anyhow!("the WebSocket session is closed"))
     }
@@ -578,20 +627,21 @@ impl Transport for WsTransport {
 
     async fn control_stream(&self) -> Result<(Self::Send, Self::Recv)> {
         // Never opened: the client knows stream 0 as the control stream.
-        Ok(self.register_bidi(CONTROL_STREAM, true))
+        Ok(self.register_bidi(CONTROL_STREAM, true, false))
     }
 
     async fn open_bi(&self) -> Result<(Self::Send, Self::Recv)> {
         let id = self.alloc_id()?;
-        let streams = self.register_bidi(id, false);
-        self.open(id, stream_type::TCP).await?;
+        let streams = self.register_bidi(id, false, true);
+        let [a, b, c, d] = UPLOAD_WINDOW.to_be_bytes();
+        self.open(id, &[stream_type::TCP, a, b, c, d]).await?;
         Ok(streams)
     }
 
     async fn open_uni(&self) -> Result<Self::Send> {
         let id = self.alloc_id()?;
         let send = self.make_send(id, false);
-        self.open(id, stream_type::UDP_DOWNLOAD).await?;
+        self.open(id, &[stream_type::UDP_DOWNLOAD]).await?;
         Ok(send)
     }
 
@@ -601,8 +651,8 @@ impl Transport for WsTransport {
 
     async fn open_ip_bi(&self) -> Result<(Self::Send, Self::Recv)> {
         let id = self.alloc_id()?;
-        let streams = self.register_bidi(id, false);
-        self.open(id, stream_type::IP).await?;
+        let streams = self.register_bidi(id, false, false);
+        self.open(id, &[stream_type::IP]).await?;
         Ok(streams)
     }
 
@@ -762,7 +812,7 @@ async fn reader_task<S>(
                         warn!("WS control stream backlog over its bound, closing the session");
                         break;
                     };
-                    let chunk = InboundChunk { data: payload, _charges: [Some(charge), None] };
+                    let chunk = InboundChunk { data: payload, charges: [Some(charge), None] };
                     match entry.tx.try_send(chunk) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -795,7 +845,7 @@ async fn reader_task<S>(
                 };
                 match entry
                     .tx
-                    .try_send(InboundChunk { data: payload, _charges: [Some(stream_charge), Some(session_charge)] })
+                    .try_send(InboundChunk { data: payload, charges: [Some(stream_charge), Some(session_charge)] })
                 {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
@@ -836,7 +886,7 @@ async fn reader_task<S>(
                     metrics.count(Counter::WsUdpIngressDroppedFull);
                     continue;
                 };
-                let chunk = InboundChunk { data: payload, _charges: [Some(charge), None] };
+                let chunk = InboundChunk { data: payload, charges: [Some(charge), None] };
                 match datagram_in_tx.try_send(chunk) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => metrics.count(Counter::WsUdpIngressDroppedFull),
@@ -945,10 +995,13 @@ async fn writer_task<S>(
             }
             Next::Terminal => {
                 // Only the writer removes entries, so the peek above still holds.
-                let Some((id, frame_kind, payload)) = terminals.pop_eligible(&opened) else {
+                let frame = if let Some((id, amount)) = terminals.pop_credit(&opened) {
+                    mux::encode(kind::CREDIT, id, &amount.to_be_bytes())
+                } else if let Some((id, frame_kind, payload)) = terminals.pop_eligible(&opened) {
+                    mux::encode(frame_kind, id, payload)
+                } else {
                     continue;
                 };
-                let frame = mux::encode(frame_kind, id, payload);
                 if ws_sink.send(Message::Binary(Bytes::from(frame))).await.is_err() {
                     break;
                 }
@@ -1026,12 +1079,45 @@ mod tests {
         (transport, client)
     }
 
-    async fn next_binary(ws: &mut Client) -> Bytes {
+    async fn next_raw(ws: &mut Client) -> Bytes {
         loop {
             if let Message::Binary(data) = ws.next().await.expect("ws ended").expect("ws error") {
                 return data;
             }
         }
+    }
+
+    /// The next frame that is not a CREDIT, which the tests that do not look at the upload's window skip.
+    async fn next_binary(ws: &mut Client) -> Bytes {
+        loop {
+            let frame = next_raw(ws).await;
+            if frame[0] != kind::CREDIT {
+                return frame;
+            }
+        }
+    }
+
+    /// The CREDIT frames that come within `wait` of each other, as stream and amount. Fails on any other frame.
+    async fn credits_within(ws: &mut Client, wait: Duration) -> Vec<(u32, u32)> {
+        let mut credits = Vec::new();
+        while let Ok(frame) = tokio::time::timeout(wait, next_raw(ws)).await {
+            let (frame_kind, id, payload) = parts(&frame);
+            assert_eq!(frame_kind, kind::CREDIT, "a frame other than CREDIT came");
+            credits.push((id, u32::from_be_bytes(payload.try_into().expect("a u32"))));
+        }
+        credits
+    }
+
+    /// Reads frames until the CREDITs on stream `id` add up to `amount`. Fails on any other frame.
+    async fn read_credit(ws: &mut Client, id: u32, amount: u64) {
+        let mut credited = 0;
+        while credited < amount {
+            let frame = next_raw(ws).await;
+            let (frame_kind, on, payload) = parts(&frame);
+            assert_eq!((frame_kind, on), (kind::CREDIT, id));
+            credited += u64::from(u32::from_be_bytes(payload.try_into().expect("a u32")));
+        }
+        assert_eq!(credited, amount);
     }
 
     async fn next_close(ws: &mut Client) -> CloseFrame {
@@ -1080,7 +1166,7 @@ mod tests {
             send.write_all(b"hi").await.unwrap();
             drop(send);
 
-            assert_eq!(&next_binary(&mut client).await[..], [0, 1, 2, 3, 4, 0]);
+            assert_eq!(&next_binary(&mut client).await[..], [0, 1, 2, 3, 4, 0, 0, 0x10, 0, 0]);
             assert_eq!(&next_binary(&mut client).await[..], [0, 1, 2, 3, 5, 1]);
             assert_eq!(&next_binary(&mut client).await[..], [1, 1, 2, 3, 4, b'h', b'i']);
             assert_eq!(&next_binary(&mut client).await[..], [2, 1, 2, 3, 4]);
@@ -1527,6 +1613,153 @@ mod tests {
         })
         .await
         .expect("a burst of tiny writes stalled the stream");
+    }
+
+    #[tokio::test]
+    async fn a_tcp_stream_opens_with_the_client_window_and_the_others_without() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (transport, mut client) = ws_pair().await;
+            let _tcp = transport.open_bi().await.unwrap();
+            let _udp = transport.open_uni().await.unwrap();
+            let _ip = transport.open_ip_bi().await.unwrap();
+
+            let window = [&[stream_type::TCP][..], &UPLOAD_WINDOW.to_be_bytes()].concat();
+            assert_eq!(parts(&next_raw(&mut client).await), (kind::OPEN, 1, &window[..]));
+            assert_eq!(parts(&next_raw(&mut client).await), (kind::OPEN, 2, &[stream_type::UDP_DOWNLOAD][..]));
+            assert_eq!(parts(&next_raw(&mut client).await), (kind::OPEN, 3, &[stream_type::IP][..]));
+        })
+        .await
+        .expect("the OPEN frames never arrived");
+    }
+
+    #[tokio::test]
+    async fn the_relay_credits_a_chunk_once_read_whole_and_a_small_one_as_512() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (transport, mut client) = ws_pair().await;
+            let (_send, mut recv) = transport.open_bi().await.unwrap();
+            let id = next_open(&mut client).await;
+            let wait = Duration::from_millis(50);
+
+            send_frame(&mut client, kind::DATA, id, &[1; 1000]).await;
+            send_frame(&mut client, kind::DATA, id, &[2; 10]).await;
+            assert_eq!(credits_within(&mut client, wait).await, []);
+            recv.read_exact(&mut [0; 1010]).await.unwrap();
+            read_credit(&mut client, id, 1000 + MIN_CHUNK_CHARGE as u64).await;
+
+            send_frame(&mut client, kind::DATA, id, &[3; 100 * 1024]).await;
+            let mut buf = vec![0; 64 * 1024];
+            recv.read_exact(&mut buf).await.unwrap();
+            assert_eq!(credits_within(&mut client, wait).await, []);
+            recv.read_exact(&mut buf[..36 * 1024]).await.unwrap();
+            assert_eq!(credits_within(&mut client, wait).await, [(id, 100 * 1024)]);
+        })
+        .await
+        .expect("the credit never came");
+    }
+
+    #[tokio::test]
+    async fn the_ip_and_control_streams_are_never_credited() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (transport, mut client) = ws_pair().await;
+            let (_control_send, mut control_recv) = transport.control_stream().await.unwrap();
+            let (_ip_send, mut ip_recv) = transport.open_ip_bi().await.unwrap();
+            let id = next_open(&mut client).await;
+
+            send_frame(&mut client, kind::DATA, id, b"packet").await;
+            send_frame(&mut client, kind::DATA, CONTROL_STREAM, b"ctl").await;
+            ip_recv.read_exact(&mut [0; 6]).await.unwrap();
+            control_recv.read_exact(&mut [0; 3]).await.unwrap();
+            drop(ip_recv);
+            assert_eq!(credits_within(&mut client, Duration::from_millis(50)).await, []);
+        })
+        .await
+        .expect("the streams stalled");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_keeps_to_its_window_is_never_reset() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (transport, mut client) = ws_pair().await;
+            let (_send, mut recv) = transport.open_bi().await.unwrap();
+            let id = next_open(&mut client).await;
+            let window = UPLOAD_WINDOW as usize;
+            let frame = vec![5; 16 * 1024];
+            let mut buf = vec![0; window];
+
+            for _ in 0..window / frame.len() {
+                send_frame(&mut client, kind::DATA, id, &frame).await;
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(100), next_raw(&mut client)).await.is_err());
+            recv.read_exact(&mut buf).await.unwrap();
+            read_credit(&mut client, id, window as u64).await;
+
+            for _ in 0..window / frame.len() {
+                send_frame(&mut client, kind::DATA, id, &frame).await;
+            }
+            recv.read_exact(&mut buf).await.unwrap();
+            read_credit(&mut client, id, window as u64).await;
+        })
+        .await
+        .expect("an upload within its window stalled");
+    }
+
+    #[tokio::test]
+    async fn credit_goes_ahead_of_queued_bulk_frames() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (transport, mut client) = ws_pair().await;
+            let (mut send, mut recv) = transport.open_bi().await.unwrap();
+            let id = next_open(&mut client).await;
+
+            send_frame(&mut client, kind::DATA, id, b"up").await;
+            recv.read_exact(&mut [0; 2]).await.unwrap();
+            // Nothing from here on yields on a current-thread runtime, so the writer next runs with the CREDIT owed
+            // and the bulk lane full.
+            for _ in 0..BULK_LANE_CAP {
+                send.write_all(b"down").await.unwrap();
+            }
+            assert_eq!(transport.inner.bulk_tx.capacity(), 0);
+
+            let charge = (MIN_CHUNK_CHARGE as u32).to_be_bytes();
+            let mut ahead = 0;
+            loop {
+                let frame = next_raw(&mut client).await;
+                match parts(&frame) {
+                    (kind::DATA, on, _) if on == id => ahead += 1,
+                    credit => {
+                        assert_eq!(credit, (kind::CREDIT, id, &charge[..]));
+                        break;
+                    }
+                }
+            }
+            // The writer waited on the lanes when the CREDIT came, so it may write the frame it took first.
+            assert!(ahead <= 1, "{ahead} queued frames went ahead of the CREDIT");
+        })
+        .await
+        .expect("the frames never arrived");
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_relay_stops_reading_frees_the_client_window() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (transport, mut client) = ws_pair().await;
+            let (_control_send, mut control_recv) = transport.control_stream().await.unwrap();
+            let (_send, recv) = transport.open_bi().await.unwrap();
+            let (_finished_send, finished_recv) = transport.open_bi().await.unwrap();
+            let id = next_open(&mut client).await;
+            let finished = next_open(&mut client).await;
+
+            drop(recv);
+            assert_eq!(parts(&next_raw(&mut client).await), (kind::CREDIT, id, &u32::MAX.to_be_bytes()[..]));
+
+            send_frame(&mut client, kind::FIN, finished, &[]).await;
+            // The reader handles frames in order, so the mark arriving means it took the FIN.
+            send_frame(&mut client, kind::DATA, CONTROL_STREAM, b"mark").await;
+            control_recv.read_exact(&mut [0; 4]).await.unwrap();
+            drop(finished_recv);
+            assert_eq!(credits_within(&mut client, Duration::from_millis(50)).await, []);
+        })
+        .await
+        .expect("the credit never came");
     }
 
     #[test]

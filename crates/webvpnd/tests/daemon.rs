@@ -167,6 +167,10 @@ impl Mux {
                 match self.ws.next().await.expect("an open WebSocket").unwrap() {
                     Message::Binary(data) => {
                         let (frame_kind, stream, payload) = mux::decode(&data).expect("a whole frame");
+                        // A CREDIT holds back an upload, which no test here makes.
+                        if frame_kind == kind::CREDIT {
+                            continue;
+                        }
                         if (frame_kind, stream) != (kind::DATA, CONTROL_STREAM) {
                             return Received::Frame(frame_kind, stream, payload.to_vec());
                         }
@@ -208,7 +212,7 @@ impl Mux {
                     socket = Some(named)
                 }
                 Received::Frame(kind::OPEN, opened, payload) => {
-                    assert_eq!(payload, [stream_type::TCP]);
+                    assert_eq!(payload[0], stream_type::TCP);
                     stream = Some(opened);
                 }
                 Received::Frame(kind::DATA, on, payload) if Some(on) == stream => socket_id.extend(payload),

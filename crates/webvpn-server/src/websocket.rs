@@ -343,6 +343,7 @@ mod tests {
             self.frame(kind::DATA, CONTROL_STREAM, &bytes).await;
         }
 
+        /// The next control packet or frame, past the CREDIT frames, which only an upload has a use for.
         async fn next(&mut self) -> Received {
             within(async {
                 loop {
@@ -354,6 +355,9 @@ mod tests {
                         continue;
                     };
                     let (frame_kind, stream, payload) = mux::decode(&data).expect("a whole frame");
+                    if frame_kind == kind::CREDIT {
+                        continue;
+                    }
                     if (frame_kind, stream) != (kind::DATA, CONTROL_STREAM) {
                         return Received::Frame(frame_kind, stream, payload.to_vec());
                     }
@@ -420,7 +424,7 @@ mod tests {
             match client.next().await {
                 Received::Control(RelayPacket::Socket { id: 1, socket: named, .. }) => socket = Some(named),
                 Received::Frame(kind::OPEN, opened, payload) => {
-                    assert_eq!(payload, [stream_type::TCP]);
+                    assert_eq!(payload[0], stream_type::TCP);
                     stream = Some(opened);
                 }
                 Received::Frame(kind::DATA, on, payload) if Some(on) == stream => id.extend(payload),
@@ -448,6 +452,68 @@ mod tests {
         let relay = relay(Config::default());
         let (address, _serving) = start(&relay, Options { tls: Some(tls), http: None }).await;
         a_whole_session(&mut upgrade(tls_connect(address, &connector).await.unwrap()).await).await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_faster_than_its_destination_is_held_by_credit_not_reset() {
+        const UPLOAD: usize = 6 << 20;
+        const FRAME: usize = 16 * 1024;
+        // A destination that reads at most 64 KiB every 5 ms, far slower than the client sends.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let destination = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let (mut got, mut buf) = (Vec::with_capacity(UPLOAD), vec![0; 64 * 1024]);
+            while got.len() < UPLOAD {
+                match peer.read(&mut buf).await.unwrap() {
+                    0 => break,
+                    n => got.extend_from_slice(&buf[..n]),
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+            got
+        });
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+        client.send(ClientPacket::TcpConnect { id: 1, remote }).await;
+        let (mut socket, mut stream, mut window) = (false, None, 0);
+        while !socket || stream.is_none() {
+            match client.next().await {
+                Received::Control(RelayPacket::Socket { id: 1, .. }) => socket = true,
+                Received::Frame(kind::OPEN, opened, payload) => {
+                    stream = Some(opened);
+                    window = u64::from(u32::from_be_bytes(payload[1..5].try_into().unwrap()));
+                }
+                Received::Frame(kind::DATA, ..) => {}
+                other => panic!("expected the socket and its stream, got {other:?}"),
+            }
+        }
+        let stream = stream.unwrap();
+
+        // Every frame is longer than the 512 bytes a DATA frame counts at least, so it counts its length.
+        let upload: Vec<u8> = (0..UPLOAD).map(|at| at as u8).collect();
+        let mut sent = 0;
+        while sent < UPLOAD {
+            if window >= FRAME as u64 {
+                client.frame(kind::DATA, stream, &upload[sent..sent + FRAME]).await;
+                (sent, window) = (sent + FRAME, window - FRAME as u64);
+                continue;
+            }
+            let Message::Binary(data) = within(client.ws.next()).await.expect("an open WebSocket").unwrap() else {
+                continue;
+            };
+            match mux::decode(&data).expect("a whole frame") {
+                (kind::CREDIT, on, amount) if on == stream => {
+                    window += u64::from(u32::from_be_bytes(amount.try_into().unwrap()));
+                }
+                (kind::RESET, on, _) if on == stream => panic!("the relay reset the upload"),
+                _ => {}
+            }
+        }
+        client.frame(kind::FIN, stream, &[]).await;
+        assert!(within(destination).await.unwrap() == upload, "the destination got other bytes");
     }
 
     #[tokio::test]
