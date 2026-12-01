@@ -6,7 +6,10 @@ const EMPTY = new Uint8Array(0)
 
 /** The kinds of the frame that carries a session's streams over one WebSocket: `[u8 kind][u32 stream][payload]`. */
 export const MuxKind = {
-  /** Relay only: a new stream, with one `MuxStreamType` byte. */
+  /**
+   * Relay only: a new stream, with one `MuxStreamType` byte, then, on a stream both ways, optionally a `u32`: the
+   * client's window toward the relay.
+   */
   OPEN: 0,
   DATA: 1,
   /** This side of the stream is finished. */
@@ -15,7 +18,10 @@ export const MuxKind = {
   RESET: 3,
   /** Client only: one `UdpPacket`, on stream 0. */
   DATAGRAM: 4,
-  /** Client only: a `u32` of further bytes the relay may send on the stream. */
+  /**
+   * Both ways: a `u32` of further bytes the other side may send on the stream. The relay sends it only on a stream
+   * whose `OPEN` gave a window.
+   */
   CREDIT: 5,
 } as const
 

@@ -7,7 +7,8 @@ const HEADER_BYTES: usize = 5;
 
 /// Frame kinds.
 pub mod kind {
-    /// Relay only: a new stream, with one [`stream_type`](super::stream_type) byte.
+    /// Relay only: a new stream, with one [`stream_type`](super::stream_type) byte, then, on a stream both ways,
+    /// optionally a `u32`: the client's window toward the relay.
     pub const OPEN: u8 = 0;
     pub const DATA: u8 = 1;
     /// This side of the stream is finished.
@@ -16,7 +17,8 @@ pub mod kind {
     pub const RESET: u8 = 3;
     /// Client only: one `UdpPacket`, on stream 0.
     pub const DATAGRAM: u8 = 4;
-    /// Client only: a `u32` of further bytes the relay may send on the stream.
+    /// Both ways: a `u32` of further bytes the other side may send on the stream. The relay sends it only on a stream
+    /// whose `OPEN` gave a window.
     pub const CREDIT: u8 = 5;
 }
 

@@ -161,16 +161,17 @@ fn relay_frames_match_the_vectors_both_ways() {
 #[test]
 fn data_packets_match_the_vectors_both_ways() {
     let vectors = vectors("data");
-    assert_eq!(vectors.len(), 5);
+    assert_eq!(vectors.len(), 6);
     for (name, bytes) in vectors {
         let opened = match name {
-            "mux-open-tcp" => Some((3, mux::stream_type::TCP)),
-            "mux-open-ip" => Some((5, mux::stream_type::IP)),
+            "mux-open-tcp" => Some((3, vec![mux::stream_type::TCP])),
+            "mux-open-tcp-window" => Some((3, [&[mux::stream_type::TCP][..], &1_048_576u32.to_be_bytes()].concat())),
+            "mux-open-ip" => Some((5, vec![mux::stream_type::IP])),
             _ => None,
         };
         if let Some((stream, opened)) = opened {
-            assert_eq!(mux::encode(mux::kind::OPEN, stream, &[opened]), bytes, "{name} written");
-            assert_eq!(mux::decode(&bytes), Some((mux::kind::OPEN, stream, &[opened][..])), "{name} read");
+            assert_eq!(mux::encode(mux::kind::OPEN, stream, &opened), bytes, "{name} written");
+            assert_eq!(mux::decode(&bytes), Some((mux::kind::OPEN, stream, &opened[..])), "{name} read");
             continue;
         }
         if name == "ip-frame" {

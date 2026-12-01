@@ -28,7 +28,7 @@ import {
   ProtocolError,
   VERSION,
 } from '../src'
-import { concat } from '../src/context'
+import { concat, u32 } from '../src/context'
 
 const hex = (bytes: Uint8Array) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 
@@ -140,13 +140,18 @@ it('relay frames match the vectors both ways', () => {
 
 it('data packets match the vectors both ways', () => {
   const group = vectors('data')
-  expect(group).toHaveLength(5)
-  const opens: Record<string, [number, number]> = { 'mux-open-tcp': [3, MuxStreamType.TCP], 'mux-open-ip': [5, MuxStreamType.IP] }
+  expect(group).toHaveLength(6)
+  // each OPEN's stream, type and the window that follows the type, if any
+  const opens: Record<string, [number, number, number?]> = {
+    'mux-open-tcp': [3, MuxStreamType.TCP],
+    'mux-open-tcp-window': [3, MuxStreamType.TCP, 1048576],
+    'mux-open-ip': [5, MuxStreamType.IP],
+  }
   for (const { name, bytes } of group) {
     const opened = opens[name]
     if (opened) {
-      const [stream, type] = opened
-      const payload = Uint8Array.of(type)
+      const [stream, type, window] = opened
+      const payload = window === undefined ? Uint8Array.of(type) : concat(Uint8Array.of(type), u32(window))
       expect(hex(encodeMuxFrame(MuxKind.OPEN, stream, payload)), name).toBe(hex(bytes))
       expect(decodeMuxFrame(bytes), name).toEqual({ kind: MuxKind.OPEN, stream, payload })
       continue
