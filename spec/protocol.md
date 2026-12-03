@@ -408,9 +408,9 @@ For a client without WebTransport, one WebSocket carries the same streams. Every
   nothing and is not credited. The client sends a `DATA` frame only when its count fits in what is left of the window,
   and the window then drops by that count. The relay credits what a frame counted once it has taken the frame's bytes
   off the stream, so a slow peer holds back that stream only.
-- A relay that stops reading a stream whose client has not finished it sends a `CREDIT` of 4294967295. That value
-  adds nothing: it ends the window, and the client sends on that stream without one from then on. The relay drops
-  what follows and credits that stream no more.
+- A relay that stops reading a stream whose `OPEN` gave a window, and whose client has not finished it, sends a
+  `CREDIT` of 4294967295. That value adds nothing: it ends the window, and the client sends on that stream without one
+  from then on. The relay drops what follows and credits that stream no more.
 - On a stream whose `OPEN` gives no window, the client has no window toward the relay and ignores a `CREDIT`. An
   `OPEN` whose payload ends inside the window's four bytes gives none. A relay may reset a stream whose client sent
   past its window, or, on a stream without one, sent more than the relay holds for it.
@@ -421,8 +421,8 @@ For a client without WebTransport, one WebSocket carries the same streams. Every
 - A UDP socket has one stream toward the client, and its datagrams toward the relay travel as `DATAGRAM` frames. A
   `DATAGRAM` frame's stream is 0.
 - An IP tunnel's stream carries packets both ways, and has no half close: the client's `FIN` ends the tunnel.
-- A receiver ignores a message shorter than five bytes, a kind it does not know, and a frame for a stream it does not
-  hold: frames cross a stream's end in both directions.
+- A receiver ignores a message shorter than five bytes, a kind it does not know, and a frame other than `OPEN` for a
+  stream it does not hold: frames cross a stream's end in both directions.
 
 ## Limits
 

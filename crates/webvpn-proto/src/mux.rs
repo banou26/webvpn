@@ -21,8 +21,8 @@ pub mod kind {
     pub const RESET: u8 = 3;
     /// Client only: one `UdpPacket`, on stream 0.
     pub const DATAGRAM: u8 = 4;
-    /// Both ways: a `u32`, how much more the other side may send on the stream. The relay sends it only on a stream
-    /// whose `OPEN` gave a window.
+    /// Both ways: a `u32`, how much more the other side may send on the stream, but a relay's 4294967295 ends the
+    /// window in place of adding to it. The relay sends it only on a stream whose `OPEN` gave a window.
     pub const CREDIT: u8 = 5;
 }
 

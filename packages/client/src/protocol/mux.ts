@@ -25,8 +25,8 @@ export const MuxKind = {
   /** Client only: one `UdpPacket`, on stream 0. */
   DATAGRAM: 4,
   /**
-   * Both ways: a `u32`, how much more the other side may send on the stream. The relay sends it only on a stream
-   * whose `OPEN` gave a window.
+   * Both ways: a `u32`, how much more the other side may send on the stream, but a relay's 4294967295 ends the
+   * window in place of adding to it. The relay sends it only on a stream whose `OPEN` gave a window.
    */
   CREDIT: 5,
 } as const
