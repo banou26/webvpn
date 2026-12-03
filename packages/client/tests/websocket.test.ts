@@ -180,6 +180,17 @@ describe('the WebSocket mux', () => {
     expect(sizes(socket, 3)).toEqual([10, 10, 10])
   })
 
+  it('sends nothing for an empty write, and counts nothing for it against the window', async () => {
+    const { socket, open } = await mux()
+    const { writable } = await open(3, MuxStreamType.TCP, 512)
+    const writer = writable.getWriter()
+    await writer.write(new Uint8Array(0))
+    const second = writer.write(new Uint8Array(10))
+    await settle()
+    expect(sizes(socket, 3)).toEqual([10])
+    await second
+  })
+
   it('gives the other streams their turns while one waits for credit', async () => {
     const { socket, open } = await mux()
     const [one, two] = [await open(3, MuxStreamType.TCP, 1024), await open(5)]

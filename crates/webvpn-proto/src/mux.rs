@@ -3,7 +3,8 @@
 /// The control stream. It is never opened and never credited.
 pub const CONTROL_STREAM: u32 = 0;
 
-/// The least a `DATA` frame counts against a window toward the relay, and the least window an `OPEN` gives.
+/// The least a `DATA` frame that carries bytes counts against a window toward the relay, and the least window an
+/// `OPEN` gives.
 pub const MIN_DATA_COUNT: u32 = 512;
 
 const HEADER_BYTES: usize = 5;

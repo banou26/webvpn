@@ -1827,6 +1827,7 @@ mod tests {
             let wait = Duration::from_millis(50);
 
             send_frame(&mut client, kind::DATA, id, &[1; 1000]).await;
+            send_frame(&mut client, kind::DATA, id, &[]).await;
             send_frame(&mut client, kind::DATA, id, &[2; 10]).await;
             assert_eq!(credits_within(&mut client, wait).await, []);
             recv.read_exact(&mut [0; 1010]).await.unwrap();

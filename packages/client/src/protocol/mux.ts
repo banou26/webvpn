@@ -1,7 +1,10 @@
 /** The control stream of the WebSocket mux. It is never opened and never credited. */
 export const CONTROL_STREAM = 0
 
-/** The least a `DATA` frame counts against a window toward the relay, and the least window an `OPEN` gives. */
+/**
+ * The least a `DATA` frame that carries bytes counts against a window toward the relay, and the least window an `OPEN`
+ * gives.
+ */
 export const MIN_DATA_COUNT = 512
 
 const HEADER_BYTES = 5

@@ -404,9 +404,10 @@ For a client without WebTransport, one WebSocket carries the same streams. Every
   window, and each `CREDIT` from the client adds to it. A client credits the bytes it has taken off a stream, so a
   slow reader on one stream holds back that stream only.
 - A relay may give the client a window toward the relay in a stream's `OPEN`, of at least 512 bytes. A `DATA` frame
-  counts against it as the bytes it carries, or as 512 when it carries fewer. The client sends a `DATA` frame only
-  when its count fits in what is left of the window, and the window then drops by that count. The relay credits what
-  a frame counted once it has taken the frame's bytes off the stream, so a slow peer holds back that stream only.
+  that carries bytes counts against it as their number, or as 512 when it carries fewer; one that carries none counts
+  nothing and is not credited. The client sends a `DATA` frame only when its count fits in what is left of the window,
+  and the window then drops by that count. The relay credits what a frame counted once it has taken the frame's bytes
+  off the stream, so a slow peer holds back that stream only.
 - A relay that stops reading a stream whose client has not finished it sends a `CREDIT` of 4294967295. That value
   adds nothing: it ends the window, and the client sends on that stream without one from then on. The relay drops
   what follows and credits that stream no more.
