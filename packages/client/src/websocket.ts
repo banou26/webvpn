@@ -175,7 +175,9 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
     // also after the relay's FIN, which finishes its side only
     if (kind === MuxKind.CREDIT) {
       if (stream.window === undefined || payload.byteLength !== 4) return
-      stream.window += readU32(payload)
+      const amount = readU32(payload)
+      // the relay reads no more of the stream, and this ends the window rather than adding to it
+      stream.window = amount === 0xffffffff ? undefined : stream.window + amount
       if (stream.sends.length && !ready.includes(stream)) {
         ready.push(stream)
         clearTimeout(timer)

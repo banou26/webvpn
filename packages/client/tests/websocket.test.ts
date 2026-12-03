@@ -189,6 +189,19 @@ describe('the WebSocket mux', () => {
     expect(socket.frames(MuxKind.DATA, 3).map(({ payload }) => payload)).toEqual([Uint8Array.of(1, 2)])
   })
 
+  it('ends the window on a CREDIT of 4294967295, and sends without one from then on', async () => {
+    const { socket, open } = await mux()
+    const { writable } = await open(3, MuxStreamType.TCP, 1024)
+    const writer = writable.getWriter()
+    const waiting = writer.write(new Uint8Array(4096))
+    await settle()
+    expect(sizes(socket, 3)).toEqual([1024])
+    socket.receive(MuxKind.CREDIT, 3, u32(0xffffffff))
+    await waiting
+    await writer.write(new Uint8Array(2 * 1024 * 1024))
+    expect(total(socket, 3)).toBe(4096 + 2 * 1024 * 1024)
+  })
+
   it('finishes and resets streams both ways', async () => {
     const { socket, open } = await mux()
     const first = await open(3)
