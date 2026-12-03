@@ -387,6 +387,35 @@ mod tests {
             .await
         }
 
+        /// The next frame of any stream, a CREDIT or the control stream's included.
+        async fn raw(&mut self) -> (u8, u32, Vec<u8>) {
+            loop {
+                let Message::Binary(data) = self.ws.next().await.expect("an open WebSocket").unwrap() else {
+                    continue;
+                };
+                let (frame_kind, stream, payload) = mux::decode(&data).expect("a whole frame");
+                return (frame_kind, stream, payload.to_vec());
+            }
+        }
+
+        /// Connects socket 1 to `remote`: the socket, its stream, and the window the stream's OPEN gives the client.
+        async fn tcp_connect(&mut self, remote: SocketAddr) -> (u32, u32, u64) {
+            self.send(ClientPacket::TcpConnect { id: 1, remote }).await;
+            let (mut socket, mut stream, mut window) = (None, None, 0);
+            while socket.is_none() || stream.is_none() {
+                match self.next().await {
+                    Received::Control(RelayPacket::Socket { id: 1, socket: named, .. }) => socket = Some(named),
+                    Received::Frame(kind::OPEN, opened, payload) => {
+                        stream = Some(opened);
+                        window = u64::from(u32::from_be_bytes(payload[1..5].try_into().unwrap()));
+                    }
+                    Received::Frame(kind::DATA, ..) => {}
+                    other => panic!("expected the socket and its stream, got {other:?}"),
+                }
+            }
+            (socket.unwrap(), stream.unwrap(), window)
+        }
+
         /// The bytes of DATA frames on `stream` until there are `bytes` of them.
         async fn data(&mut self, stream: u32, bytes: usize) -> Vec<u8> {
             let mut data = Vec::new();
@@ -514,6 +543,91 @@ mod tests {
         }
         client.frame(kind::FIN, stream, &[]).await;
         assert!(within(destination).await.unwrap() == upload, "the destination got other bytes");
+    }
+
+    // The relay's write to the destination fails while its download waits on a client that sends no CREDIT, so the
+    // relay holds the client's stream until the download ends.
+    #[tokio::test]
+    async fn an_upload_goes_on_after_a_destination_reset_that_the_waiting_download_did_not_see() {
+        // More than the window and what the kernel's buffers toward the destination take in.
+        const UPLOAD: usize = 8 << 20;
+        const FRAME: usize = 16 * 1024;
+        // A destination that sends what its socket takes for 300 ms, reads nothing, then resets.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let remote = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let _ = timeout(Duration::from_millis(300), peer.write_all(&vec![0; 16 << 20])).await;
+            socket2::SockRef::from(&peer).set_linger(Some(Duration::ZERO)).unwrap();
+        });
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+        let (_, stream, mut window) = client.tcp_connect(remote).await;
+
+        // The whole upload goes out within the wait, or the relay resets the stream.
+        within(async {
+            let mut sent = 0;
+            while sent < UPLOAD {
+                if window >= FRAME as u64 {
+                    client.frame(kind::DATA, stream, &[3; FRAME]).await;
+                    (sent, window) = (sent + FRAME, window - FRAME as u64);
+                    continue;
+                }
+                match client.raw().await {
+                    (kind::CREDIT, on, amount) if on == stream => {
+                        window += u64::from(u32::from_be_bytes(amount[..].try_into().unwrap()));
+                    }
+                    (kind::RESET, on, _) if on == stream => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_reset_of_a_socket_whose_destination_stopped_reading_ends_the_client_window() {
+        const FRAME: usize = 16 * 1024;
+        // A destination that takes in little and reads nothing.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let remote = listener.local_addr().unwrap();
+        let _destination = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+        let (socket, stream, mut window) = client.tcp_connect(remote).await;
+
+        // The client keeps to its window until less than a frame is left and no CREDIT came for 100 ms.
+        let mut frames = 0;
+        loop {
+            if window >= FRAME as u64 {
+                assert!(frames < 1024, "16 MiB were credited toward a destination that reads nothing");
+                client.frame(kind::DATA, stream, &[4; FRAME]).await;
+                (frames, window) = (frames + 1, window - FRAME as u64);
+                continue;
+            }
+            match timeout(Duration::from_millis(100), client.raw()).await {
+                Ok((kind::CREDIT, on, amount)) if on == stream => {
+                    window += u64::from(u32::from_be_bytes(amount[..].try_into().unwrap()));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        client.send(ClientPacket::TcpReset { id: 2, socket }).await;
+        within(async {
+            while client.raw().await != (kind::CREDIT, stream, u32::MAX.to_be_bytes().to_vec()) {}
+        })
+        .await;
     }
 
     #[tokio::test]

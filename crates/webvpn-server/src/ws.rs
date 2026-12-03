@@ -63,8 +63,9 @@ const SESSION_INBOUND_BYTES: usize = 64 * 1024 * 1024;
 /// The least backlog a stream holds to be reset for the session's ceiling. Below it the ceiling is held by chunks of
 /// streams already gone and not yet read, and a reset would free nothing.
 const SESSION_VICTIM_FLOOR_BYTES: usize = INBOUND_STREAM_BYTES / 2;
-/// The window a TCP stream's OPEN gives the client toward the relay, in bytes. It stays under the victim floor, so a
-/// client that keeps to it is never reset by the stream bound, the session ceiling's victim rule or the item cap.
+/// The window a TCP stream's OPEN gives the client toward the relay, in bytes: the window a stream has toward the
+/// client too, so an upload has the ceiling a download has. It stays under the victim floor, so a client that keeps to
+/// it is never reset by the stream bound, the session ceiling's victim rule or the item cap.
 const UPLOAD_WINDOW: u32 = 1_048_576;
 // Every chunk counts at least MIN_CHUNK_CHARGE, so this also keeps the window under INBOUND_STREAM_BYTES and
 // INBOUND_STREAM_CAP chunks.
@@ -186,16 +187,13 @@ impl Terminals {
         self.notify.notify_one();
     }
 
-    /// One CREDIT of at most `u32::MAX` bytes; what a stream is owed past that waits for the next.
+    /// One CREDIT. A stream owed `u32::MAX` or more gets `u32::MAX`, which ends its window, and nothing after it: only
+    /// a dropped `MuxRecv` owes that much, and it credits no more.
     fn pop_credit(&self, opened: &HashSet<u32>) -> Option<(u32, u32)> {
         let mut state = self.state.lock().unwrap();
         let id = state.credits.keys().copied().find(|id| opened.contains(id))?;
         let owed = state.credits.remove(&id)?;
-        let amount = owed.min(u64::from(u32::MAX));
-        if owed > amount {
-            state.credits.insert(id, owed - amount);
-        }
-        Some((id, amount as u32))
+        Some((id, owed.min(u64::from(u32::MAX)) as u32))
     }
 
     fn push(&self, id: u32, frame_kind: u8, payload: &'static [u8]) {
@@ -467,7 +465,7 @@ impl Drop for MuxRecv {
         // The reader may have removed it already. Ids are never reused, so this then removes nothing.
         let held = self.registry.lock().is_ok_and(|mut map| map.remove(&self.id).is_some());
         // The entry was there: the client has neither finished nor reset its side, and a write of its may wait on its
-        // window. What it sends from now on is dropped, so the window opens in full.
+        // window. What it sends from now on is dropped, so the CREDIT of u32::MAX ends the window.
         if let (true, Some(terminals)) = (held, &self.credit) {
             terminals.credit(self.id, u64::from(u32::MAX));
         }
@@ -575,8 +573,7 @@ impl WsTransport {
         }
     }
 
-    /// `credited`: the stream's OPEN gives the client [`UPLOAD_WINDOW`], which the relay credits as it reads.
-    fn register_bidi(&self, id: u32, control: bool, credited: bool) -> (MuxSend, MuxRecv) {
+    fn register_bidi(&self, id: u32, control: bool) -> (MuxSend, MuxRecv) {
         let (cap, bytes) = if control {
             (INBOUND_CONTROL_CAP, INBOUND_CONTROL_BYTES)
         } else {
@@ -591,7 +588,7 @@ impl WsTransport {
             inbound: in_rx,
             registry: self.inner.inbound.clone(),
             leftover: InboundChunk::empty(),
-            credit: credited.then(|| self.inner.terminals.clone()),
+            credit: None,
         };
         (send, recv)
     }
@@ -630,15 +627,18 @@ impl Transport for WsTransport {
 
     async fn control_stream(&self) -> Result<(Self::Send, Self::Recv)> {
         // Never opened: the client knows stream 0 as the control stream.
-        Ok(self.register_bidi(CONTROL_STREAM, true, false))
+        Ok(self.register_bidi(CONTROL_STREAM, true))
     }
 
     async fn open_bi(&self) -> Result<(Self::Send, Self::Recv)> {
         let id = self.alloc_id()?;
-        let streams = self.register_bidi(id, false, true);
+        let (send, mut recv) = self.register_bidi(id, false);
         let [a, b, c, d] = UPLOAD_WINDOW.to_be_bytes();
         self.open(id, &[stream_type::TCP, a, b, c, d]).await?;
-        Ok(streams)
+        // Only once the OPEN is queued: a CREDIT waits for its stream's OPEN, so one owed to a stream whose OPEN never
+        // went out would stay owed for the session's life.
+        recv.credit = Some(self.inner.terminals.clone());
+        Ok((send, recv))
     }
 
     async fn open_uni(&self) -> Result<Self::Send> {
@@ -654,7 +654,7 @@ impl Transport for WsTransport {
 
     async fn open_ip_bi(&self) -> Result<(Self::Send, Self::Recv)> {
         let id = self.alloc_id()?;
-        let streams = self.register_bidi(id, false, false);
+        let streams = self.register_bidi(id, false);
         self.open(id, &[stream_type::IP]).await?;
         Ok(streams)
     }
@@ -1763,6 +1763,48 @@ mod tests {
         })
         .await
         .expect("the credit never came");
+    }
+
+    #[tokio::test]
+    async fn a_stream_dropped_with_bytes_queued_and_part_read_ends_its_window_and_credits_nothing_else() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (transport, mut client) = ws_pair().await;
+            let (_send, mut recv) = transport.open_bi().await.unwrap();
+            let id = next_open(&mut client).await;
+            let wait = Duration::from_millis(50);
+
+            send_frame(&mut client, kind::DATA, id, &[1; 1000]).await;
+            send_frame(&mut client, kind::DATA, id, &[2; 1000]).await;
+            recv.read_exact(&mut [0; 600]).await.unwrap();
+            assert_eq!(credits_within(&mut client, wait).await, []);
+            drop(recv);
+            assert_eq!(credits_within(&mut client, wait).await, [(id, u32::MAX)]);
+        })
+        .await
+        .expect("the credit never came");
+    }
+
+    #[test]
+    fn a_credit_of_u32_max_goes_out_alone_and_nothing_follows_it() {
+        let terminals = Terminals::default();
+        let opened = HashSet::from([3u32]);
+        terminals.credit(3, 512);
+        terminals.credit(3, u64::from(u32::MAX));
+        assert_eq!(terminals.pop_credit(&opened), Some((3, u32::MAX)));
+        assert_eq!(terminals.pop_credit(&opened), None);
+    }
+
+    #[tokio::test]
+    async fn a_stream_whose_open_was_never_queued_owes_no_credit() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (transport, client) = ws_pair().await;
+            drop(client);
+            transport.inner.written.cancelled().await;
+            assert!(transport.open_bi().await.is_err());
+            assert!(transport.inner.terminals.state.lock().unwrap().credits.is_empty());
+        })
+        .await
+        .expect("the session never ended");
     }
 
     #[test]

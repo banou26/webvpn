@@ -254,6 +254,9 @@ where
     // the client's stream, held until the download has ended, whose reset must reach the client ahead of the
     // STOP_SENDING that dropping this sends (see SendHalf::abandon)
     let mut finished_upload = None;
+    // Set while the stream is held after a failed write to the peer: what the client still sends on it is read and
+    // dropped, so that the stream's credit goes on and a write of the client's never waits on a peer that is gone.
+    let mut discarding = false;
     while !(down_ended && up_ended) {
         tokio::select! {
             request = requests.recv(), if !requests_closed && pending.is_none() => match request {
@@ -291,8 +294,10 @@ where
             }
             stream = &mut up, if !up_ended => {
                 up_ended = true;
+                discarding = peer_failed.load(Ordering::Relaxed);
                 finished_upload = Some(stream);
             }
+            () = drop_unread(&mut finished_upload), if discarding => discarding = false,
         }
     }
 
@@ -353,6 +358,13 @@ where
         peer_write.forget();
     }
     Ok(())
+}
+
+/// Reads the client's stream to its end, or to an error, and drops what it reads.
+async fn drop_unread<R: AsyncRead + Unpin>(upload: &mut Option<R>) {
+    if let Some(upload) = upload {
+        let _ = tokio::io::copy(upload, &mut tokio::io::sink()).await;
+    }
 }
 
 /// Sets `option` on the connection. A buffer size is cut to [`MAX_CLIENT_SOCKET_BUFFER_BYTES`].
