@@ -4,11 +4,11 @@
 //! framing), so the session and socket code runs unchanged over [`Transport`].
 //!
 //! The reader never pauses, since that would stop the control stream with the rest and can deadlock the session.
-//! Backpressure toward the client comes from stream credit, each socket stream's share of the small bulk lane, the
-//! lane filling and [`MuxSend`] pending. On a TCP socket's stream, the relay's CREDIT holds back what the client sends:
-//! the stream's OPEN gives the client a window, and the relay credits each frame once it has read it. What the client
-//! sends is held within byte bounds per stream and per session, and going over resets one backlogged stream rather
-//! than stalling the session.
+//! Backpressure toward the client comes from stream credit, each socket stream's share of the small bulk lane (in
+//! bytes, see [`MAX_DATA_PAYLOAD`]), the lane filling and [`MuxSend`] pending. On a TCP socket's stream, the relay's
+//! CREDIT holds back what the client sends: the stream's OPEN gives the client a window, and the relay credits each
+//! frame once it has read it. What the client sends is held within byte bounds per stream and per session, and going
+//! over resets one backlogged stream rather than stalling the session.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -37,13 +37,18 @@ use webvpn_proto::mux::{self, kind, stream_type, CONTROL_STREAM};
 use crate::metrics::{Counter, Metrics};
 use crate::transport::{SendHalf, Transport};
 
-/// The most a DATA frame toward the client carries, and the share of the bulk lane a socket's stream may hold: it
-/// queues a frame only while it has fewer payload bytes than this in the lane, and the writer releases the share as it
-/// takes the frame. The rest of a stream's window waits in its peer's socket, ahead of no other stream, so busy streams
-/// take turns one frame each, and a stream that becomes busy waits only behind the frame being written and one frame of
-/// each busy stream. On a link with a 60 ms round trip and 0.1% loss, an echo beside a download took a median of 172
-/// ms with the share against 819 ms without it, and the longest gap among 8 downloads at once was 250 ms against 2414
-/// ms.
+/// The most a DATA frame toward the client carries, and the share of the bulk lane a socket's stream may hold, in
+/// bytes: it queues a frame only while it has fewer payload bytes than this in the lane, and the writer releases the
+/// share as it takes the frame. The rest of a stream's window waits in its peer's socket, ahead of no other stream. A
+/// stream that writes whole frames holds one frame in the lane, so busy streams take turns one frame each. A stream
+/// holds less than twice this there (two frames when a write ends in a short one, or many short frames), so a stream
+/// that becomes busy waits in the mux behind the frame being written, less than 32 KiB of each busy socket stream and
+/// what a tunnel's stream holds in the lane, and on the connection behind what it holds unsent (see websocket.rs).
+///
+/// With the share, 16 KiB frames and the unsent bound together, on a link with a 60 ms round trip and 0.1% loss, an
+/// echo beside a download took a median of 227 ms against 824 ms as released (64 KiB frames, neither share nor bound),
+/// and the longest gap among 8 downloads at once was 220 ms against 2014 ms. A short lane, counted in frames, in place
+/// of the share gave the same echo time but cost a tunnel its queue, since a tunnel's packets are frames too.
 ///
 /// A tunnel's stream is outside the share, and so is the control stream, which has the priority lane. A tunnel's
 /// packets wait in the lane itself, since its sender holds only a short queue ahead of the stream and drops what does
