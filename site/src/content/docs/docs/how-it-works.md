@@ -49,7 +49,7 @@ The relay answers each request under the request's id, with the socket it opened
 
 UDP rides streams rather than WebTransport datagrams because Chromium paces datagrams, and both ends queue them in small buffers that drop on a burst, which a protocol such as uTP reads as congestion.
 
-**Over the WebSocket,** the same streams are frames on the one connection: a one-byte kind, a 4-byte stream id, then the payload. Stream 0 is the control stream, and goes ahead of bulk data. The relay announces each new stream with an `OPEN` frame, and the client grants each stream credit for the bytes it can take, so a slow reader on one stream does not stall the rest. The other way, a TCP socket's `OPEN` gives the client a window, and the relay credits the bytes as it hands them to the peer, so an upload faster than the peer waits for it, as on a direct connection, instead of being reset. A UDP socket there gets a one-way stream from the relay, and the client sends its datagrams in `DATAGRAM` frames.
+**Over the WebSocket,** the same streams are frames on the one connection: a one-byte kind, a 4-byte stream id, then the payload. Stream 0 is the control stream, and goes ahead of bulk data. The relay announces each new stream with an `OPEN` frame, and the client grants each stream credit for the bytes it can take, so a slow reader on one stream does not stall the rest. The other way, a TCP socket's `OPEN` gives the client a window, and the relay credits each frame as it hands the frame's bytes to the peer, so an upload faster than the peer waits for it, as on a direct connection, instead of being reset. A UDP socket there gets a one-way stream from the relay, and the client sends its datagrams in `DATAGRAM` frames.
 
 ## The relay opens the real connections
 
