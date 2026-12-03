@@ -806,17 +806,31 @@ mod tests {
         client.hello().await;
         client.send(ClientPacket::TcpConnect { id: 1, remote }).await;
 
-        // Far more than both socket buffers hold went toward the client. Ahead of a client that reads nothing, the
-        // relay reads one read of the peer, 64 KiB: the stream's share of the bulk lane keeps the rest of its window
-        // in the peer's socket.
-        let enough = || relay.metrics().get(Counter::BytesDown) >= 64 * 1024;
+        // The relay read far more of the peer than both socket buffers hold. Linux keeps them that small, and there,
+        // ahead of a client that reads nothing, the relay reads one read of the peer, 64 KiB: the stream's share of the
+        // bulk lane keeps the rest of its window in the peer's socket.
+        let down = || relay.metrics().get(Counter::BytesDown);
         for _ in 0..100 {
-            if enough() {
+            if down() >= 64 * 1024 {
                 break;
             }
             sleep(Duration::from_millis(20)).await;
         }
-        assert!(enough());
+        assert!(down() >= 64 * 1024);
+        // The read stops short of the stream's window: the stream's share of the lane stays full, so the writer takes
+        // no more of its frames, and waits on the client.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let (mut last, mut still) = (down(), 0);
+            while still < 5 {
+                sleep(Duration::from_millis(20)).await;
+                let now = down();
+                still = if now == last { still + 1 } else { 0 };
+                last = now;
+            }
+            let window = 1 << 20;
+            assert!(last < window, "the relay read {last} bytes of the peer");
+        }
 
         // The close ends the session. Stopping the writer then closes the connection, and the relay resets it at the
         // next byte the client writes, which the write after that meets.
@@ -865,7 +879,8 @@ mod tests {
         let mut client = upgrade(within(socket.connect(address)).await.unwrap()).await;
         client.hello().await;
         client.send(ClientPacket::TcpConnect { id: 1, remote }).await;
-        // Far more than both socket buffers hold went toward the client, so the relay's writer waits on it.
+        // The relay read far more of the peer than both socket buffers hold. Where the kernel keeps them that small, as
+        // Linux does, the relay's writer then waits on the client.
         let enough = || relay.metrics().get(Counter::BytesDown) >= 64 * 1024;
         for _ in 0..100 {
             if enough() {
@@ -904,7 +919,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
-    async fn a_connection_keeps_at_most_the_unsent_bound_in_its_send_buffer() {
+    async fn bound_unsent_sets_the_bound_on_a_connection() {
         use std::os::fd::AsRawFd;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let _client = within(TcpStream::connect(listener.local_addr().unwrap())).await.unwrap();
