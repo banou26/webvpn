@@ -71,3 +71,4 @@ The relay builds, serves and passes its tests on macOS too. A client can see the
 - A TTL of 0 is accepted, where Linux refuses it.
 - `WEBVPN_WATCH_OWN_IPV6` does nothing.
 - IP tunnels are not available, and their settings stop the program at start.
+- Over the WebSocket, connections get neither the 128 KiB bound on what waits unsent nor the 2 MiB receive window, so a large download can hold up the session's other sockets longer than on Linux.

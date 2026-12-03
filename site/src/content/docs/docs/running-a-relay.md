@@ -43,7 +43,7 @@ Both carriers bind `WEBVPN_ADDRESS`, `0.0.0.0` by default. A port set to `0` is 
 
 A WebTransport or HTTP port that cannot be taken stops the program at start. A WebSocket port that cannot be taken is logged as an error, and the relay serves on WebTransport alone.
 
-The relay asks the system for a receive buffer of 8 MiB on its WebTransport socket, where the packets of every client wait until it reads them. Linux gives a program no more than `net.core.rmem_max`, about 208 KiB on many hosts, and a client whose own network stack rides an IP tunnel sends in bursts that such a buffer loses. Where the relay carries IP tunnels, raise it: `sysctl -w net.core.rmem_max=8388608`.
+The relay asks the system for a receive buffer of 8 MiB on its WebTransport socket, where the packets of every client wait until it reads them. Linux gives a program no more than `net.core.rmem_max`, about 208 KiB on many hosts, and a client whose own network stack rides an IP tunnel sends in bursts that such a buffer loses. Where the relay carries IP tunnels, raise it: `sysctl -w net.core.rmem_max=8388608`. On Linux, a connection to the WebSocket port keeps at most 128 KiB unsent and, from 4.18, starts with a receive buffer for a window of 2 MiB. Neither needs a setting: `net.core.rmem_max` does not limit the buffer, and half of the last value of `net.ipv4.tcp_rmem` caps the window.
 
 ## The certificate
 
@@ -354,3 +354,4 @@ On SIGTERM or SIGINT, the relay:
 - A TTL of 0 is accepted. Linux refuses it.
 - `WEBVPN_WATCH_OWN_IPV6` does nothing.
 - [IP tunnels](#ip-tunnels) are not available, and their settings stop the program at start.
+- Over the WebSocket, connections get neither the 128 KiB bound on what waits unsent nor the 2 MiB receive window, so a large download can hold up the session's other sockets longer than on Linux.

@@ -36,6 +36,14 @@ const MAX_REQUEST_HEAD_BYTES: usize = 8 * 1024;
 /// segments starts, so up to about 190 KiB was seen unsent with it at 128 KiB.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const UNSENT_BOUND_BYTES: libc::c_int = 128 * 1024;
+/// The receive window a connection may open to from its start, twice a stream's window toward the relay. Linux
+/// otherwise starts a connection's window at about 64 KiB and opens it only as it measures the reads: an upload held
+/// by a stream's window toward the relay was seen held at 64 to 100 KiB for up to more than 3 s, and on a link with a
+/// 20 ms round trip and no loss it ran under 100 Mbit/s in 6 of 27 runs, and in none of the 27 beside them with this.
+/// In return, a connection may hold up to about twice this of kernel memory from its start, about this of a client's
+/// bytes, where it otherwise reaches that only as its buffer grows.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const RECEIVE_START_BYTES: libc::c_int = 2 * 1024 * 1024;
 
 /// Answers a request that is not a WebSocket upgrade. It is given the request's method and its path without the
 /// query, and returns the JSON body of a `200` answer, or `None` for a `404`. It is called on the async runtime, so
@@ -70,6 +78,10 @@ type Upgraded = WebSocketStream<Prefixed<Either<TlsStream<TcpStream>, TcpStream>
 /// Each connection runs as a task of its own, and:
 /// - is dropped when it is accepted once the relay is stopping, and closed with `RESTARTING` once upgraded when the
 ///   stop comes during its setup;
+/// - starts, on Linux from 4.18 and on Android, with a receive buffer for a 2 MiB window: `serve` raises the receive
+///   buffer of the listener it is given, which each connection it accepts takes, unless the listener has a receive
+///   buffer size of its own (`SO_RCVBUF`), which its connections keep;
+/// - keeps at most 128 KiB unsent, on Linux and Android;
 /// - takes a place among the sessions setting up as it is accepted, before anything is read from it, and is dropped
 ///   when [`Config::max_pending_sessions`](crate::Config::max_pending_sessions) are setting up already, for the
 ///   client to try again later;
@@ -83,6 +95,8 @@ type Upgraded = WebSocketStream<Prefixed<Either<TlsStream<TcpStream>, TcpStream>
 /// `SESSION_LIMIT` and the policy's message, then a WebSocket close with code 4003 (4000 plus `SESSION_LIMIT`) and the
 /// same message. Nothing it logs names a client.
 pub async fn serve<P: Policy>(relay: Relay<P>, listener: TcpListener, options: Options) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    raise_receive_buffer(&listener);
     loop {
         // The accept goes first: a connection the listener holds when the stop comes is taken and dropped below,
         // the same way every time.
@@ -105,7 +119,10 @@ pub async fn serve<P: Policy>(relay: Relay<P>, listener: TcpListener, options: O
         // a small one costs its request another round trip.
         let _ = tcp.set_nodelay(true);
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        bound_unsent(&tcp);
+        {
+            bound_unsent(&tcp);
+            reset_receive_mark(&tcp);
+        }
         // Turned away before a task or a buffer is spent on it; the client's retry recovers.
         let Some(setup) = relay.pending() else {
             continue;
@@ -113,6 +130,58 @@ pub async fn serve<P: Policy>(relay: Relay<P>, listener: TcpListener, options: O
         let tls = options.tls.as_ref().map(|tls| tls.borrow().clone());
         tokio::spawn(connection(relay.clone(), tcp, peer.ip(), tls, options.http.clone(), setup));
     }
+}
+
+/// Raises the receive buffer of the listener, which each connection it accepts takes, to hold
+/// [`RECEIVE_START_BYTES`]. From Linux 4.18, before which nothing is raised, the kernel raises a socket's receive
+/// buffer, and the window it may give, to hold the mark `SO_RCVLOWAT` asks for, at most half of the last value of
+/// `net.ipv4.tcp_rmem`, and keeps it when the mark goes back to 1. Unlike `SO_RCVBUF`, this leaves the kernel's own
+/// growth of the buffer on and is not held by `net.core.rmem_max`. A failure is ignored: the connections then start as
+/// the system's settings make them.
+///
+/// It is raised on the listener and not on each connection: on a connection the kernel sizes the buffer by the memory
+/// its last segment took for each byte, so a client could choose a buffer many times larger with a short or
+/// fragmented first segment. A listener has received nothing, so its buffer is the same for every connection, twice
+/// the mark at the kernel's default ratio. In return, on a kernel where a mark on a listener also sets the window
+/// scale of what it accepts (Linux before 6.18, and stable kernels without the fix it brought), a connection's
+/// receive window stays at most 4 MiB for its life. A listener given with a receive buffer size of its own
+/// (`SO_RCVBUF`) keeps it, and its connections with it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn raise_receive_buffer(listener: &TcpListener) {
+    use std::os::fd::AsRawFd;
+    for mark in [RECEIVE_START_BYTES, 1] {
+        set_receive_mark(listener.as_raw_fd(), mark);
+    }
+}
+
+/// Sets the connection's receive mark back to 1 byte, and logs an error when it does not read back as 1. A
+/// connection made between the two calls of [`raise_receive_buffer`] takes the listener's raised mark, and each of its
+/// reads would wait for that many bytes. From Linux 4.18, setting the mark makes the kernel check readiness again, so
+/// bytes that came at the raised mark still wake the reader.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn reset_receive_mark(tcp: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let fd = tcp.as_raw_fd();
+    set_receive_mark(fd, 1);
+    let (mut mark, mut size): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+    // SAFETY: `fd` is an open socket, and `mark` is a c_int of `size` bytes that outlives the call.
+    let read = unsafe {
+        libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVLOWAT, (&raw mut mark).cast(), &mut size)
+    };
+    if read != 0 || mark != 1 {
+        tracing::error!(
+            "a WebSocket connection's receive mark (SO_RCVLOWAT) is not back at 1 byte, so each of its reads may wait \
+             for {RECEIVE_START_BYTES} bytes and its session stall"
+        );
+    }
+}
+
+/// Sets the receive mark (`SO_RCVLOWAT`) of the socket `fd`. A failure is ignored.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_receive_mark(fd: std::os::fd::RawFd, mark: libc::c_int) {
+    let size = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is an open socket, and `mark` is a c_int of `size` bytes that outlives the call.
+    unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVLOWAT, (&raw const mark).cast(), size) };
 }
 
 /// Sets [`UNSENT_BOUND_BYTES`] on the connection. A failure is ignored, as `set_nodelay`'s is: the session runs
@@ -930,6 +999,103 @@ mod tests {
         // SAFETY: `tcp` is an open socket, and `value` is a c_int of `size` bytes that outlives the call.
         let read = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, option, (&raw mut value).cast(), &mut size) };
         assert_eq!((read, value), (0, UNSENT_BOUND_BYTES));
+    }
+
+    /// A `SOL_SOCKET` option of the connection.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn socket_option(tcp: &TcpStream, option: libc::c_int) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+        let (mut value, mut size): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+        // SAFETY: `tcp` is an open socket, and `value` is a c_int of `size` bytes that outlives the call.
+        let read = unsafe {
+            libc::getsockopt(tcp.as_raw_fd(), libc::SOL_SOCKET, option, (&raw mut value).cast(), &mut size)
+        };
+        assert_eq!(read, 0);
+        value
+    }
+
+    /// A connection accepted from `listener`, and its client.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn accept_one(listener: &TcpListener) -> (TcpStream, TcpStream) {
+        let client = within(TcpStream::connect(listener.local_addr().unwrap())).await.unwrap();
+        let (tcp, _) = within(listener.accept()).await.unwrap();
+        (tcp, client)
+    }
+
+    /// Waits until `bytes` wait in the connection's receive queue.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn until_queued(tcp: &TcpStream, bytes: libc::c_int) {
+        use std::os::fd::AsRawFd;
+        within(async {
+            loop {
+                let mut queued: libc::c_int = 0;
+                // SAFETY: `tcp` is an open socket, and `queued` is the c_int FIONREAD writes, which outlives the call.
+                assert_eq!(unsafe { libc::ioctl(tcp.as_raw_fd(), libc::FIONREAD, &raw mut queued) }, 0);
+                if queued == bytes {
+                    return;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_connection_from_a_raised_listener_has_a_larger_receive_buffer_and_a_mark_of_1() {
+        let raised = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        raise_receive_buffer(&raised);
+        let ((tcp, _client), (other, _other_client)) = (accept_one(&raised).await, accept_one(&plain).await);
+        reset_receive_mark(&tcp);
+        let (buffer, default) = (socket_option(&tcp, libc::SO_RCVBUF), socket_option(&other, libc::SO_RCVBUF));
+        println!("a connection's receive buffer: {buffer} bytes from a raised listener, {default} from a plain one");
+        assert_eq!(socket_option(&tcp, libc::SO_RCVLOWAT), 1);
+        // Nothing is raised where a connection already starts with the buffer the raise asks for, or where half of the
+        // last value of tcp_rmem caps the raise at what a connection starts with. Without that file, no cap is known.
+        let last = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_rmem").ok();
+        let last = last.and_then(|values| values.split_whitespace().last()?.parse::<libc::c_int>().ok());
+        let target = 2 * last.map_or(RECEIVE_START_BYTES, |last| RECEIVE_START_BYTES.min(last / 2));
+        assert!(buffer > default || default >= target);
+    }
+
+    // The buffer is the listener's, the same for every connection whatever its client sends first. Raised on the
+    // connection itself, the kernel sizes it by the memory the last segment took for each byte, and a short first
+    // segment gives a larger one.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_raised_listener_gives_each_connection_the_same_receive_buffer_whatever_its_client_sent_first() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        raise_receive_buffer(&listener);
+        let (silent, _silent_client) = accept_one(&listener).await;
+        let (spoken, mut client) = accept_one(&listener).await;
+        within(client.write_all(&[7; 600])).await.unwrap();
+        until_queued(&spoken, 600).await;
+        reset_receive_mark(&silent);
+        reset_receive_mark(&spoken);
+        let (nothing, short) = (socket_option(&silent, libc::SO_RCVBUF), socket_option(&spoken, libc::SO_RCVBUF));
+        println!("a connection's receive buffer: {nothing} bytes when its client sent nothing, {short} after 600");
+        assert_eq!(nothing, short);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn reset_receive_mark_wakes_the_reader_for_bytes_that_came_at_the_raised_mark() {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // The listener as it stands between the two calls of raise_receive_buffer: what it accepts takes the mark.
+        set_receive_mark(listener.as_raw_fd(), RECEIVE_START_BYTES);
+        let (mut tcp, mut client) = accept_one(&listener).await;
+        // Tokio takes an accepted connection as readable until a read finds nothing.
+        assert_eq!(tcp.try_read(&mut [0; 1]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        within(client.write_all(b"bytes")).await.unwrap();
+        until_queued(&tcp, 5).await;
+        // Queued under the raised mark, they leave the connection unreadable.
+        assert!(timeout(Duration::from_millis(50), tcp.readable()).await.is_err());
+        reset_receive_mark(&tcp);
+        let mut read = [0; 5];
+        timeout(Duration::from_secs(1), tcp.read_exact(&mut read)).await.expect("read within a second").unwrap();
+        assert_eq!(&read, b"bytes");
     }
 
     #[test]
