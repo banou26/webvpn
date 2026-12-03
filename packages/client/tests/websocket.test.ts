@@ -308,15 +308,16 @@ describe('the WebSocket mux', () => {
     vi.useFakeTimers()
     const socket = new FakeSocket()
     const writer = (await tcpOver(socket, 0)).writable.getWriter()
-    const written = writer.write(Uint8Array.of(1)).catch((error: unknown) => error)
+    let written: unknown
+    void writer.write(Uint8Array.of(1)).catch((error: unknown) => { written = error })
     await settle()
-    const aborted = writer.abort(new Error('stop'))
+    const reason = new Error('stop')
+    let aborted = false
+    void writer.abort(reason).then(() => { aborted = true })
     await settle()
     expect(socket.frames(MuxKind.RESET, 7)).toHaveLength(1)
-    // a failed write waits a second for the download to tell whether the peer reset
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(await written).toBeInstanceOf(Error)
-    await aborted
+    expect(written).toBe(reason)
+    expect(aborted).toBe(true)
     expect(socket.frames(MuxKind.DATA, 7)).toEqual([])
   })
 

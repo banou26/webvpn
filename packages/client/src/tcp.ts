@@ -96,7 +96,10 @@ export const tcpSocket = (
   }
 
   const writer = upload!.getWriter()
+  let signal: AbortSignal | undefined
   const failed = async (error: unknown): Promise<never> => {
+    // an abort fails with the caller's reason at once: the wait below only tells a peer's reset from other failures
+    if (signal?.aborted) throw signal.reason
     let timer: ReturnType<typeof setTimeout> | undefined
     const end = await Promise.race([downloadEnd, new Promise((resolve) => { timer = setTimeout(resolve, PEER_RESET_WAIT_MS) })])
     clearTimeout(timer)
@@ -105,8 +108,8 @@ export const tcpSocket = (
   const writable = new WritableStream<Uint8Array>({
     // passed on at once: the sink's abort runs only once the write in flight settled, which may wait for credit
     start: (controller) => {
-      const { signal } = controller
-      signal?.addEventListener('abort', () => writer.abort(signal.reason).catch(noop), { once: true })
+      signal = controller.signal
+      signal?.addEventListener('abort', () => writer.abort(signal!.reason).catch(noop), { once: true })
     },
     write: (chunk) => writer.write(chunk).catch(failed),
     close: () => writer.close().catch(failed),
