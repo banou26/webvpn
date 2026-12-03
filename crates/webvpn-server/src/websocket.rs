@@ -785,8 +785,10 @@ mod tests {
         client.hello().await;
         client.send(ClientPacket::TcpConnect { id: 1, remote }).await;
 
-        // Far more than both socket buffers hold went toward the client.
-        let enough = || relay.metrics().get(Counter::BytesDown) >= 256 * 1024;
+        // Far more than both socket buffers hold went toward the client. Ahead of a client that reads nothing, the
+        // relay reads one read of the peer, 64 KiB: the stream's share of the bulk lane keeps the rest of its window
+        // in the peer's socket.
+        let enough = || relay.metrics().get(Counter::BytesDown) >= 64 * 1024;
         for _ in 0..100 {
             if enough() {
                 break;
@@ -843,7 +845,7 @@ mod tests {
         client.hello().await;
         client.send(ClientPacket::TcpConnect { id: 1, remote }).await;
         // Far more than both socket buffers hold went toward the client, so the relay's writer waits on it.
-        let enough = || relay.metrics().get(Counter::BytesDown) >= 256 * 1024;
+        let enough = || relay.metrics().get(Counter::BytesDown) >= 64 * 1024;
         for _ in 0..100 {
             if enough() {
                 break;
