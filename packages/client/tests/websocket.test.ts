@@ -42,8 +42,30 @@ const sizes = (socket: FakeSocket, stream: number) => socket.frames(MuxKind.DATA
 
 const total = (socket: FakeSocket, stream: number) => sizes(socket, stream).reduce((sum, size) => sum + size, 0)
 
+// a TCP socket of a session over `socket`, on stream 7, whose OPEN gives `window`
+const tcpOver = async (socket: FakeSocket, window: number) => {
+  const opening = openSession(await webSocketCarrier(socket as unknown as WebSocket))
+  socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket(hello(0, 'relay')))
+  const session = await opening
+  const remote = { ip: Uint8Array.of(203, 0, 113, 9), port: 80 }
+  const connecting = session.tcpConnect(remote)
+  await settle()
+  const asked = socket.frames(MuxKind.DATA, CONTROL_STREAM).at(-1)!
+  const { id } = decodeClientPacket(asked.payload)!.packet as { id: number }
+  socket.receive(MuxKind.OPEN, 7, concat(Uint8Array.of(MuxStreamType.TCP), u32(window)))
+  socket.receive(MuxKind.DATA, 7, u32(7))
+  const local = { ip: Uint8Array.of(198, 18, 0, 1), port: 4000 }
+  socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket({ type: 'socket', id, socket: 7, local, remote }))
+  return connecting
+}
+
+// an engine whose writable's controller has no signal, as Safari before 16.4 and Chrome before 98
+const withoutControllerSignal = () =>
+  vi.spyOn(WritableStreamDefaultController.prototype, 'signal', 'get').mockReturnValue(undefined as never)
+
 afterEach(() => {
   vi.useRealTimers()
+  vi.restoreAllMocks()
 })
 
 describe('the WebSocket mux', () => {
@@ -254,22 +276,38 @@ describe('the WebSocket mux', () => {
     expect(socket.frames(MuxKind.DATA, 3)).toEqual([])
   })
 
+  it('runs a stream where the engine gives the writable\'s controller no signal', async () => {
+    withoutControllerSignal()
+    const { socket, open } = await mux()
+    const { writable } = await open(3, MuxStreamType.TCP, 1024)
+    const writer = writable.getWriter()
+    await writer.write(Uint8Array.of(1))
+    expect(sizes(socket, 3)).toEqual([1])
+    socket.receive(MuxKind.RESET, 3)
+    await expect(writer.close()).rejects.toThrow()
+    await expect(writer.closed).rejects.toThrow('the relay reset the stream')
+    expect(socket.frames(MuxKind.FIN, 3)).toEqual([])
+  })
+
+  it('runs a TCP socket where the engine gives the writable\'s controller no signal', async () => {
+    vi.useFakeTimers()
+    withoutControllerSignal()
+    const socket = new FakeSocket()
+    const writer = (await tcpOver(socket, 1024)).writable.getWriter()
+    await writer.write(Uint8Array.of(1))
+    expect(sizes(socket, 7)).toEqual([1])
+    socket.receive(MuxKind.RESET, 7)
+    const closed = writer.close().catch((error: unknown) => error)
+    // a failed close waits a second for the download to tell whether the peer reset
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(await closed).toBeInstanceOf(Error)
+    expect(socket.frames(MuxKind.FIN, 7)).toEqual([])
+  })
+
   it('resets a TCP socket\'s stream at once when its writable is aborted while a write waits for credit', async () => {
     vi.useFakeTimers()
     const socket = new FakeSocket()
-    const opening = openSession(await webSocketCarrier(socket as unknown as WebSocket))
-    socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket(hello(0, 'relay')))
-    const session = await opening
-    const remote = { ip: Uint8Array.of(203, 0, 113, 9), port: 80 }
-    const connecting = session.tcpConnect(remote)
-    await settle()
-    const asked = socket.frames(MuxKind.DATA, CONTROL_STREAM).at(-1)!
-    const { id } = decodeClientPacket(asked.payload)!.packet as { id: number }
-    socket.receive(MuxKind.OPEN, 7, concat(Uint8Array.of(MuxStreamType.TCP), u32(0)))
-    socket.receive(MuxKind.DATA, 7, u32(7))
-    const local = { ip: Uint8Array.of(198, 18, 0, 1), port: 4000 }
-    socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket({ type: 'socket', id, socket: 7, local, remote }))
-    const writer = (await connecting).writable.getWriter()
+    const writer = (await tcpOver(socket, 0)).writable.getWriter()
     const written = writer.write(Uint8Array.of(1)).catch((error: unknown) => error)
     await settle()
     const aborted = writer.abort(new Error('stop'))

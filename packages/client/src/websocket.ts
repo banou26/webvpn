@@ -121,7 +121,7 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
     for (const waiting of stream.sends.splice(0)) waiting.reject(failure)
     try {
       // an abort errors the writable itself, and an error here would reject the abort
-      if (!stream.writable?.signal.aborted) stream.writable?.error(failure)
+      if (!stream.writable?.signal?.aborted) stream.writable?.error(failure)
     } catch {}
     stream.wake?.()
     if (tellRelay) send(MuxKind.RESET, stream.id)
@@ -151,7 +151,7 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
       start: (controller) => {
         stream.writable = controller
         // the sink's abort runs only once the write in flight settled, and that write may wait for credit
-        controller.signal.addEventListener('abort', abort, { once: true })
+        controller.signal?.addEventListener('abort', abort, { once: true })
       },
       write: (chunk) => write(stream, chunk),
       close: () => {

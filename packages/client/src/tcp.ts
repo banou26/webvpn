@@ -17,9 +17,10 @@ const PEER_RESET_WAIT_MS = 1000
  * `writable` carries bytes to the peer, and closing it is a half close: the peer reads its end, and `readable` stays
  * open. Aborting it resets this side of the socket's stream, which the relay also takes as a half close, so the peer
  * reads a clean end and never gets what the abort dropped; over the WebSocket mux it ends `readable` too. A `pipeTo`
- * whose signal aborts still waits for its write in flight, as the Streams standard asks, which over the WebSocket mux
- * may wait for the relay's credit: `reset` ends it at once. `reset` is the way to reset the connection. After `close`
- * or `reset`, `readable` ends without an error, and what the relay still sends is dropped.
+ * whose signal aborts still waits for its write in flight, as the Streams standard asks, and so does an abort where the
+ * engine gives the controller no signal; over the WebSocket mux that write may wait for the relay's credit: `reset`
+ * ends it at once. `reset` is the way to reset the connection. After `close` or `reset`, `readable` ends without an
+ * error, and what the relay still sends is dropped.
  */
 export type TcpSocket = {
   /** The socket's id in its session. */
@@ -105,7 +106,7 @@ export const tcpSocket = (
     // passed on at once: the sink's abort runs only once the write in flight settled, which may wait for credit
     start: (controller) => {
       const { signal } = controller
-      signal.addEventListener('abort', () => writer.abort(signal.reason).catch(noop), { once: true })
+      signal?.addEventListener('abort', () => writer.abort(signal.reason).catch(noop), { once: true })
     },
     write: (chunk) => writer.write(chunk).catch(failed),
     close: () => writer.close().catch(failed),
