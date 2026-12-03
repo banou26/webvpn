@@ -69,6 +69,9 @@ const UPLOAD_WINDOW: u32 = 1_048_576;
 // Every chunk counts at least MIN_CHUNK_CHARGE, so this also keeps the window under INBOUND_STREAM_BYTES and
 // INBOUND_STREAM_CAP chunks.
 const _: () = assert!((UPLOAD_WINDOW as usize) < SESSION_VICTIM_FLOOR_BYTES);
+// The relay credits a chunk's stream charge, so the charge's floor is the wire's count of a short frame.
+const _: () = assert!(MIN_CHUNK_CHARGE == mux::MIN_DATA_COUNT as usize);
+const _: () = assert!(UPLOAD_WINDOW >= mux::MIN_DATA_COUNT);
 /// The control stream is a byte stream and must never lose bytes, so going over here means the control plane is stuck
 /// and the session ends. Its own byte pool keeps socket-stream backlog from failing a control enqueue.
 const INBOUND_CONTROL_CAP: usize = 4096;

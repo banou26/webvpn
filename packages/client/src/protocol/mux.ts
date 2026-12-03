@@ -1,6 +1,9 @@
 /** The control stream of the WebSocket mux. It is never opened and never credited. */
 export const CONTROL_STREAM = 0
 
+/** The least a `DATA` frame counts against a window toward the relay, and the least window an `OPEN` gives. */
+export const MIN_DATA_COUNT = 512
+
 const HEADER_BYTES = 5
 const EMPTY = new Uint8Array(0)
 
@@ -19,7 +22,7 @@ export const MuxKind = {
   /** Client only: one `UdpPacket`, on stream 0. */
   DATAGRAM: 4,
   /**
-   * Both ways: a `u32` of further bytes the other side may send on the stream. The relay sends it only on a stream
+   * Both ways: a `u32`, how much more the other side may send on the stream. The relay sends it only on a stream
    * whose `OPEN` gave a window.
    */
   CREDIT: 5,

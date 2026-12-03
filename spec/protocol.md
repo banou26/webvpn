@@ -397,27 +397,31 @@ For a client without WebTransport, one WebSocket carries the same streams. Every
 | 2 | `FIN` | both | nothing; this side of the stream is finished |
 | 3 | `RESET` | both | nothing, or a `u32` code as a stream reset carries it |
 | 4 | `DATAGRAM` | client | one `UdpPacket` |
-| 5 | `CREDIT` | both | `u32`: more `DATA` bytes the other side may send on this stream |
+| 5 | `CREDIT` | both | `u32`: how much more the other side may send on this stream |
 
 - Stream 0 is the control stream. It is never opened, never credited, and its frames go ahead of other streams'.
 - Every other stream starts with a window of 1048576 bytes toward the client. The relay sends no `DATA` byte past the
   window, and each `CREDIT` from the client adds to it. A client credits the bytes it has taken off a stream, so a
   slow reader on one stream holds back that stream only.
-- A relay may give the client a window toward the relay in a stream's `OPEN`. The client then sends no `DATA` byte
-  past it, and each `CREDIT` from the relay adds to it. A `DATA` frame that carries bytes counts as its length, or as
-  512 bytes when it is shorter. The relay credits what a frame counted once it has taken the frame's bytes off the
-  stream, so a slow peer holds back that stream only. A relay that stops reading a stream whose client has not
-  finished it credits 4294967295 bytes and drops what follows.
-- On a stream whose `OPEN` gives no window, the client has no window toward the relay and ignores a `CREDIT`. A relay
-  may reset a stream whose client sent past its window, or, on a stream without one, sent more than the relay holds
-  for it.
-- A client reads the fields of `OPEN` it knows and ignores the bytes after them.
+- A relay may give the client a window toward the relay in a stream's `OPEN`, of at least 512 bytes. A `DATA` frame
+  counts against it as the bytes it carries, or as 512 when it carries fewer. The client sends a `DATA` frame only
+  when its count fits in what is left of the window, and the window then drops by that count. The relay credits what
+  a frame counted once it has taken the frame's bytes off the stream, so a slow peer holds back that stream only.
+- A relay that stops reading a stream whose client has not finished it sends a `CREDIT` of 4294967295. That value
+  adds nothing: it ends the window, and the client sends on that stream without one from then on. The relay drops
+  what follows and credits that stream no more.
+- On a stream whose `OPEN` gives no window, the client has no window toward the relay and ignores a `CREDIT`. An
+  `OPEN` whose payload ends inside the window's four bytes gives none. A relay may reset a stream whose client sent
+  past its window, or, on a stream without one, sent more than the relay holds for it.
+- A client reads the fields of `OPEN` it knows and ignores the bytes after them. A `CREDIT` whose payload is not four
+  bytes is ignored.
 - Every other stream starts as its WebTransport twin does, with the socket id.
 - A client's `RESET` ends both sides of the stream.
 - A UDP socket has one stream toward the client, and its datagrams toward the relay travel as `DATAGRAM` frames. A
   `DATAGRAM` frame's stream is 0.
 - An IP tunnel's stream carries packets both ways, and has no half close: the client's `FIN` ends the tunnel.
-- A receiver ignores a message shorter than five bytes and a kind it does not know.
+- A receiver ignores a message shorter than five bytes, a kind it does not know, and a frame for a stream it does not
+  hold: frames cross a stream's end in both directions.
 
 ## Limits
 

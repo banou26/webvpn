@@ -1,12 +1,19 @@
 import type { Carrier, CloseInfo, Duplex } from './context'
 
 import { closeError, readU32, u32, WebVpnError, within } from './context'
-import { CloseCode, CONTROL_STREAM, decodeMuxFrame, encodeMuxFrame, ErrorCode, MuxKind, MuxStreamType } from './protocol'
+import {
+  CloseCode,
+  CONTROL_STREAM,
+  decodeMuxFrame,
+  encodeMuxFrame,
+  ErrorCode,
+  MIN_DATA_COUNT,
+  MuxKind,
+  MuxStreamType,
+} from './protocol'
 
 const OPEN_TIMEOUT_MS = 6000
 const MAX_DATA_BYTES = 256 * 1024
-// the relay counts each DATA frame as at least this against a stream's window toward it
-const MIN_DATA_CHARGE = 512
 // what the WebSocket may hold unsent before bulk data waits here instead; a control frame still queues behind it
 const SOCKET_BUFFER_TARGET = 1024 * 1024
 // a datagram is dropped rather than queued past this
@@ -69,11 +76,11 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
     while (ready.length && socket.readyState === OPEN && socket.bufferedAmount < SOCKET_BUFFER_TARGET) {
       const stream = ready.shift()!
       const room = stream.window ?? Infinity
-      if (room < MIN_DATA_CHARGE) continue
+      if (room < MIN_DATA_COUNT) continue
       const head = stream.sends[0]!
       const end = Math.min(head.at + MAX_DATA_BYTES, head.at + room, head.chunk.byteLength)
       send(MuxKind.DATA, stream.id, head.chunk.subarray(head.at, end))
-      if (stream.window !== undefined) stream.window -= Math.max(end - head.at, MIN_DATA_CHARGE)
+      if (stream.window !== undefined) stream.window -= Math.max(end - head.at, MIN_DATA_COUNT)
       head.at = end
       moved = true
       if (end === head.chunk.byteLength) {
