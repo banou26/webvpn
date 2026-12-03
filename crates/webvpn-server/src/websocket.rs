@@ -30,6 +30,12 @@ use crate::ws;
 
 /// The most the listener reads of a request head, from the request line to the blank line that ends it.
 const MAX_REQUEST_HEAD_BYTES: usize = 8 * 1024;
+/// The most a connection holds in its kernel send buffer unsent (`TCP_NOTSENT_LOWAT`). Linux otherwise lets a fast
+/// download queue megabytes there, ahead of every frame that follows, a control frame or another stream's included.
+/// Bounded, the rest waits in the mux, where the streams take turns. Linux checks the bound when a new burst of
+/// segments starts, so up to about 190 KiB was seen unsent with it at 128 KiB.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const UNSENT_BOUND_BYTES: libc::c_int = 128 * 1024;
 
 /// Answers a request that is not a WebSocket upgrade. It is given the request's method and its path without the
 /// query, and returns the JSON body of a `200` answer, or `None` for a `404`. It is called on the async runtime, so
@@ -98,6 +104,8 @@ pub async fn serve<P: Policy>(relay: Relay<P>, listener: TcpListener, options: O
         // A mux frame is written whole and sent at once. Held back until the client acknowledges the frame before it,
         // a small one costs its request another round trip.
         let _ = tcp.set_nodelay(true);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        bound_unsent(&tcp);
         // Turned away before a task or a buffer is spent on it; the client's retry recovers.
         let Some(setup) = relay.pending() else {
             continue;
@@ -105,6 +113,19 @@ pub async fn serve<P: Policy>(relay: Relay<P>, listener: TcpListener, options: O
         let tls = options.tls.as_ref().map(|tls| tls.borrow().clone());
         tokio::spawn(connection(relay.clone(), tcp, peer.ip(), tls, options.http.clone(), setup));
     }
+}
+
+/// Sets [`UNSENT_BOUND_BYTES`] on the connection. A failure is ignored, as `set_nodelay`'s is: the session runs
+/// without the bound.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bound_unsent(tcp: &TcpStream) {
+    use std::os::fd::AsRawFd;
+    let value = UNSENT_BOUND_BYTES;
+    let size = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `tcp` is an open socket, and `value` is a c_int of `size` bytes that outlives the call.
+    unsafe {
+        libc::setsockopt(tcp.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, (&raw const value).cast(), size)
+    };
 }
 
 async fn connection<P: Policy>(
@@ -879,6 +900,21 @@ mod tests {
         within(runtime.spawn(async move { relay.stop(Duration::ZERO).await })).await.unwrap();
         runtime.shutdown_background();
         assert_eq!(within(reading).await.unwrap(), (Some(close::RESTARTING), Some(4004)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn a_connection_keeps_at_most_the_unsent_bound_in_its_send_buffer() {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = within(TcpStream::connect(listener.local_addr().unwrap())).await.unwrap();
+        let (tcp, _) = within(listener.accept()).await.unwrap();
+        bound_unsent(&tcp);
+        let (mut value, mut size): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+        let (fd, option) = (tcp.as_raw_fd(), libc::TCP_NOTSENT_LOWAT);
+        // SAFETY: `tcp` is an open socket, and `value` is a c_int of `size` bytes that outlives the call.
+        let read = unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, option, (&raw mut value).cast(), &mut size) };
+        assert_eq!((read, value), (0, UNSENT_BOUND_BYTES));
     }
 
     #[test]
