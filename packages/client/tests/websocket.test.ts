@@ -202,6 +202,47 @@ describe('the WebSocket mux', () => {
     expect(total(socket, 3)).toBe(4096 + 2 * 1024 * 1024)
   })
 
+  it('resets a stream at once when its writable is aborted while a write waits for credit', async () => {
+    const { socket, open } = await mux()
+    const { writable } = await open(3, MuxStreamType.TCP, 0)
+    const writer = writable.getWriter()
+    const written = writer.write(Uint8Array.of(1))
+    await settle()
+    const aborted = writer.abort(new Error('stop'))
+    await expect(written).rejects.toThrow('the stream was aborted')
+    await aborted
+    expect(socket.frames(MuxKind.RESET, 3)).toHaveLength(1)
+    expect(socket.frames(MuxKind.DATA, 3)).toEqual([])
+  })
+
+  it('resets a TCP socket\'s stream at once when its writable is aborted while a write waits for credit', async () => {
+    vi.useFakeTimers()
+    const socket = new FakeSocket()
+    const opening = openSession(await webSocketCarrier(socket as unknown as WebSocket))
+    socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket(hello(0, 'relay')))
+    const session = await opening
+    const remote = { ip: Uint8Array.of(203, 0, 113, 9), port: 80 }
+    const connecting = session.tcpConnect(remote)
+    await settle()
+    const asked = socket.frames(MuxKind.DATA, CONTROL_STREAM).at(-1)!
+    const { id } = decodeClientPacket(asked.payload)!.packet as { id: number }
+    socket.receive(MuxKind.OPEN, 7, concat(Uint8Array.of(MuxStreamType.TCP), u32(0)))
+    socket.receive(MuxKind.DATA, 7, u32(7))
+    const local = { ip: Uint8Array.of(198, 18, 0, 1), port: 4000 }
+    socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket({ type: 'socket', id, socket: 7, local, remote }))
+    const writer = (await connecting).writable.getWriter()
+    const written = writer.write(Uint8Array.of(1)).catch((error: unknown) => error)
+    await settle()
+    const aborted = writer.abort(new Error('stop'))
+    await settle()
+    expect(socket.frames(MuxKind.RESET, 7)).toHaveLength(1)
+    // a failed write waits a second for the download to tell whether the peer reset
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(await written).toBeInstanceOf(Error)
+    await aborted
+    expect(socket.frames(MuxKind.DATA, 7)).toEqual([])
+  })
+
   it('finishes and resets streams both ways', async () => {
     const { socket, open } = await mux()
     const first = await open(3)

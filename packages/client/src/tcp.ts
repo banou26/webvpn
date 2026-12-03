@@ -1,7 +1,7 @@
 import type { Context, SocketStream } from './context'
 import type { Address, TcpOption } from './protocol'
 
-import { EMPTY, ok, streamErrorCode, WebVpnError } from './context'
+import { EMPTY, noop, ok, streamErrorCode, WebVpnError } from './context'
 import { ErrorCode, ResetCode } from './protocol'
 
 // Firefox 151 fails a stream's upload as the relay resets its download, and that error came up to 20 ms ahead of the
@@ -16,9 +16,10 @@ const PEER_RESET_WAIT_MS = 1000
  * `CONNECTION_RESET` when the peer reset the connection, and with the session's error when the session ended first.
  * `writable` carries bytes to the peer, and closing it is a half close: the peer reads its end, and `readable` stays
  * open. Aborting it resets this side of the socket's stream, which the relay also takes as a half close, so the peer
- * reads a clean end and never gets what the abort dropped; over the WebSocket mux it ends `readable` too. `reset` is
- * the way to reset the connection. After `close` or `reset`, `readable` ends without an error, and what the relay
- * still sends is dropped.
+ * reads a clean end and never gets what the abort dropped; over the WebSocket mux it ends `readable` too. A `pipeTo`
+ * whose signal aborts still waits for its write in flight, as the Streams standard asks, which over the WebSocket mux
+ * may wait for the relay's credit: `reset` ends it at once. `reset` is the way to reset the connection. After `close`
+ * or `reset`, `readable` ends without an error, and what the relay still sends is dropped.
  */
 export type TcpSocket = {
   /** The socket's id in its session. */
@@ -101,6 +102,11 @@ export const tcpSocket = (
     throw streamErrorCode(end) === ResetCode.PEER_RESET ? peerReset() : error
   }
   const writable = new WritableStream<Uint8Array>({
+    // passed on at once: the sink's abort runs only once the write in flight settled, which may wait for credit
+    start: (controller) => {
+      const { signal } = controller
+      signal.addEventListener('abort', () => writer.abort(signal.reason).catch(noop), { once: true })
+    },
     write: (chunk) => writer.write(chunk).catch(failed),
     close: () => writer.close().catch(failed),
     abort: (reason) => writer.abort(reason),
