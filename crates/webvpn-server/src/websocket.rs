@@ -349,6 +349,8 @@ mod tests {
     use super::*;
     use crate::packet::tests::{ports, ports_back, v4, CLIENT_V4, CLIENT_V6};
     use crate::relay::STOPPING;
+    use crate::tcp::tests::{answer, answers_then_resets};
+    use crate::tcp::{PEER_RESET_DISCARD_BYTES, PEER_RESET_GRACE};
     use crate::testing::{TestForwarder, WAIT};
     use crate::{Basic, Config, Counter};
 
@@ -492,10 +494,11 @@ mod tests {
             }
         }
 
-        /// Connects socket 1 to `remote`: the socket, its stream, and the window the stream's OPEN gives the client.
-        async fn tcp_connect(&mut self, remote: SocketAddr) -> (u32, u32, u64) {
+        /// Connects socket 1 to `remote`: the socket, its stream, the window the stream's OPEN gives the client, and
+        /// the bytes of the stream's DATA that came meanwhile.
+        async fn tcp_connect(&mut self, remote: SocketAddr) -> (u32, u32, u64, Vec<u8>) {
             self.send(ClientPacket::TcpConnect { id: 1, remote }).await;
-            let (mut socket, mut stream, mut window) = (None, None, 0);
+            let (mut socket, mut stream, mut window, mut data) = (None, None, 0, Vec::new());
             while socket.is_none() || stream.is_none() {
                 match self.next().await {
                     Received::Control(RelayPacket::Socket { id: 1, socket: named, .. }) => socket = Some(named),
@@ -503,11 +506,12 @@ mod tests {
                         stream = Some(opened);
                         window = u64::from(u32::from_be_bytes(payload[1..5].try_into().unwrap()));
                     }
+                    Received::Frame(kind::DATA, on, payload) if Some(on) == stream => data.extend(payload),
                     Received::Frame(kind::DATA, ..) => {}
                     other => panic!("expected the socket and its stream, got {other:?}"),
                 }
             }
-            (socket.unwrap(), stream.unwrap(), window)
+            (socket.unwrap(), stream.unwrap(), window, data)
         }
 
         /// The bytes of DATA frames on `stream` until there are `bytes` of them.
@@ -639,49 +643,167 @@ mod tests {
         assert!(within(destination).await.unwrap() == upload, "the destination got other bytes");
     }
 
+    /// The window of a stream toward the client.
+    const STREAM_WINDOW: usize = 1 << 20;
+
+    /// What a destination that resets under an upload sends ahead of its reset: more than the stream's window and one
+    /// read of the relay take, so the download waits on the client with the rest, and the reset, still to read.
+    const ANSWER: usize = STREAM_WINDOW + 96 * 1024;
+
+    /// What a CREDIT frame's payload adds to a window.
+    fn credit(payload: &[u8]) -> u64 {
+        u64::from(u32::from_be_bytes(payload.try_into().unwrap()))
+    }
+
     // The relay's write to the destination fails while its download waits on a client that sends no CREDIT, so the
-    // relay holds the client's stream until the download ends.
+    // relay holds the client's stream until the download ends, and reads and drops an upload under its limit.
     #[tokio::test]
     async fn an_upload_goes_on_after_a_destination_reset_that_the_waiting_download_did_not_see() {
-        // More than the window and what the kernel's buffers toward the destination take in.
-        const UPLOAD: usize = 8 << 20;
+        // What the client sends after the reset: with the window it may have sent ahead, under the relay's limit.
+        const AFTER: usize = 5 << 19;
         const FRAME: usize = 16 * 1024;
-        // A destination that sends what its socket takes for 300 ms, reads nothing, then resets.
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.set_recv_buffer_size(4096).unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let listener = socket.listen(1).unwrap();
-        let remote = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut peer, _) = listener.accept().await.unwrap();
-            let _ = timeout(Duration::from_millis(300), peer.write_all(&vec![0; 16 << 20])).await;
-            socket2::SockRef::from(&peer).set_linger(Some(Duration::ZERO)).unwrap();
-        });
+        // The destination resets once the client counted the stream's whole window, so that the download waits on the
+        // client's CREDIT with the rest of the answer, and the reset, still to read.
+        let (remote, counted) = answers_then_resets(answer(ANSWER)).await;
         let relay = relay(Config::default());
         let (address, _serving) = start(&relay, Options::default()).await;
         let mut client = connect(address).await;
         client.hello().await;
-        let (_, stream, mut window) = client.tcp_connect(remote).await;
+        let (_, stream, mut window, data) = client.tcp_connect(remote).await;
+        let (mut received, mut counted) = (data.len(), Some(counted));
 
-        // The whole upload goes out within the wait, or the relay resets the stream.
+        // The client's upload goes on after the reset within the wait, and no RESET comes for the stream.
         within(async {
-            let mut sent = 0;
-            while sent < UPLOAD {
+            let (mut sent, mut reset_at) = (0, None);
+            while reset_at.is_none_or(|at| sent < at + AFTER) {
+                if let Some(counted) = counted.take_if(|_| received >= STREAM_WINDOW) {
+                    let _ = counted.send(());
+                    reset_at = Some(sent);
+                }
                 if window >= FRAME as u64 {
+                    assert!(sent < 64 << 20, "the relay credited 64 MiB toward a destination that reads nothing");
                     client.frame(kind::DATA, stream, &[3; FRAME]).await;
                     (sent, window) = (sent + FRAME, window - FRAME as u64);
                     continue;
                 }
                 match client.raw().await {
-                    (kind::CREDIT, on, amount) if on == stream => {
-                        window += u64::from(u32::from_be_bytes(amount[..].try_into().unwrap()));
-                    }
-                    (kind::RESET, on, _) if on == stream => break,
+                    (kind::CREDIT, on, amount) if on == stream => window += credit(&amount),
+                    (kind::DATA, on, payload) if on == stream => received += payload.len(),
+                    (kind::RESET, on, _) if on == stream => panic!("the relay reset the upload after {sent} bytes"),
                     _ => {}
                 }
             }
         })
         .await;
+        // nor later, for longer than a held upload waits for its download
+        let reset = timeout(Duration::from_secs(1), async {
+            while !matches!(client.raw().await, (kind::RESET, on, _) if on == stream) {}
+        })
+        .await;
+        assert!(reset.is_err(), "the relay reset the stream after the upload");
+    }
+
+    #[tokio::test]
+    async fn a_destination_reset_under_an_upload_resets_the_stream_of_a_client_that_only_writes() {
+        const FRAME: usize = 16 * 1024;
+        let (remote, reset) = answers_then_resets(answer(ANSWER)).await;
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+        let (_, stream, mut window, data) = client.tcp_connect(remote).await;
+        let (mut received, mut reset) = (data.len(), Some(reset));
+
+        // The client keeps to its window and takes nothing of the download, which waits on it with the rest of the
+        // answer: past its limit the relay holds the upload, and resets the stream once the download waited.
+        let (mut sent, mut reset_at) = (0, None);
+        let code = within(async {
+            loop {
+                if let Some(reset) = reset.take_if(|_| received >= STREAM_WINDOW) {
+                    let _ = reset.send(());
+                    reset_at = Some((sent, Instant::now()));
+                }
+                if window >= FRAME as u64 {
+                    assert!(sent < 64 << 20, "the relay took 64 MiB after the destination's reset");
+                    client.frame(kind::DATA, stream, &[3; FRAME]).await;
+                    (sent, window) = (sent + FRAME, window - FRAME as u64);
+                    continue;
+                }
+                match client.raw().await {
+                    (kind::CREDIT, on, amount) if on == stream => window += credit(&amount),
+                    (kind::DATA, on, payload) if on == stream => received += payload.len(),
+                    (kind::RESET, on, code) if on == stream => return code,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert_eq!(code, webvpn_proto::reset::PEER_RESET.to_be_bytes());
+        let (before, at) = reset_at.expect("the destination reset");
+        assert!(at.elapsed() >= PEER_RESET_GRACE, "the stream was reset {:?} after the destination", at.elapsed());
+        // at least the limit after the failed write, and at most the window more
+        let after = sent - before;
+        assert!(sent >= PEER_RESET_DISCARD_BYTES, "the stream was reset after {sent} bytes of upload");
+        assert!(after < PEER_RESET_DISCARD_BYTES + 2 * STREAM_WINDOW, "the relay took {after} bytes after the reset");
+    }
+
+    #[tokio::test]
+    async fn a_destination_reset_under_an_upload_gives_its_answer_to_a_client_that_reads_within_the_wait() {
+        const FRAME: usize = 16 * 1024;
+        let (remote, reset) = answers_then_resets(answer(ANSWER)).await;
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+        let (socket, stream, mut window, mut data) = client.tcp_connect(remote).await;
+        let mut reset = Some(reset);
+
+        // The client keeps to its window and takes nothing of the download until the relay holds the upload: after a
+        // CREDIT that followed the reset, no frame for 30 ms.
+        within(async {
+            let (mut sent, mut dropping) = (0, false);
+            loop {
+                if let Some(reset) = reset.take_if(|_| data.len() >= STREAM_WINDOW) {
+                    let _ = reset.send(());
+                }
+                if window >= FRAME as u64 {
+                    assert!(sent < 64 << 20, "the relay took 64 MiB after the destination's reset");
+                    client.frame(kind::DATA, stream, &[3; FRAME]).await;
+                    (sent, window) = (sent + FRAME, window - FRAME as u64);
+                    continue;
+                }
+                match timeout(Duration::from_millis(30), client.raw()).await {
+                    Ok((kind::CREDIT, on, amount)) if on == stream => {
+                        window += credit(&amount);
+                        dropping |= reset.is_none();
+                    }
+                    Ok((kind::DATA, on, payload)) if on == stream => data.extend(payload),
+                    Ok((kind::RESET, on, _)) if on == stream => panic!("the relay reset the stream before the read"),
+                    Ok(_) => {}
+                    Err(_) if dropping => break,
+                    Err(_) => {}
+                }
+            }
+        })
+        .await;
+        // It then reads: it credits what it took, and each DATA frame as it comes.
+        client.frame(kind::CREDIT, stream, &(data.len() as u32).to_be_bytes()).await;
+        let code = within(async {
+            loop {
+                match client.raw().await {
+                    (kind::DATA, on, payload) if on == stream => {
+                        client.frame(kind::CREDIT, stream, &(payload.len() as u32).to_be_bytes()).await;
+                        data.extend(payload);
+                    }
+                    (kind::RESET, on, code) if on == stream => return code,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert_eq!(code, webvpn_proto::reset::PEER_RESET.to_be_bytes());
+        let whole = [&socket.to_be_bytes()[..], &answer(ANSWER)].concat();
+        assert!(data == whole, "the client got {} bytes, not the {} of the id and the answer", data.len(), whole.len());
     }
 
     #[tokio::test]
@@ -698,7 +820,7 @@ mod tests {
         let (address, _serving) = start(&relay, Options::default()).await;
         let mut client = connect(address).await;
         client.hello().await;
-        let (socket, stream, mut window) = client.tcp_connect(remote).await;
+        let (socket, stream, mut window, _) = client.tcp_connect(remote).await;
 
         // The client keeps to its window until less than a frame is left and no CREDIT came for 100 ms.
         let mut frames = 0;

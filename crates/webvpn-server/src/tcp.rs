@@ -51,14 +51,21 @@ pub(crate) const DRAIN_QUIET: Duration = Duration::from_secs(1);
 // ends itself. Chrome 156 fails the upload with an error of its own once the STOP_SENDING of that end arrives, and
 // that error reached the app ahead of the peer's reset in 5 to 17 sockets of 32 when the relay did not wait
 // (measured 2026-11-11).
-const PEER_RESET_CLOSE_LIMIT: Duration = Duration::from_secs(5);
+pub(crate) const PEER_RESET_CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
-// A socket's stream is reset this long plus two round trips after its peer's reset, since a reset drops what the
-// client has not read yet and a peer's last bytes come just ahead of its reset. Over WebTransport, against a peer that
-// answers and resets right behind its answer (Node reads all of it, measured 2026-11-11): resetting at once lost a
-// 1 KiB answer in 62 of 64 sockets in Chromium 149 and Firefox 151; 100 ms lost part of a 64 KiB answer in 59 of 64
-// sockets opened 32 at a time in Chromium; 250 ms lost none of 64 in either.
-const PEER_RESET_GRACE: Duration = Duration::from_millis(250);
+// A socket's stream is reset this long plus two round trips, at most DRAIN_QUIET, after its peer's reset, since a reset
+// drops what the client has not read yet and a peer's last bytes come just ahead of its reset. Over WebTransport,
+// against a peer that answers and resets right behind its answer (Node reads all of it, measured 2026-11-11):
+// resetting at once lost a 1 KiB answer in 62 of 64 sockets in Chromium 149 and Firefox 151; 100 ms lost part of a
+// 64 KiB answer in 59 of 64 sockets opened 32 at a time in Chromium; 250 ms lost none of 64 in either.
+pub(crate) const PEER_RESET_GRACE: Duration = Duration::from_millis(250);
+
+// What the relay reads and drops of the client's upload after a write to the peer failed, while the download still
+// carries what the peer sent before its reset: the client's writes go on, so a client that writes all it has before it
+// reads still gets that answer. Past it the relay holds the upload unread, and a write of the download that waits the
+// grace above for the client resets the stream, so a client that only writes learns of the reset. A download the
+// client keeps taking is never cut, since each write it takes starts the wait again.
+pub(crate) const PEER_RESET_DISCARD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Runs a socket a client asked for. `requests` yields its `TcpConnect` or `TcpConnectName` first.
 pub(crate) async fn connect<T: Transport, S: Session>(
@@ -183,10 +190,15 @@ where
     // Linux hands a reset's error to the first read or write that meets it, and later reads see an end, so a write
     // that met it first tells the read side that the end is a reset.
     let peer_failed = &AtomicBool::new(false);
+    let grace = || (PEER_RESET_GRACE + 2 * session.transport.rtt()).min(DRAIN_QUIET);
 
+    let (hold, mut upload_held) = oneshot::channel::<()>();
+    let mut hold = Some(hold);
     let to_client = &mut download;
     let mut down = Box::pin(async move {
         let mut buf = vec![0; 64 * 1024];
+        // set once the upload is held: how long a write may wait for the client before the stream is reset
+        let mut stall: Option<Duration> = None;
         let peer_reset = loop {
             match peer_read.read(&mut buf).await {
                 Ok(0) => break peer_failed.load(Ordering::Relaxed),
@@ -196,15 +208,30 @@ where
                         metrics.add(Counter::InboundBytes, n as u64);
                     }
                     session.policy.relayed(Direction::Down, n).await;
-                    if to_client.write_all(&buf[..n]).await.is_err() {
-                        return false;
+                    let mut written = 0;
+                    while written < n {
+                        // biased, so a write the client takes always comes ahead of the wait
+                        let write = tokio::select! {
+                            biased;
+                            write = to_client.write(&buf[written..n]) => write,
+                            _ = &mut upload_held, if stall.is_none() => {
+                                stall = Some(grace());
+                                continue;
+                            }
+                            _ = sleep(stall.unwrap_or_default()), if stall.is_some() => {
+                                to_client.fail();
+                                return true;
+                            }
+                        };
+                        let Ok(taken @ 1..) = write else { return false };
+                        written += taken;
                     }
                 }
                 Err(_) => break true,
             }
         };
         if peer_reset {
-            sleep((PEER_RESET_GRACE + 2 * session.transport.rtt()).min(DRAIN_QUIET)).await;
+            sleep(grace()).await;
             to_client.fail();
         } else {
             let _ = to_client.shutdown().await;
@@ -255,8 +282,9 @@ where
     // STOP_SENDING that dropping this sends (see SendHalf::abandon)
     let mut finished_upload = None;
     // Set while the stream is held after a failed write to the peer: what the client still sends on it is read and
-    // dropped, so that the stream's credit goes on and a write of the client's never waits on a peer that is gone.
-    let mut discarding = false;
+    // dropped, so that the stream's credit goes on and a write of the client's does not wait on a peer that is gone,
+    // until PEER_RESET_DISCARD_BYTES are dropped. The download is then told that the upload is held.
+    let (mut discarding, mut dropped) = (false, 0);
     while !(down_ended && up_ended) {
         tokio::select! {
             request = requests.recv(), if !requests_closed && pending.is_none() => match request {
@@ -297,7 +325,14 @@ where
                 discarding = peer_failed.load(Ordering::Relaxed);
                 finished_upload = Some(stream);
             }
-            () = drop_unread(&mut finished_upload), if discarding => discarding = false,
+            () = drop_unread(&mut finished_upload, &mut dropped), if discarding => {
+                discarding = false;
+                if dropped >= PEER_RESET_DISCARD_BYTES {
+                    if let Some(hold) = hold.take() {
+                        let _ = hold.send(());
+                    }
+                }
+            }
         }
     }
 
@@ -360,10 +395,14 @@ where
     Ok(())
 }
 
-/// Reads the client's stream to its end, or to an error, and drops what it reads.
-async fn drop_unread<R: AsyncRead + Unpin>(upload: &mut Option<R>) {
-    if let Some(upload) = upload {
-        let _ = tokio::io::copy(upload, &mut tokio::io::sink()).await;
+/// Reads the client's stream and drops what it reads, until its end, an error, or [`PEER_RESET_DISCARD_BYTES`] in
+/// `dropped`, which counts what it read.
+async fn drop_unread<R: AsyncRead + Unpin>(upload: &mut Option<R>, dropped: &mut usize) {
+    let Some(upload) = upload else { return };
+    let mut buf = vec![0; 64 * 1024];
+    while *dropped < PEER_RESET_DISCARD_BYTES {
+        let Ok(n @ 1..) = upload.read(&mut buf).await else { return };
+        *dropped += n;
     }
 }
 
@@ -738,6 +777,87 @@ pub(crate) mod tests {
             }
         })
         .await
+    }
+
+    /// `bytes` of a peer's answer, each byte its place modulo 251, so that a byte lost or out of order shows.
+    pub(crate) fn answer(bytes: usize) -> Vec<u8> {
+        (0..bytes).map(|at| (at % 251) as u8).collect()
+    }
+
+    /// Waits until the kernel holds nothing written on `socket` that its peer did not acknowledge, so that all of it
+    /// reached the peer's kernel.
+    pub(crate) async fn until_sent(socket: &TcpStream) {
+        within(async {
+            while unacknowledged(socket) > 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn unacknowledged(socket: &TcpStream) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: `socket` is an open socket, and `bytes` is the c_int TIOCOUTQ writes, which outlives the call.
+        assert_eq!(unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) }, 0);
+        bytes
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn unacknowledged(socket: &TcpStream) -> libc::c_int {
+        use std::os::fd::AsRawFd;
+        let (mut bytes, mut size): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+        // SAFETY: `socket` is an open socket, and `bytes` is a c_int of `size` bytes that outlives the call.
+        let read = unsafe {
+            libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NWRITE, (&raw mut bytes).cast(), &mut size)
+        };
+        assert_eq!(read, 0);
+        bytes
+    }
+
+    // elsewhere the tests do not wait
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    fn unacknowledged(_: &TcpStream) -> libc::c_int {
+        0
+    }
+
+    /// A peer that takes in little and reads nothing, as a server that refuses an upload: it sends `answer`, and resets
+    /// once the trigger fired. All of the answer has reached the relay by then, since a reset whose sequence passes a
+    /// receive window the relay shut can go unheeded. Its address, and the trigger.
+    pub(crate) async fn answers_then_resets(answer: Vec<u8>) -> (SocketAddr, oneshot::Sender<()>) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (trigger, fired) = oneshot::channel();
+        tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(&answer).await.unwrap();
+            until_sent(&peer).await;
+            let _ = fired.await;
+            reset(peer);
+        });
+        (address, trigger)
+    }
+
+    /// Writes 64 KiB at a time while it wrote less than `limit` holds, and counts what the relay took, until the relay
+    /// lets the client's stream go or the limit's sender goes.
+    fn counted_flood(
+        mut upload: DuplexStream,
+        mut limit: watch::Receiver<usize>,
+    ) -> (Arc<AtomicUsize>, JoinHandle<()>) {
+        let wrote = Arc::new(AtomicUsize::new(0));
+        let counted = wrote.clone();
+        let flood = tokio::spawn(async move {
+            let chunk = vec![1; 64 * 1024];
+            while limit.wait_for(|limit| counted.load(Ordering::SeqCst) < *limit).await.is_ok() {
+                let Ok(n @ 1..) = upload.write(&chunk).await else { return };
+                counted.fetch_add(n, Ordering::SeqCst);
+            }
+        });
+        (wrote, flood)
     }
 
     #[tokio::test]
@@ -1284,6 +1404,104 @@ pub(crate) mod tests {
         assert_eq!(*events.lock().unwrap(), ["download finished", "upload dropped"]);
         assert!(control.replies.try_recv().is_err(), "an end the client did not ask for answers nothing");
         within(writer).await.unwrap();
+    }
+
+    /// What a peer that resets under an upload sends ahead of its reset: more than the download's buffer and one read
+    /// of the relay take, so the download waits on the client with the rest, and the reset, still to read.
+    const ANSWER: usize = 160 * 1024;
+
+    /// What the client writes before the relay drops its upload: more than the relay holds toward a peer that reads
+    /// nothing, and far under PEER_RESET_DISCARD_BYTES.
+    const FIRST: usize = UNREAD + 3 * 64 * 1024;
+
+    /// Socket 7 once its peer sent ANSWER, which the client leaves unread, and reset while the client's upload waited
+    /// on it, so that the relay's write failed and it reads and drops the upload. `flood` wrote FIRST of it so far, and
+    /// writes on up to what `limit` holds.
+    struct ResetUnderUpload {
+        control: Control,
+        download: DuplexStream,
+        task: JoinHandle<Result<()>>,
+        events: Events,
+        wrote: Arc<AtomicUsize>,
+        limit: watch::Sender<usize>,
+        flood: JoinHandle<()>,
+    }
+
+    async fn reset_under_upload(rtt: Duration) -> ResetUnderUpload {
+        let Relayed { control, upload, download, mut peer, task, events, .. } =
+            relayed(Probe::open(), pair(true).await, rtt).await;
+        peer.write_all(&answer(ANSWER)).await.unwrap();
+        until_sent(&peer).await;
+        let (limit, allowed) = watch::channel(FIRST);
+        let (wrote, flood) = counted_flood(upload, allowed);
+        sleep(Duration::from_millis(200)).await;
+        reset(peer);
+        within(async {
+            while wrote.load(Ordering::SeqCst) < FIRST {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        ResetUnderUpload { control, download, task, events, wrote, limit, flood }
+    }
+
+    #[tokio::test]
+    async fn a_peer_reset_under_an_upload_holds_it_past_the_limit_and_resets_a_download_the_client_leaves() {
+        // 250 ms and two round trips of 400 ms are more than the cap, so the wait is DRAIN_QUIET
+        let ResetUnderUpload { mut control, mut download, task, events, wrote, limit, flood } =
+            reset_under_upload(Duration::from_millis(400)).await;
+        // the paused clock from here measures the waits exactly
+        tokio::time::pause();
+        sleep(10 * DRAIN_QUIET).await;
+        assert!(events.lock().unwrap().is_empty(), "the relay reset an upload under its limit");
+
+        limit.send(64 * MIB).unwrap();
+        sleep(DRAIN_QUIET - Duration::from_millis(1)).await;
+        let taken = wrote.load(Ordering::SeqCst);
+        let most = PEER_RESET_DISCARD_BYTES + FIRST + 64 * 1024;
+        assert!((PEER_RESET_DISCARD_BYTES..most).contains(&taken), "the relay took {taken} bytes of the upload");
+        assert!(events.lock().unwrap().is_empty(), "the stream was reset within the wait");
+        sleep(Duration::from_millis(2)).await;
+        assert_eq!(*events.lock().unwrap(), ["download failed"]);
+        assert_eq!(wrote.load(Ordering::SeqCst), taken, "the relay read on past its limit");
+
+        control.end(false).await;
+        ends(task, WAIT).await;
+        assert_eq!(*events.lock().unwrap(), ["download failed", "download reset", "upload dropped"]);
+        within(flood).await.unwrap();
+        let mut received = Vec::new();
+        download.read_to_end(&mut received).await.unwrap();
+        assert!(received.len() < ANSWER, "the whole answer reached a client that did not read");
+    }
+
+    #[tokio::test]
+    async fn a_peer_reset_under_an_upload_gives_its_answer_to_a_client_that_takes_it_within_each_wait() {
+        let rtt = Duration::from_millis(100);
+        let wait = PEER_RESET_GRACE + 2 * rtt;
+        let ResetUnderUpload { mut control, mut download, task, events, wrote, limit, flood } =
+            reset_under_upload(rtt).await;
+        tokio::time::pause();
+        let held = Instant::now();
+        limit.send(64 * MIB).unwrap();
+        // The client reads half the wait after the relay held the upload, then 16 KiB at a time, each three quarters
+        // of the wait after the last, so that its reads span more than one wait.
+        sleep(wait / 2).await;
+        assert!(wrote.load(Ordering::SeqCst) >= PEER_RESET_DISCARD_BYTES, "the relay did not hold the upload");
+        let (mut received, mut piece) = (Vec::new(), vec![0; 16 * 1024]);
+        while received.len() < ANSWER {
+            let n = download.read(&mut piece).await.unwrap();
+            assert!(n > 0, "the download ended after {} bytes", received.len());
+            received.extend_from_slice(&piece[..n]);
+            sleep(wait * 3 / 4).await;
+        }
+        assert!(received == answer(ANSWER), "the client got other bytes");
+        assert!(held.elapsed() > 2 * wait);
+        // the download met the peer's reset after the answer, and failed after its own grace
+        assert_eq!(first_event(&events).await, "download failed");
+
+        control.end(false).await;
+        ends(task, WAIT).await;
+        within(flood).await.unwrap();
     }
 
     #[tokio::test]

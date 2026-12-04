@@ -245,6 +245,7 @@ async fn connection<P: Policy>(relay: Relay<P>, incoming: IncomingSession, setup
 mod tests {
     use std::future::Future;
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -264,6 +265,8 @@ mod tests {
     use super::*;
     use crate::policy::Basic;
     use crate::relay::{Config, STOPPING};
+    use crate::tcp::tests::{answer, answers_then_resets};
+    use crate::tcp::{DRAIN_QUIET, PEER_RESET_CLOSE_LIMIT, PEER_RESET_DISCARD_BYTES};
 
     /// How long a client waits on the relay before the test fails.
     const WAIT: Duration = Duration::from_secs(5);
@@ -665,6 +668,105 @@ mod tests {
         let mut after = [0; 5];
         within(recv.read_exact(&mut after)).await.unwrap();
         assert_eq!(&after, b"after", "the peer's bytes still reach the client");
+    }
+
+    /// What a destination that resets under an upload sends ahead of its reset: more than a narrow client's stream
+    /// window and one read of the relay take, so the download waits on the client with the rest, and the reset, still
+    /// to read.
+    const ANSWER: usize = 160 * 1024;
+
+    /// A session past its hello whose client takes at most 64 KiB of a stream unread, so that a download soon waits on
+    /// it.
+    async fn open_narrow(served: &Served) -> (Connection, Control<SendStream, RecvStream>) {
+        let mut config = client_config(&served.hash);
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(quinn::VarInt::from_u32(64 * 1024));
+        config.quic_config_mut().transport_config(Arc::new(transport));
+        let client = Endpoint::client(config).unwrap();
+        let connection = within(client.connect(format!("https://{}/", served.address))).await.unwrap();
+        let (send, recv) = within(connection.accept_bi()).await.unwrap();
+        (connection, greet(send, recv).await)
+    }
+
+    /// Socket 1 of a narrow client to a destination that answers and resets on its trigger, with the client uploading
+    /// 64 KiB at a time, up to 64 MiB, and reading nothing. The destination resets once most of the 16 MiB the relay
+    /// holds of a stream unread waits on it.
+    struct ResetUnderUpload {
+        /// The session, held open.
+        _session: (Connection, Control<SendStream, RecvStream>),
+        /// The client's side of the download.
+        recv: RecvStream,
+        /// What the upload wrote so far.
+        wrote: Arc<AtomicUsize>,
+        /// When the destination reset.
+        reset: Instant,
+        /// The upload, which ends with the time a write failed, when one did.
+        uploading: JoinHandle<Option<Instant>>,
+    }
+
+    async fn reset_under_upload(served: &Served) -> ResetUnderUpload {
+        let (remote, reset) = answers_then_resets(answer(ANSWER)).await;
+        let (connection, mut control) = open_narrow(served).await;
+        let socket = tcp_connect(&mut control, 1, remote).await;
+        let (mut send, recv) = socket_stream(&connection, socket).await;
+        let wrote = Arc::new(AtomicUsize::new(0));
+        let counted = wrote.clone();
+        let uploading = tokio::spawn(async move {
+            let chunk = vec![1; 64 * 1024];
+            while counted.load(Ordering::SeqCst) < 64 << 20 {
+                match send.write(&chunk).await {
+                    Ok(n) => counted.fetch_add(n, Ordering::SeqCst),
+                    Err(_) => return Some(Instant::now()),
+                };
+            }
+            None
+        });
+        within(async {
+            while wrote.load(Ordering::SeqCst) < 15 << 20 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        let _ = reset.send(());
+        ResetUnderUpload { _session: (connection, control), recv, wrote, reset: Instant::now(), uploading }
+    }
+
+    #[tokio::test]
+    async fn a_destination_reset_under_an_upload_reaches_a_client_that_only_writes_as_a_failed_write() {
+        let served = served(local(), Config::default());
+        let ResetUnderUpload { _session, mut recv, wrote, reset, uploading } = reset_under_upload(&served).await;
+        // Past its limit the relay holds the upload, resets the stream once the download waited for the client, and
+        // stops the upload when the client did not close the socket after it.
+        let limit = DRAIN_QUIET + PEER_RESET_CLOSE_LIMIT + Duration::from_secs(1);
+        let failed = timeout(limit, uploading).await.expect("the upload failed in time").unwrap();
+        let failed = failed.expect("the relay took 64 MiB after the destination's reset");
+        assert!(failed - reset < limit, "the upload failed {:?} after the reset", failed - reset);
+        let taken = wrote.load(Ordering::SeqCst);
+        assert!(taken < (16 << 20) + PEER_RESET_DISCARD_BYTES + (4 << 20), "the client wrote {taken} bytes");
+        assert_eq!(reset_code(&mut recv).await, 0x52e4_a40f_a8dc);
+    }
+
+    #[tokio::test]
+    async fn a_destination_reset_under_an_upload_gives_its_answer_to_a_client_that_reads_within_the_wait() {
+        let served = served(local(), Config::default());
+        let ResetUnderUpload { _session, mut recv, .. } = reset_under_upload(&served).await;
+        // the relay holds the upload as soon as it read its limit of the 16 MiB waiting, and the client reads after
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut received = Vec::new();
+        let code = within(async {
+            let mut buf = vec![0; 64 * 1024];
+            loop {
+                match recv.read(&mut buf).await {
+                    Ok(Some(n)) => received.extend_from_slice(&buf[..n]),
+                    Ok(None) => panic!("the stream finished instead of being reset"),
+                    Err(StreamReadError::Reset(code)) => return code.into_inner(),
+                    Err(error) => panic!("the stream failed with {error}"),
+                }
+            }
+        })
+        .await;
+        assert_eq!(code, 0x52e4_a40f_a8dc);
+        assert!(received == answer(ANSWER), "the client got {} other bytes", received.len());
     }
 
     #[tokio::test]
