@@ -70,5 +70,5 @@ The relay's policy decides which addresses a session may reach and which ports i
 | The person's network | An encrypted connection to the relay: its name, its address and how much data passes. Not where the sockets go or what they carry. |
 | The relay | The person's IP address, each socket's destination address and port, and how much data passes. It carries the bytes as the app sent them: what the app's protocol encrypts, such as HTTPS, it cannot read. |
 | The DNS resolver | The names looked up, asked by the relay's address. |
-| The network between the relay and a DNS server | With a DNS server set in place of a DNS over HTTPS endpoint, the names looked up and their answers, in clear text. |
+| The network between the relay and its resolver | With a DNS server or an `http://` endpoint, the names looked up and their answers, in clear text. The computer's own resolver asks its servers as the computer's settings say, often in clear text too. |
 | The other end | A connection from the relay's address, never the person's. |

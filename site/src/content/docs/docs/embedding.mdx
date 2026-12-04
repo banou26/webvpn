@@ -73,7 +73,7 @@ The library takes the form as it is given, with no rule of its own about an empt
 #### A DNS over HTTPS endpoint
 
 - **Every record type.** The whole message goes through, and the whole answer comes back.
-- **What leaves the relay.** Each name goes to the endpoint over an encrypted connection, from the relay's address, and the endpoint may log it. Each lookup holds a connection of its own to it while it waits.
+- **What leaves the relay.** Each name goes to the endpoint from the relay's address, over an encrypted connection when the URL starts with `https://`, and in clear text when it starts with `http://`. The endpoint may log it. Each lookup holds a connection of its own to it while it waits.
 - **A relay others use** is given a public endpoint, which knows none of the names of the relay's own network.
 
 #### A DNS server
@@ -289,7 +289,7 @@ cargo run -p webvpn-server --example local -- 192.0.2.53
 cargo run -p webvpn-server --example local -- https://dns.example/dns-query
 ```
 
-Without an argument, or with an empty one, the relay looks a client's names up as this computer does. Otherwise the argument is read as a settings field would be: an address that starts with `http://` or `https://` is a DNS over HTTPS endpoint, and an IP address, with or without a port, is a DNS server, on port 53 when it has none, with an IPv6 address in brackets when a port follows. Any other argument ends the program with an error. The program prints one line at start: the address to dial, then the SHA-256 hash of its certificate as a JSON array of 32 numbers:
+Without an argument, or with an empty one, the relay looks a client's names up as this computer does. Otherwise the argument is read as a settings field would be: an address that starts with `http://` or `https://` is a DNS over HTTPS endpoint, asked in clear text with `http://`, and an IP address, with or without a port, is a DNS server, on port 53 when it has none, with an IPv6 address in brackets when a port follows. Any other argument ends the program with an error. The program prints one line at start: the address to dial, then the SHA-256 hash of its certificate as a JSON array of 32 numbers:
 
 ```
 https://127.0.0.1:57995 [67, 253, 188, 106, 115, 81, 187, 222, 86, 234, 176, 133, 0, 223, 227, 155, 70, 230, 220, 222, 201, 130, 92, 93, 78, 160, 66, 116, 178, 18, 162, 190]

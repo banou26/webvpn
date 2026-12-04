@@ -48,8 +48,9 @@ pub enum Dns {
     /// take it from the relay's address.
     Server(SocketAddr),
     /// A DNS over HTTPS endpoint (RFC 8484), such as `https://dns.example/dns-query`. The client's whole DNS message is
-    /// posted to it, and its whole answer comes back. The value is taken as it is given: one that names no endpoint,
-    /// an empty one included, fails every lookup with `LOOKUP_FAILED`.
+    /// posted to it, and its whole answer comes back. An `http://` URL carries each name and its answer in clear text.
+    /// The value is taken as it is given: one that names no endpoint, an empty one included, fails every lookup with
+    /// `LOOKUP_FAILED`.
     Https(String),
 }
 
