@@ -43,7 +43,9 @@ export type TcpSocket = {
   setOption: (option: TcpOption) => Promise<void>,
   /**
    * Ends the connection in order: the relay sends the peer what it holds of this side, then closes. Over the WebSocket
-   * mux it first waits up to 10 seconds for the write in flight to go out, since that write may wait for credit.
+   * mux it first waits up to 10 seconds for the write in flight to go out, since that write may wait for credit. After
+   * a peer reset, once the relay reads no more of the writes, that wait lasts until the relay resets the stream, and
+   * `reset` goes at once.
    */
   close: () => Promise<void>,
   /** Ends the connection with a reset toward the peer, dropping what was not sent. */

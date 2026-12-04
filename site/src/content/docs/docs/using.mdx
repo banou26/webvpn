@@ -72,7 +72,7 @@ A relay may close, once the credential is given up, what the session could not o
 
 - `readable` carries the peer's bytes, and ends when the peer finished its side.
 - `writable` carries bytes to the peer. Closing it is a half close: the peer reads the end, and `readable` stays open.
-- `close()` ends the connection in order, and `reset()` ends it with a reset toward the peer. After either, `readable` ends.
+- `close()` ends the connection in order, and `reset()` ends it with a reset toward the peer. After either, `readable` ends. Over the WebSocket, `close()` first waits up to 10 seconds for the write in flight to go out. After a peer reset, once the relay reads no more of the writes (below), that wait lasts until the relay resets the socket, and `reset()` goes at once.
 - `setOption(option)` sets an option, such as `{ type: 'noDelay', value: true }`: `noDelay`, `ttl`, `keepAlive`, `sendBufferSize` or `recvBufferSize`.
 - `local` is the relay's end of the connection, and `remote` the peer's.
 
