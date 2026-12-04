@@ -230,7 +230,8 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
       while (stream.marks.length && stream.marks[0]!.end <= stream.credited) mark = stream.marks.shift()
       if (mark && stream.window !== undefined) {
         const took = performance.now() - mark.at
-        shortest = Math.min(shortest, took)
+        // a CREDIT within one step of a coarse clock reads 0, which would hold every stream at the floor for good
+        if (took > 0) shortest = Math.min(shortest, took)
         const flight = took > 0 ? mark.held * shortest / took : mark.held
         stream.limit = Math.floor(flight + Math.max(flight, UNSENT_BYTES))
       }

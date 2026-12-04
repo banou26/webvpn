@@ -171,6 +171,18 @@ describe('the WebSocket mux', () => {
     expect(creditAll(1250)).toBe(Math.floor(Math.floor(2 * 512 * 1024 / 3) / 20 + 128 * 1024))
   })
 
+  it('takes no time from a CREDIT that comes within one step of the clock', async () => {
+    const { socket, open } = await mux()
+    const creditAll = clocked(socket)
+    const { writable } = await open(3, MuxStreamType.TCP, 4 * 1024 * 1024)
+    void writable.getWriter().write(new Uint8Array(3 * 1024 * 1024))
+    await settle()
+    // the same reading as the frames: all it held was in flight
+    expect(creditAll(0)).toBe(256 * 1024)
+    // 60 ms, the first time measured: all it held was in flight again
+    expect(creditAll(60)).toBe(512 * 1024)
+  })
+
   it('measures the way by the shortest time any stream of the session took to its CREDIT', async () => {
     let now = 0
     vi.spyOn(performance, 'now').mockImplementation(() => now)
