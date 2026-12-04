@@ -13,9 +13,20 @@ import {
 } from './protocol/index.js'
 
 const OPEN_TIMEOUT_MS = 6000
-const MAX_DATA_BYTES = 256 * 1024
-// what the WebSocket may hold unsent before bulk data waits here instead; a control frame still queues behind it
+// one piece of a stream per turn carries at most this, as the relay's frames toward the client do
+const MAX_DATA_BYTES = 16 * 1024
+// what the WebSocket may hold unsent before bulk data waits here instead
 const SOCKET_BUFFER_TARGET = 1024 * 1024
+// What the WebSocket sends waits in the send buffer of its connection, which Linux grows to megabytes, in order, ahead
+// of every frame sent after it: a control frame, a CREDIT, another stream's data. With an upload over a 60 ms round
+// trip and 0.1% loss, Node's connection held 790 to 900 KiB of the stream's 1 MiB window unsent while the WebSocket
+// held almost none, and an echo on another stream waited about that over the upload's rate (measured 2026-12-04). A
+// page cannot bound that buffer, so a stream with a window holds sent and not credited no more than twice what the way
+// holds in flight, or that and this, when more. The relay credits a frame as it reads it: what the stream held when
+// the frame went, over the time its CREDIT took, is the stream's rate, and that rate over the shortest such time of the
+// session is what the way holds in flight. Beside the release, the echo's median fell from 1225 to 142 ms on that link
+// and from 884 to 171 ms on a 10 Mbit/s uplink, at the same upload rate.
+const UNSENT_BYTES = 128 * 1024
 // a datagram is dropped rather than queued past this
 const DATAGRAM_SHED_BYTES = 2 * 1024 * 1024
 // the WebSocket says nothing when its buffer drains, so the sender looks again, less often while nothing moves
@@ -28,6 +39,9 @@ const OPEN = 1
 const MAX_CLOSE_REASON_BYTES = 123
 
 type Send = { chunk: Uint8Array, at: number, resolve: () => void, reject: (error: unknown) => void }
+
+/** A DATA frame not credited yet: where it ends in its stream's count, when it went, and what the stream then held. */
+type Mark = { end: number, at: number, held: number }
 
 type MuxStream = {
   id: number,
@@ -42,6 +56,12 @@ type MuxStream = {
   sends: Send[],
   /** What the client may still send toward the relay, or none when the stream's `OPEN` gave no window. */
   window?: number,
+  /** What the stream's DATA counted against its window, and what the relay's CREDITs gave back, so far. */
+  counted: number,
+  credited: number,
+  marks: Mark[],
+  /** The most the stream may hold sent and not credited, which each CREDIT works out again. */
+  limit: number,
   writable?: WritableStreamDefaultController,
 }
 
@@ -69,18 +89,27 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
   const ready: MuxStream[] = []
   let timer: ReturnType<typeof setTimeout> | undefined
   let poll = POLL_MIN_MS
-  // one piece of at most 256 KiB per stream in turn; a stream whose window is spent leaves the turns until a CREDIT
+  // The shortest time a frame took from here to its CREDIT. It never rises again, so on a way that grows to more than
+  // twice as long for good a stream carries less than the way could.
+  let shortest = Infinity
+  // one piece per stream in turn; a stream whose window or limit is spent leaves the turns until a CREDIT
   const pump = () => {
     timer = undefined
     let moved = false
     while (ready.length && socket.readyState === OPEN && socket.bufferedAmount < SOCKET_BUFFER_TARGET) {
       const stream = ready.shift()!
-      const room = stream.window ?? Infinity
+      const held = stream.counted - stream.credited
+      const room = stream.window === undefined ? Infinity : Math.min(stream.window, stream.limit - held)
       if (room < MIN_DATA_COUNT) continue
       const head = stream.sends[0]!
       const end = Math.min(head.at + MAX_DATA_BYTES, head.at + room, head.chunk.byteLength)
       send(MuxKind.DATA, stream.id, head.chunk.subarray(head.at, end))
-      if (stream.window !== undefined) stream.window -= Math.max(end - head.at, MIN_DATA_COUNT)
+      if (stream.window !== undefined) {
+        const count = Math.max(end - head.at, MIN_DATA_COUNT)
+        stream.window -= count
+        stream.counted += count
+        stream.marks.push({ end: stream.counted, at: performance.now(), held: held + count })
+      }
       head.at = end
       moved = true
       if (end === head.chunk.byteLength) {
@@ -128,7 +157,19 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
   }
 
   const open = (id: number, both: boolean, window?: number) => {
-    const stream: MuxStream = { id, chunks: [], unread: 0, finished: false, sent: !both, sends: [], window }
+    const stream: MuxStream = {
+      id,
+      chunks: [],
+      unread: 0,
+      finished: false,
+      sent: !both,
+      sends: [],
+      window,
+      counted: 0,
+      credited: 0,
+      marks: [],
+      limit: UNSENT_BYTES,
+    }
     streams.set(id, stream)
     const readable = new ReadableStream<Uint8Array>({
       pull: async (controller) => {
@@ -184,6 +225,15 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
       const amount = readU32(payload)
       // the relay reads no more of the stream, and this ends the window rather than adding to it
       stream.window = amount === 0xffffffff ? undefined : stream.window + amount
+      stream.credited += amount
+      let mark: Mark | undefined
+      while (stream.marks.length && stream.marks[0]!.end <= stream.credited) mark = stream.marks.shift()
+      if (mark && stream.window !== undefined) {
+        const took = performance.now() - mark.at
+        shortest = Math.min(shortest, took)
+        const flight = took > 0 ? mark.held * shortest / took : mark.held
+        stream.limit = Math.floor(flight + Math.max(flight, UNSENT_BYTES))
+      }
       if (stream.sends.length && !ready.includes(stream)) {
         ready.push(stream)
         clearTimeout(timer)
