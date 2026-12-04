@@ -1511,6 +1511,20 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_peer_reset_under_an_upload_that_ends_under_the_limit_leaves_the_download_waiting() {
+        let ResetUnderUpload { control: _control, mut download, events, limit, flood, .. } =
+            reset_under_upload(Duration::from_millis(100)).await;
+        drop(limit);
+        within(flood).await.unwrap();
+        tokio::time::pause();
+        sleep(10 * DRAIN_QUIET).await;
+        assert!(events.lock().unwrap().is_empty(), "the relay cut a download whose upload ended under the limit");
+        let mut received = vec![0; ANSWER];
+        download.read_exact(&mut received).await.unwrap();
+        assert!(received == answer(ANSWER), "the client got other bytes");
+    }
+
+    #[tokio::test]
     async fn the_relay_drops_no_more_of_an_unread_upload_than_its_limit() {
         // a first read short of a whole buffer, so that whole buffers after it would pass the limit
         let bytes = vec![1; 2 * PEER_RESET_DISCARD_BYTES];
