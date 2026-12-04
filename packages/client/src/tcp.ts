@@ -14,7 +14,10 @@ const PEER_RESET_WAIT_MS = 1000
  *
  * `readable` carries the peer's bytes and ends when the peer finished its side. It errors with a `WebVpnError` of
  * `CONNECTION_RESET` when the peer reset the connection, and with the session's error when the session ended first.
- * A write may still resolve after the peer's reset, although the relay drops what it wrote.
+ * A write may still resolve after the peer's reset, although the relay drops what it wrote. The relay reads at most
+ * 4 MiB more of the writes, then holds the rest, and resets the socket's stream once `readable` went unread for 250 ms
+ * plus two round trips, at most 1 s, while the peer's bytes wait. The writes then fail with `CONNECTION_RESET`: at
+ * once over the WebSocket mux, and over WebTransport when the relay stops the upload, at most 5 s later.
  * `writable` carries bytes to the peer, and closing it is a half close: the peer reads its end, and `readable` stays
  * open. Aborting it resets this side of the socket's stream, which the relay also takes as a half close, so the peer
  * reads a clean end and never gets what the abort dropped; over the WebSocket mux it ends `readable` too. A `pipeTo`
@@ -101,6 +104,9 @@ export const tcpSocket = (
   const failed = async (error: unknown): Promise<never> => {
     // an abort fails with the caller's reason at once: the wait below only tells a peer's reset from other failures
     if (signal?.aborted) throw signal.reason
+    // over the mux the stream's reset carries the peer's reset itself, and the readable errors only once a read gets
+    // past the bytes ahead of the reset
+    if (streamErrorCode(error) === ResetCode.PEER_RESET) throw peerReset()
     let timer: ReturnType<typeof setTimeout> | undefined
     const end = await Promise.race([downloadEnd, new Promise((resolve) => { timer = setTimeout(resolve, PEER_RESET_WAIT_MS) })])
     clearTimeout(timer)

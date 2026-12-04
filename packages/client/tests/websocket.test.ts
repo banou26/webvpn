@@ -315,6 +315,24 @@ describe('the WebSocket mux', () => {
     expect(socket.frames(MuxKind.FIN, 7)).toEqual([])
   })
 
+  it('fails a TCP socket\'s write with CONNECTION_RESET at once when the relay resets its stream for the peer', async () => {
+    vi.useFakeTimers()
+    const socket = new FakeSocket()
+    const tcp = await tcpOver(socket, 0)
+    socket.receive(MuxKind.DATA, 7, Uint8Array.of(5, 6))
+    let written: unknown
+    void tcp.writable.getWriter().write(Uint8Array.of(1)).catch((error: unknown) => { written = error })
+    await settle()
+    socket.receive(MuxKind.RESET, 7, Uint8Array.of(0, 0, 0, 1))
+    // with no timer run: the write does not wait for the readable, which holds bytes ahead of the reset
+    await settle()
+    expect(written).toBeInstanceOf(WebVpnError)
+    expect(written).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+    const reader = tcp.readable.getReader()
+    expect((await reader.read()).value).toEqual(Uint8Array.of(5, 6))
+    expect(await reader.read().catch((error: unknown) => error)).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+  })
+
   it('resets a TCP socket\'s stream at once when its writable is aborted while a write waits for credit', async () => {
     vi.useFakeTimers()
     const socket = new FakeSocket()
