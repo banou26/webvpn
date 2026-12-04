@@ -76,7 +76,7 @@ A relay may close, once the credential is given up, what the session could not o
 - `setOption(option)` sets an option, such as `{ type: 'noDelay', value: true }`: `noDelay`, `ttl`, `keepAlive`, `sendBufferSize` or `recvBufferSize`.
 - `local` is the relay's end of the connection, and `remote` the peer's.
 
-A connection that does not open rejects with a `WebVpnError`, such as `CONNECTION_REFUSED`, `TIMED_OUT`, or `REFUSED` for a target the relay's policy refuses. A peer that resets the connection errors `readable` with `CONNECTION_RESET`.
+A connection that does not open rejects with a `WebVpnError`, such as `CONNECTION_REFUSED`, `TIMED_OUT`, or `REFUSED` for a target the relay's policy refuses. A peer that resets the connection errors `readable` with `CONNECTION_RESET`. A write may still resolve after the peer's reset, although the relay drops what it wrote, so read `readable` to learn of a reset.
 
 An address's `ip` holds 4 bytes for IPv4 or 16 for IPv6. `parseIp(text)` reads an address's text into those bytes, and returns `undefined` for anything else, such as a name. `formatIp(ip)` writes the text back. A name needs the relay's `DNS` feature, which `webvpnd` has when `WEBVPN_DNS_UPSTREAM` is set.
 

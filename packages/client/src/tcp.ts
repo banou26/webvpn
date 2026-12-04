@@ -14,6 +14,7 @@ const PEER_RESET_WAIT_MS = 1000
  *
  * `readable` carries the peer's bytes and ends when the peer finished its side. It errors with a `WebVpnError` of
  * `CONNECTION_RESET` when the peer reset the connection, and with the session's error when the session ended first.
+ * A write may still resolve after the peer's reset, although the relay drops what it wrote.
  * `writable` carries bytes to the peer, and closing it is a half close: the peer reads its end, and `readable` stays
  * open. Aborting it resets this side of the socket's stream, which the relay also takes as a half close, so the peer
  * reads a clean end and never gets what the abort dropped; over the WebSocket mux it ends `readable` too. A `pipeTo`

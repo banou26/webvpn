@@ -30,18 +30,20 @@ use crate::ws;
 
 /// The most the listener reads of a request head, from the request line to the blank line that ends it.
 const MAX_REQUEST_HEAD_BYTES: usize = 8 * 1024;
-/// The most a connection holds in its kernel send buffer unsent (`TCP_NOTSENT_LOWAT`). Linux otherwise lets a fast
-/// download queue megabytes there, ahead of every frame that follows, a control frame or another stream's included.
-/// Bounded, the rest waits in the mux, where the streams take turns. Linux checks the bound when a new burst of
-/// segments starts, so up to about 190 KiB was seen unsent with it at 128 KiB.
+/// The bound on what a connection holds unsent in its kernel send buffer (`TCP_NOTSENT_LOWAT`). Linux otherwise lets a
+/// fast download queue megabytes there, ahead of every frame that follows, a control frame or another stream's
+/// included. Bounded, the rest waits in the mux, where the streams take turns. Linux checks the bound only as it
+/// starts a new send buffer, which it then fills, up to about 64 KiB with segmentation offload: up to about 190 KiB
+/// was seen unsent with it at 128 KiB.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const UNSENT_BOUND_BYTES: libc::c_int = 128 * 1024;
 /// The receive window a connection may open to from its start, twice a stream's window toward the relay. Linux
 /// otherwise starts a connection's window at about 64 KiB and opens it only as it measures the reads: an upload held
 /// by a stream's window toward the relay was seen held at 64 to 100 KiB for up to more than 3 s, and on a link with a
 /// 20 ms round trip and no loss it ran under 100 Mbit/s in 6 of 27 runs, and in none of the 27 beside them with this.
-/// In return, a connection may hold up to about twice this of kernel memory from its start, about this of a client's
-/// bytes, where it otherwise reaches that only as its buffer grows.
+/// In return, a connection's receive buffer is large from its start, where it otherwise grows as it is used: the
+/// kernel sizes it for this window by its default ratio of payload to memory, which gives twice this on most kernels
+/// and more on one whose default ratio is lower.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const RECEIVE_START_BYTES: libc::c_int = 2 * 1024 * 1024;
 
@@ -79,9 +81,11 @@ type Upgraded = WebSocketStream<Prefixed<Either<TlsStream<TcpStream>, TcpStream>
 /// - is dropped when it is accepted once the relay is stopping, and closed with `RESTARTING` once upgraded when the
 ///   stop comes during its setup;
 /// - starts, on Linux from 4.18 and on Android, with a receive buffer for a 2 MiB window: `serve` raises the receive
-///   buffer of the listener it is given, which each connection it accepts takes, unless the listener has a receive
-///   buffer size of its own (`SO_RCVBUF`), which its connections keep;
-/// - keeps at most 128 KiB unsent, on Linux and Android;
+///   buffer of the listener it is given, which each connection whose handshake completes after that takes, unless the
+///   listener has a receive buffer size of its own (`SO_RCVBUF`), which its connections keep. On a kernel without the
+///   upstream commit 21b29e74ffe5 (it is in 6.18 and was taken into some stable series), this also keeps each
+///   connection's receive window at most 4 MiB for its life;
+/// - has what waits unsent bounded near 128 KiB (`TCP_NOTSENT_LOWAT`), on Linux and Android;
 /// - takes a place among the sessions setting up as it is accepted, before anything is read from it, and is dropped
 ///   when [`Config::max_pending_sessions`](crate::Config::max_pending_sessions) are setting up already, for the
 ///   client to try again later;
@@ -141,11 +145,11 @@ pub async fn serve<P: Policy>(relay: Relay<P>, listener: TcpListener, options: O
 ///
 /// It is raised on the listener and not on each connection: on a connection the kernel sizes the buffer by the memory
 /// its last segment took for each byte, so a client could choose a buffer many times larger with a short or
-/// fragmented first segment. A listener has received nothing, so its buffer is the same for every connection, twice
-/// the mark at the kernel's default ratio. In return, on a kernel where a mark on a listener also sets the window
-/// scale of what it accepts (Linux before 6.18, and stable kernels without the fix it brought), a connection's
-/// receive window stays at most 4 MiB for its life. A listener given with a receive buffer size of its own
-/// (`SO_RCVBUF`) keeps it, and its connections with it.
+/// fragmented first segment. A listener has received nothing, so its buffer is sized at the kernel's default ratio,
+/// the same for every connection. In return, on a kernel where a mark on a listener also sets the window
+/// scale of what it accepts (one without the upstream commit 21b29e74ffe5, which is in 6.18 and was taken into some
+/// stable series), a connection's receive window stays at most 4 MiB for its life. A listener given with a receive
+/// buffer size of its own (`SO_RCVBUF`) keeps it, and its connections with it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn raise_receive_buffer(listener: &TcpListener) {
     use std::os::fd::AsRawFd;
