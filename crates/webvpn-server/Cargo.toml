@@ -52,3 +52,5 @@ required-features = ["websocket"]
 [[example]]
 name = "local"
 required-features = ["webtransport"]
+# its tests read the argument it takes
+test = true

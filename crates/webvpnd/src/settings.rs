@@ -440,6 +440,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_or_empty_dns_variable_looks_up_no_name_and_any_other_value_is_an_endpoint() {
+        assert_eq!(parse(&[]).unwrap().config.dns, None);
+        assert_eq!(parse(&[("WEBVPN_DNS_UPSTREAM", "")]).unwrap().config.dns, None);
+        // the daemon names neither the host's resolver nor a DNS server: such a value is an endpoint that fails
+        for value in ["https://dns.example/dns-query", "192.0.2.53", "192.0.2.53:53", "[2001:db8::53]:53", "system"] {
+            assert_eq!(parse(&[("WEBVPN_DNS_UPSTREAM", value)]).unwrap().config.dns, Some(Dns::Https(value.into())));
+        }
+    }
+
+    #[test]
     fn an_empty_list_is_no_item() {
         let settings = parse(&[("WEBVPN_CREDENTIALS", ""), ("WEBVPN_OWN_ADDRESSES", " ")]).unwrap();
         assert!(settings.credentials.is_empty());
