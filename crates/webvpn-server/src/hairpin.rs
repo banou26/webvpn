@@ -86,15 +86,15 @@ impl Hairpin {
     /// second on a thread of its own, so an address a router advertisement adds later is the relay's own within a
     /// second. Call it once, before the relay takes sessions. The thread ends within a second of `self` being dropped.
     ///
-    /// The list is `/proc/net/if_inet6` on Linux, and what `getifaddrs` gives on macOS and the other Apple systems. An
-    /// error means the kernel's list exists but could not be read or parsed; it names no address. A Linux kernel with
-    /// IPv6 off has no list, which reads as no IPv6. A failed later read keeps the addresses read before. On another
-    /// system, Windows among them, it reads nothing, starts no thread and adds no address.
+    /// The list is `/proc/net/if_inet6` on Linux, and what `getifaddrs` gives on macOS. An error means the kernel's
+    /// list exists but could not be read or parsed; it names no address. A Linux kernel with IPv6 off has no list,
+    /// which reads as no IPv6. A failed later read keeps the addresses read before. On another system, Windows among
+    /// them, it reads nothing, starts no thread and adds no address.
     pub fn watch_kernel_ipv6(&self) -> std::io::Result<()> {
         if cfg!(target_os = "linux") {
             self.watch(KERNEL_IPV6.into())?;
         }
-        #[cfg(target_vendor = "apple")]
+        #[cfg(target_os = "macos")]
         self.watch_with(ifaddrs::read)?;
         Ok(())
     }
@@ -273,8 +273,8 @@ fn parse_if_inet6(text: &str) -> std::io::Result<Vec<(Ipv6Addr, u8)>> {
     Ok(global)
 }
 
-/// The kernel's IPv6 addresses as `getifaddrs` lists them, on macOS and the other Apple systems.
-#[cfg(target_vendor = "apple")]
+/// The kernel's IPv6 addresses as `getifaddrs` lists them, on macOS.
+#[cfg(target_os = "macos")]
 mod ifaddrs {
     use std::io::Error;
     use std::net::Ipv6Addr;
@@ -892,11 +892,11 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     }
 
     #[test]
-    fn the_system_s_list_is_watched_on_linux_and_apple_systems() {
+    fn the_system_s_list_is_watched_on_linux_and_macos() {
         let hairpin = Hairpin::new(vec![ip("203.0.113.7")], Vec::new());
         hairpin.watch_kernel_ipv6().unwrap();
         // the reader's thread holds the only weak reference to the addresses
-        let watched = cfg!(any(target_os = "linux", target_vendor = "apple"));
+        let watched = cfg!(any(target_os = "linux", target_os = "macos"));
         assert_eq!(Arc::weak_count(&hairpin.own), usize::from(watched), "a reader is running");
         let own = hairpin.own_addresses();
         assert_eq!(own[0], ip("203.0.113.7"));
@@ -916,7 +916,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         assert_eq!(read, global);
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_system_reader_keeps_what_linux_lists_with_scope_00() {
         for kept in ["3000:1:2::5", "2001:db8::1", "fd00::1", "2002:b00:7::1"] {
@@ -928,7 +928,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         }
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_netmask_spells_its_prefix_length() {
         for (netmask, length) in [
@@ -945,7 +945,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     }
 
     // A /64 netmask that stops after its last nonzero byte, at a length of 16, followed by bytes that are not its own.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_netmask_is_read_to_its_length() {
         let mut bytes = [0xff_u8; 32];
