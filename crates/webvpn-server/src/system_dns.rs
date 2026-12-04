@@ -184,7 +184,7 @@ mod tests {
 
     /// What a test's computer gives: both families, an IPv4 address in its IPv6 form, and a repeat.
     fn found(_: &str) -> io::Result<Vec<IpAddr>> {
-        let found = ["2001:db8::1", "192.0.2.1", "192.0.2.2", "::ffff:192.0.2.3", "192.0.2.1"];
+        let found = ["2001:db8::1", "192.0.2.2", "192.0.2.1", "::ffff:192.0.2.3", "192.0.2.2"];
         Ok(found.map(|address| address.parse().unwrap()).to_vec())
     }
 
@@ -196,10 +196,11 @@ mod tests {
     #[test]
     fn an_a_question_is_answered_with_the_system_s_ipv4_addresses_in_its_order() {
         let asked = question("PuBlic.Example", A);
-        let reply = answer(&query(0x1234, RD, &asked), found);
-        let records = [a([192, 0, 2, 1]), a([192, 0, 2, 2]), a([192, 0, 2, 3])].concat();
+        // the query's AA and TC bits are set too, and the reply leaves them out
+        let reply = answer(&query(0x1234, RD | 0x06, &asked), found);
+        let records = [a([192, 0, 2, 2]), a([192, 0, 2, 1]), a([192, 0, 2, 3])].concat();
         assert_eq!(reply, [header(0x1234, RD, NOERROR, 1, 3), asked, records].concat());
-        assert_eq!(crate::dns::first_a_record(&reply), Some(Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(crate::dns::first_a_record(&reply), Some(Ipv4Addr::new(192, 0, 2, 2)));
     }
 
     #[test]
@@ -243,10 +244,12 @@ mod tests {
             assert_eq!(reply, [header(9, RD, NOTIMP, 1, 0), asked].concat());
         }
 
-        // opcode 2, a status request, with its opcode copied
-        let status = (2 << 3) | RD;
-        let reply = answer(&query(9, status, &question("example.com", A)), never);
-        assert_eq!(reply, header(9, status, NOTIMP, 0, 0));
+        // every opcode but 0, one bit of it at a time, with the opcode copied
+        for opcode in [1, 2, 4, 8] {
+            let flags = (opcode << 3) | RD;
+            let reply = answer(&query(9, flags, &question("example.com", A)), never);
+            assert_eq!(reply, header(9, flags, NOTIMP, 0, 0));
+        }
     }
 
     #[test]
