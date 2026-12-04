@@ -334,9 +334,11 @@ mod tests {
     use std::time::Duration;
 
     use futures::{SinkExt, StreamExt};
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::net::TcpSocket;
+    use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
-    use tokio::time::{sleep, timeout, Instant};
+    use tokio::time::{sleep, sleep_until, timeout, Instant};
     use tokio_rustls::client;
     use tokio_rustls::rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
     use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -350,7 +352,7 @@ mod tests {
     use crate::packet::tests::{ports, ports_back, v4, CLIENT_V4, CLIENT_V6};
     use crate::relay::STOPPING;
     use crate::tcp::tests::{answer, answers_then_resets};
-    use crate::tcp::{PEER_RESET_DISCARD_BYTES, PEER_RESET_GRACE};
+    use crate::tcp::{DRAIN_QUIET, PEER_RESET_DISCARD_BYTES};
     use crate::testing::{TestForwarder, WAIT};
     use crate::{Basic, Config, Counter};
 
@@ -696,7 +698,7 @@ mod tests {
         })
         .await;
         // nor later, for longer than a held upload waits for its download
-        let reset = timeout(Duration::from_secs(1), async {
+        let reset = timeout(2 * DRAIN_QUIET, async {
             while !matches!(client.raw().await, (kind::RESET, on, _) if on == stream) {}
         })
         .await;
@@ -715,7 +717,8 @@ mod tests {
         let (mut received, mut reset) = (data.len(), Some(reset));
 
         // The client keeps to its window and takes nothing of the download, which waits on it with the rest of the
-        // answer: past its limit the relay holds the upload, and resets the stream once the download waited.
+        // answer: past its limit the relay holds the upload, and resets the stream once the download waited, for
+        // DRAIN_QUIET on the mux, whose round trip the relay does not measure.
         let (mut sent, mut reset_at) = (0, None);
         let code = within(async {
             loop {
@@ -740,26 +743,64 @@ mod tests {
         .await;
         assert_eq!(code, webvpn_proto::reset::PEER_RESET.to_be_bytes());
         let (before, at) = reset_at.expect("the destination reset");
-        assert!(at.elapsed() >= PEER_RESET_GRACE, "the stream was reset {:?} after the destination", at.elapsed());
+        assert!(at.elapsed() >= DRAIN_QUIET, "the stream was reset {:?} after the destination", at.elapsed());
         // at least the limit after the failed write, and at most the window more
         let after = sent - before;
         assert!(sent >= PEER_RESET_DISCARD_BYTES, "the stream was reset after {sent} bytes of upload");
         assert!(after < PEER_RESET_DISCARD_BYTES + 2 * STREAM_WINDOW, "the relay took {after} bytes after the reset");
     }
 
+    /// A loopback proxy to `to` that holds what it carries for `one_way` each way, as a link with a round trip of twice
+    /// that.
+    async fn delayed(to: SocketAddr, one_way: Duration) -> SocketAddr {
+        async fn carry(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, one_way: Duration) {
+            let (queue, mut queued) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 64 * 1024];
+                while let Ok(n @ 1..) = from.read(&mut buf).await {
+                    if queue.send((Instant::now() + one_way, buf[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+            });
+            while let Some((due, bytes)) = queued.recv().await {
+                sleep_until(due).await;
+                if to.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let relay = TcpStream::connect(to).await.unwrap();
+            client.set_nodelay(true).unwrap();
+            relay.set_nodelay(true).unwrap();
+            let ((client_read, client_write), (relay_read, relay_write)) = (client.into_split(), relay.into_split());
+            tokio::spawn(carry(client_read, relay_write, one_way));
+            carry(relay_read, client_write, one_way).await;
+        });
+        address
+    }
+
     #[tokio::test]
-    async fn a_destination_reset_under_an_upload_gives_its_answer_to_a_client_that_reads_within_the_wait() {
+    async fn a_destination_reset_under_an_upload_gives_its_answer_to_a_distant_client_that_reads_within_the_wait() {
         const FRAME: usize = 16 * 1024;
+        // a round trip of 150 ms, which the relay does not measure on the mux
+        const ONE_WAY: Duration = Duration::from_millis(75);
         let (remote, reset) = answers_then_resets(answer(ANSWER)).await;
         let relay = relay(Config::default());
         let (address, _serving) = start(&relay, Options::default()).await;
-        let mut client = connect(address).await;
+        let mut client = connect(delayed(address, ONE_WAY).await).await;
         client.hello().await;
         let (socket, stream, mut window, mut data) = client.tcp_connect(remote).await;
         let mut reset = Some(reset);
 
         // The client keeps to its window and takes nothing of the download until the relay holds the upload: after a
-        // CREDIT that followed the reset, no frame for 30 ms.
+        // CREDIT that followed the reset, no frame for two round trips, longer than the CREDITs of a dropped upload
+        // leave between them. The CREDIT of its read then reaches the relay three round trips after the hold: past
+        // 250 ms, and within the DRAIN_QUIET the relay waits for it.
         within(async {
             let (mut sent, mut dropping) = (0, false);
             loop {
@@ -772,7 +813,7 @@ mod tests {
                     (sent, window) = (sent + FRAME, window - FRAME as u64);
                     continue;
                 }
-                match timeout(Duration::from_millis(30), client.raw()).await {
+                match timeout(4 * ONE_WAY, client.raw()).await {
                     Ok((kind::CREDIT, on, amount)) if on == stream => {
                         window += credit(&amount);
                         dropping |= reset.is_none();
@@ -780,7 +821,7 @@ mod tests {
                     Ok((kind::DATA, on, payload)) if on == stream => data.extend(payload),
                     Ok((kind::RESET, on, _)) if on == stream => panic!("the relay reset the stream before the read"),
                     Ok(_) => {}
-                    Err(_) if dropping => break,
+                    Err(_) if dropping && sent >= PEER_RESET_DISCARD_BYTES => break,
                     Err(_) => {}
                 }
             }

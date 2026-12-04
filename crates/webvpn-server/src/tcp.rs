@@ -61,10 +61,14 @@ pub(crate) const PEER_RESET_CLOSE_LIMIT: Duration = Duration::from_secs(5);
 pub(crate) const PEER_RESET_GRACE: Duration = Duration::from_millis(250);
 
 // What the relay reads and drops of the client's upload after a write to the peer failed, while the download still
-// carries what the peer sent before its reset: the client's writes go on, so a client that writes all it has before it
-// reads still gets that answer. Past it the relay holds the upload unread, and a write of the download that waits the
-// grace above for the client resets the stream, so a client that only writes learns of the reset. A download the
-// client keeps taking is never cut, since each write it takes starts the wait again.
+// carries what the peer sent before its reset: the client's writes go on, so a client that writes before it reads
+// still gets what of that answer the download holds. Past it the relay holds the upload unread, and a write of the
+// download that waits for the client resets the stream, so a client that writes on past it learns of the reset. The
+// write waits the grace above, or DRAIN_QUIET on a carrier that measures no round trip: on the mux each write waits
+// for a CREDIT a round trip away. A download the client keeps taking is never cut, since each write it takes starts
+// the wait again. Once the download passed on the peer's last bytes and met its reset, it resets the stream the grace
+// above later, held or not: over WebTransport that drops what the client has not read, and over the mux the client
+// still reads it first.
 pub(crate) const PEER_RESET_DISCARD_BYTES: usize = 4 * 1024 * 1024;
 
 /// Runs a socket a client asked for. `requests` yields its `TcpConnect` or `TcpConnectName` first.
@@ -215,7 +219,7 @@ where
                             biased;
                             write = to_client.write(&buf[written..n]) => write,
                             _ = &mut upload_held, if stall.is_none() => {
-                                stall = Some(grace());
+                                stall = Some(if session.transport.rtt().is_zero() { DRAIN_QUIET } else { grace() });
                                 continue;
                             }
                             _ = sleep(stall.unwrap_or_default()), if stall.is_some() => {
