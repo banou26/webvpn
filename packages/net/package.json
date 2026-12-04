@@ -1,6 +1,6 @@
 {
   "name": "@webvpn/net",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Node's net module for a web page, with its sockets on a WebVPN relay",
   "license": "MIT",
   "homepage": "https://webvpn.dev",
