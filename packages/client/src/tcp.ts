@@ -21,7 +21,7 @@ const PEER_RESET_WAIT_MS = 1000
  * Over the WebSocket mux, `readable` still gives them first. While the peer's bytes wait for a read of `readable`, the
  * relay reads and drops at most 4 MiB more of the writes, which all resolve, so only `readable` tells of the reset.
  * Past that the relay reads no more of the writes, and resets the stream once `readable` went unread for 250 ms plus
- * two round trips, at most 1 s, or for 1 s over the WebSocket mux. Once the stream is reset, the writes fail with
+ * two round trips, at most 1 s, or for 5 s over the WebSocket mux. Once the stream is reset, the writes fail with
  * `CONNECTION_RESET`: at once over the WebSocket mux, and over WebTransport when the relay stops the upload, at most
  * 5 s later.
  * `writable` carries bytes to the peer, and closing it is a half close: the peer reads its end, and `readable` stays
