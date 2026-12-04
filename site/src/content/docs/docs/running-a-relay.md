@@ -75,7 +75,7 @@ Every setting is optional. A boolean is `true` or `false`, and a list is comma s
 | `WEBVPN_HTTP_ADDRESS` | `127.0.0.1` | The address of the plain HTTP listener. |
 | `WEBVPN_HTTP_PORT` | `8080` | The port of the plain HTTP listener. |
 | `WEBVPN_OWN_ADDRESSES` | none | A list of the relay's own public addresses. See [own addresses](#own-addresses). |
-| `WEBVPN_WATCH_OWN_IPV6` | `false` | Reads the relay's own global IPv6 addresses from the system at start and every second after, and treats each as an own address. Linux only. |
+| `WEBVPN_WATCH_OWN_IPV6` | `false` | Reads the relay's own global IPv6 addresses from the system at start and every second after, and treats each as an own address. Linux and macOS only. |
 
 ### Certificate
 
@@ -352,6 +352,5 @@ On SIGTERM or SIGINT, the relay:
 - A UDP socket bound to one address, and not to `0.0.0.0` or `::`, ends when it disconnects from a peer, or connects while it already has one, if macOS moved it to another address. The relay answers the request first, then sends `Closed` with `ADDRESS_NOT_AVAILABLE`.
 - A UDP connect that fails on a socket that already has a peer leaves the socket with no peer. On Linux the socket keeps the peer it had.
 - A TTL of 0 is accepted. Linux refuses it.
-- `WEBVPN_WATCH_OWN_IPV6` does nothing.
 - [IP tunnels](#ip-tunnels) are not available, and their settings stop the program at start.
 - Over the WebSocket, connections get neither the 128 KiB bound on what waits unsent nor the 2 MiB receive window, so a large download can hold up the session's other sockets longer than on Linux.

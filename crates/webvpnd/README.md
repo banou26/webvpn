@@ -25,7 +25,7 @@ level (`info` by default).
 | `WEBVPN_HTTP_PORT` | `8080` | The port of the plain HTTP listener: `/health`, `/ready` (503 once the relay is stopping), `/metrics` in the Prometheus format, and `/cert-hash`, the SHA-256 of the certificate for `serverCertificateHashes`. |
 | `WEBVPN_CERT`, `WEBVPN_KEY` | none | The paths of a PEM certificate chain and of its private key. Set both or neither. Both carriers use them, and the files are read again every 60 seconds, so a renewed certificate is served without closing a session. With neither, the relay makes a self-signed certificate at start, which a browser takes only by its hash and for 14 days at most. |
 | `WEBVPN_OWN_ADDRESSES` | none | The relay's own public addresses. A client that connects to one of them reaches a socket another client bound on the relay, or is refused. With IP tunnels, a TCP connection to an IPv4 one on a tunnel's public port reaches that tunnel instead, when the setup step was given the same address in its `WEBVPN_OWN_ADDRESSES`: without it, that connection reaches whatever program of the host listens on the port. |
-| `WEBVPN_WATCH_OWN_IPV6` | `false` | Reads the relay's own global IPv6 addresses from the system every second, and treats them as own addresses. Linux only: on another system the setting does nothing. |
+| `WEBVPN_WATCH_OWN_IPV6` | `false` | Reads the relay's own global IPv6 addresses from the system every second, and treats them as own addresses. Linux and macOS only: on another system the setting does nothing. |
 | `WEBVPN_LISTEN` | `true` | Lets clients listen for inbound TCP connections. |
 | `WEBVPN_DNS_UPSTREAM` | none | The DNS over HTTPS endpoint (RFC 8484) that answers the clients' name lookups. Unset, empty or blank, the relay looks up no names. Any other value is taken as an endpoint: `webvpnd` asks neither the host's own resolver nor a plain DNS server. |
 | `WEBVPN_MAX_SOCKETS_PER_SESSION` | `4096` | Sockets one session may hold at once. |
@@ -69,6 +69,5 @@ The relay builds, serves and passes its tests on macOS too. A client can see the
 - A UDP socket bound to one address, not to `0.0.0.0` or `::`, comes out of a disconnect, or of a connect while it already has a peer, on another address, since macOS puts the unspecified address back. The relay answers the request, then ends the socket with `Closed` and `ADDRESS_NOT_AVAILABLE`.
 - A connect that fails on a UDP socket that already has a peer leaves the socket with no peer, where Linux keeps the one it had.
 - A TTL of 0 is accepted, where Linux refuses it.
-- `WEBVPN_WATCH_OWN_IPV6` does nothing.
 - IP tunnels are not available, and their settings stop the program at start.
 - Over the WebSocket, connections get neither the 128 KiB bound on what waits unsent nor the 2 MiB receive window, so a large download can hold up the session's other sockets longer than on Linux.
