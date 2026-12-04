@@ -12,6 +12,7 @@ mod hairpin;
 mod listener;
 mod metrics;
 mod packet;
+mod plain_dns;
 mod policy;
 mod relay;
 mod session;
