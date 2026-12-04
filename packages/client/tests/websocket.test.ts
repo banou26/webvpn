@@ -42,6 +42,20 @@ const sizes = (socket: FakeSocket, stream: number) => socket.frames(MuxKind.DATA
 
 const total = (socket: FakeSocket, stream: number) => sizes(socket, stream).reduce((sum, size) => sum + size, 0)
 
+// sets the mux's clock to 0, and returns a relay that credits all stream 3 holds at `at` ms, and what it then sent
+const clocked = (socket: FakeSocket) => {
+  let now = 0
+  vi.spyOn(performance, 'now').mockImplementation(() => now)
+  let credited = 0
+  return (at: number) => {
+    now = at
+    const from = total(socket, 3)
+    socket.receive(MuxKind.CREDIT, 3, u32(from - credited))
+    credited = from
+    return total(socket, 3) - from
+  }
+}
+
 // a TCP socket of a session over `socket`, on stream 7, whose OPEN gives `window`
 const tcpOver = async (socket: FakeSocket, window: number) => {
   const opening = openSession(await webSocketCarrier(socket as unknown as WebSocket))
@@ -110,19 +124,22 @@ describe('the WebSocket mux', () => {
     expect(sizes(socket, 3)).toEqual([16384, 16384, 8192])
   })
 
-  it('sends control frames at once, ahead of bulk data waiting for the socket\'s buffer to drain', async () => {
+  it('sends control frames and CREDITs at once, ahead of bulk data waiting for the socket\'s buffer to drain', async () => {
     vi.useFakeTimers()
     const { socket, control, open } = await mux()
-    const { writable } = await open(3)
+    const [one, two] = [await open(3), await open(5)]
     socket.bufferedAmount = 2 * 1024 * 1024
-    const written = writable.getWriter().write(Uint8Array.of(7))
+    const written = one.writable.getWriter().write(Uint8Array.of(7))
     await control.writable.getWriter().write(Uint8Array.of(1))
+    socket.receive(MuxKind.DATA, 5, Uint8Array.of(2, 3))
+    await two.readable.getReader().read()
     await vi.advanceTimersByTimeAsync(100)
-    expect(socket.sent.map(({ stream }) => stream)).toEqual([CONTROL_STREAM])
+    const kinds = () => socket.sent.map(({ kind, stream }) => [kind, stream])
+    expect(kinds()).toEqual([[MuxKind.DATA, CONTROL_STREAM], [MuxKind.CREDIT, 5]])
     socket.bufferedAmount = 0
     await vi.advanceTimersByTimeAsync(40)
     await written
-    expect(socket.sent.map(({ stream }) => stream)).toEqual([CONTROL_STREAM, 3])
+    expect(kinds()).toEqual([[MuxKind.DATA, CONTROL_STREAM], [MuxKind.CREDIT, 5], [MuxKind.DATA, 3]])
   })
 
   it('holds a stream with a window at 128 KiB sent and not credited until a CREDIT measures the way', async () => {
@@ -139,22 +156,12 @@ describe('the WebSocket mux', () => {
   })
 
   it('bounds a stream by twice what its CREDITs show in flight, or that and 128 KiB when more', async () => {
-    let now = 0
-    vi.spyOn(performance, 'now').mockImplementation(() => now)
     const { socket, open } = await mux()
+    const creditAll = clocked(socket)
     const { writable } = await open(3, MuxStreamType.TCP, 4 * 1024 * 1024)
     void writable.getWriter().write(new Uint8Array(3 * 1024 * 1024))
     await settle()
     expect(total(socket, 3)).toBe(128 * 1024)
-    let credited = 0
-    // credits what the stream holds at `at` ms, and returns what it sent on them
-    const creditAll = (at: number) => {
-      now = at
-      const from = total(socket, 3)
-      socket.receive(MuxKind.CREDIT, 3, u32(from - credited))
-      credited = from
-      return total(socket, 3) - from
-    }
     // credited 50 ms after it went, the shortest time yet: all it held was in flight, so it may send twice as much
     expect(creditAll(50)).toBe(256 * 1024)
     expect(creditAll(100)).toBe(512 * 1024)
@@ -162,6 +169,38 @@ describe('the WebSocket mux', () => {
     expect(creditAll(250)).toBe(Math.floor(2 * 512 * 1024 / 3))
     // 1000 ms, 20 times the shortest: a twentieth was in flight, and it may hold that and 128 KiB
     expect(creditAll(1250)).toBe(Math.floor(Math.floor(2 * 512 * 1024 / 3) / 20 + 128 * 1024))
+  })
+
+  it('measures the way by the shortest time any stream of the session took to its CREDIT', async () => {
+    let now = 0
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const { socket, open } = await mux()
+    const window = 4 * 1024 * 1024
+    const [one, two] = [await open(3, MuxStreamType.TCP, window), await open(5, MuxStreamType.TCP, window)]
+    void one.writable.getWriter().write(new Uint8Array(16384))
+    await settle()
+    now = 50
+    socket.receive(MuxKind.CREDIT, 3, u32(16384))
+    void two.writable.getWriter().write(new Uint8Array(3 * 1024 * 1024))
+    await settle()
+    expect(total(socket, 5)).toBe(128 * 1024)
+    now = 500
+    socket.receive(MuxKind.CREDIT, 5, u32(128 * 1024))
+    // 450 ms, nine times the session's shortest: a ninth of what it held was in flight
+    expect(total(socket, 5) - 128 * 1024).toBe(Math.floor(128 * 1024 / 9 + 128 * 1024))
+  })
+
+  it('counts a DATA frame shorter than 512 bytes as 512 in what the stream holds', async () => {
+    vi.spyOn(performance, 'now').mockReturnValue(0)
+    const { socket, open } = await mux()
+    const { writable } = await open(3, MuxStreamType.TCP, 4 * 1024 * 1024)
+    const writer = writable.getWriter()
+    await writer.write(new Uint8Array(10))
+    socket.receive(MuxKind.CREDIT, 3, u32(512))
+    void writer.write(new Uint8Array(400 * 1024))
+    await settle()
+    // the 512 it held were credited at once, so all were in flight: it holds nothing, and may hold 512 and 128 KiB
+    expect(total(socket, 3)).toBe(10 + 512 + 128 * 1024)
   })
 
   it('sends control frames and CREDITs at once, ahead of a stream\'s data that waits for its CREDITs', async () => {
@@ -305,6 +344,22 @@ describe('the WebSocket mux', () => {
     socket.receive(MuxKind.CREDIT, 3, u32(3072))
     await waiting
     expect(sizes(socket, 3)).toEqual([1024, 3072])
+  })
+
+  it('puts a stream a CREDIT brings back at the end of the turns', async () => {
+    vi.useFakeTimers()
+    const { socket, open } = await mux()
+    const [one, two] = [await open(3, MuxStreamType.TCP, 1024), await open(5)]
+    const waiting = one.writable.getWriter().write(new Uint8Array(4096))
+    await settle()
+    socket.bufferedAmount = 2 * 1024 * 1024
+    const written = two.writable.getWriter().write(new Uint8Array(20 * 1024))
+    socket.receive(MuxKind.CREDIT, 3, u32(3072))
+    socket.bufferedAmount = 0
+    await vi.advanceTimersByTimeAsync(40)
+    await Promise.all([waiting, written])
+    expect(socket.frames(MuxKind.DATA).map(({ stream, payload }) => [stream, payload.byteLength]))
+      .toEqual([[3, 1024], [5, 16384], [3, 3072], [5, 4096]])
   })
 
   it('rejects a write that waits for credit when the relay resets the stream', async () => {
