@@ -141,7 +141,7 @@ impl Resolver {
         let answer = async {
             let visitor_slot = visitor_slots.clone().acquire_owned().await.ok()?;
             let slot = self.slots.clone().acquire_owned().await.ok()?;
-            let answer: Vec<u8> = match &self.upstream {
+            let mut answer: Vec<u8> = match &self.upstream {
                 Upstream::Https { client, url } => {
                     let response = client
                         .post(url)
@@ -170,6 +170,10 @@ impl Resolver {
                     answer.await.ok()?
                 }
             };
+            // The answer may then wait, its slots free, with every other answer of its session, for a client that does
+            // not read. So it keeps its length and not the buffer it was read into: 64 KiB for a DNS server's
+            // datagram, 8 KiB for an endpoint's response.
+            answer.shrink_to_fit();
             (answer.len() <= MAX_ANSWER_BYTES).then_some(answer)
         };
         tokio::time::timeout(LOOKUP_TIMEOUT, answer).await.ok().flatten()
@@ -401,6 +405,18 @@ mod tests {
         let slots = Arc::new(Semaphore::new(1));
         assert_eq!(dns.lookup(&slots, query("longest.example")).await.map(|a| a.len()), Some(MAX_ANSWER_BYTES));
         assert_eq!(dns.lookup(&slots, query("oversized.example")).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_each_source_keeps_only_its_length_of_memory() {
+        let server = Server::start(plain::LOOPBACK, |_, query| vec![plain::answer(query, 1)], None).await;
+        let at_server = Resolver::new(&Dns::Server(server.address));
+        let (endpoint, _) = upstream().await;
+        let computer = Resolver::asking(|_| Ok(vec![IpAddr::from([192, 0, 2, 1])]));
+        for (what, dns) in [("server", at_server), ("endpoint", endpoint), ("computer", computer)] {
+            let answer = dns.lookup(&Arc::new(Semaphore::new(1)), query("public.example")).await.expect(what);
+            assert_eq!(answer.capacity(), answer.len(), "{what}");
+        }
     }
 
     #[test]
