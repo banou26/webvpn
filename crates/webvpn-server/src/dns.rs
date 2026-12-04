@@ -43,7 +43,9 @@ pub enum Dns {
     /// TCP when its answer is cut short, and its whole answer comes back, so every record type works. The lookup
     /// travels in clear text. On the way the message's id becomes a random one, which the answer must carry with the
     /// question asked, and the client's id is put back. A server that gives no answer is asked again every second, and
-    /// the lookup's socket closes when the client is answered `LOOKUP_FAILED` at 5 seconds.
+    /// the lookup's socket closes when the client is answered `LOOKUP_FAILED` at 5 seconds. Only a standard query is
+    /// sent: a message of another kind, such as an UPDATE or a NOTIFY, is answered `NOTIMP`, since the server would
+    /// take it from the relay's address.
     Server(SocketAddr),
     /// A DNS over HTTPS endpoint (RFC 8484), such as `https://dns.example/dns-query`. The client's whole DNS message is
     /// posted to it, and its whole answer comes back. The value is taken as it is given: one that names no endpoint,

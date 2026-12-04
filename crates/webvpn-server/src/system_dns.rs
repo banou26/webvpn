@@ -30,7 +30,7 @@ pub(crate) fn answer(query: &[u8], addresses: impl FnOnce(&str) -> io::Result<Ve
         return reply(query, FORMERR, None, &[]);
     }
     if flags & 0x78 != 0 {
-        return reply(query, NOTIMP, None, &[]);
+        return not_implemented(query);
     }
     let Some(end) = question_end(query) else { return reply(query, FORMERR, None, &[]) };
     let question = &query[12..end];
@@ -48,6 +48,12 @@ pub(crate) fn answer(query: &[u8], addresses: impl FnOnce(&str) -> io::Result<Ve
         }
     }
     reply(query, NOERROR, Some(question), &records)
+}
+
+/// `NOTIMP` for `query`, a message of a kind the relay does not pass on, such as an UPDATE or a NOTIFY: its id, kind
+/// and RD behind QR and RA, and no question or record.
+pub(crate) fn not_implemented(query: &[u8]) -> Vec<u8> {
+    reply(query, NOTIMP, None, &[])
 }
 
 // where the one question ends: the header counts one, its name is labels under 64 bytes each, so no pointer, and 255

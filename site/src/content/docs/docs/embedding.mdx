@@ -63,7 +63,7 @@ Each carrier re-exports the crate its types come from, at the version `webvpn-se
 | Form | What the relay does with a client's DNS message |
 | --- | --- |
 | `Dns::Https(url)` | Posts the whole message to a DNS over HTTPS endpoint (RFC 8484), and passes its whole answer back. |
-| `Dns::Server(address)` | Sends the whole message to one DNS server, at an IP address and port, over UDP, and over TCP when the answer is cut short, and passes its whole answer back. |
+| `Dns::Server(address)` | Sends the whole message, when it is a standard query, to one DNS server, at an IP address and port, over UDP, and over TCP when the answer is cut short, and passes its whole answer back. |
 | `Dns::System` | Reads the message's one question, asks the computer's own resolver for the name's addresses, and builds the answer. |
 
 With every form, a client is answered `LOOKUP_FAILED` when no answer came within 5 seconds, and a connection to a name dials the first IPv4 address of the answer where the policy allows. The relay holds at most 64 lookups at a time, and 16 for the sessions of one client address, and keeps and logs nothing of a lookup.
@@ -79,6 +79,7 @@ The library takes the form as it is given, with no rule of its own about an empt
 #### A DNS server
 
 - **Every record type.** The whole message goes through, and the whole answer comes back. On the way the message's id becomes a random one, an answer is taken only with that id and the question asked, and the client's id is put back. A server that gives no answer is asked again every second.
+- **Standard queries only.** A message of another kind, such as an UPDATE that changes a zone or a NOTIFY, is answered `NOTIMP` and never reaches the server, which may trust what comes from the relay's address.
 - **Clear text.** The lookup travels in clear text on the network between the relay and the server, which can read every name and change an answer. Use a server on the same computer, or one across a network you trust.
 - **Some networks send such questions to their own server.** A network may take every DNS question to port 53 to its own resolver, which then answers in place of the server named.
 - **Long answers need TCP.** A server cuts an answer longer than the client's message allows over UDP: 512 bytes for a query of `@webvpn/client`, which asks for no more. The relay then asks again over TCP. A server that does not answer over TCP gives no answer to a question whose answer is long, and the client is answered `LOOKUP_FAILED`.

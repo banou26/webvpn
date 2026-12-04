@@ -1,6 +1,7 @@
-//! Name lookups at one DNS server (`Dns::Server`): a client's whole DNS message goes to the server over UDP, and over
+//! Name lookups at one DNS server (`Dns::Server`): a client's whole DNS query goes to the server over UDP, and over
 //! TCP when the answer is cut short, and the server's whole answer comes back. Only the id is changed on the way and
-//! put back. To know the answer, the module reads the id, two flag bits, the question count and the bytes of the first
+//! put back. A message of another kind, such as an UPDATE or a NOTIFY, is answered `NOTIMP` and never sent. To know
+//! the answer, the module reads the id, the kind and two flag bits, the question count and the bytes of the first
 //! question, which it compares and never reads as a name. It keeps nothing and logs nothing of a lookup.
 
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -10,6 +11,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::{sleep_until, Instant};
+
+use crate::system_dns;
 
 // A send with no answer goes again a second later, so the caller's 5 seconds hold sends at 0, 1, 2, 3 and 4 s: a lost
 // datagram costs one second, a slow server is asked five times at most, and the last send has a second for its answer.
@@ -21,8 +24,9 @@ const MAX_MESSAGE: usize = u16::MAX as usize;
 
 const HEADER: usize = 12;
 
-// in the header's third byte: the message is an answer, and the answer is cut short
+// in the header's third byte: the message is an answer, its kind (0 for a standard query), and the answer is cut short
 const QR: u8 = 0x80;
+const OPCODE: u8 = 0x78;
 const TC: u8 = 0x02;
 
 /// The whole answer of the DNS server `server` to the DNS message `query`, under `query`'s own id, or `None` when
@@ -33,12 +37,17 @@ const TC: u8 = 0x02;
 /// the query's first question is taken, and any other is ignored. A refusal (nothing listens at `server`) ends the
 /// wait for that send, and ends the lookup only after the last send. An answer cut short is asked again over TCP from
 /// the same server, under the same checks, and a server that refuses TCP gives `None`. A query shorter than a header,
-/// or whose first question is cut short or holds a compression pointer, gives `None` and is never sent.
+/// or whose first question is cut short or holds a compression pointer, gives `None` and is never sent. A message that
+/// is not a standard query, such as an UPDATE or a NOTIFY, is answered `NOTIMP` and never sent.
 ///
 /// Silence never ends it: the caller bounds the lookup and drops the future, which closes its socket at once. It holds
 /// no thread, spawns no task and keeps nothing between lookups.
 pub(crate) async fn forward(server: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
     let question = question(query)?;
+    // the server would take an UPDATE or a NOTIFY from the relay's address, which a server may trust to change a zone
+    if query[2] & OPCODE != 0 {
+        return Some(system_dns::not_implemented(query));
+    }
     let mut sent = query.to_vec();
     sent[..2].copy_from_slice(&random_id());
     let mut answer = over_udp(server, &sent, question).await?;
@@ -475,5 +484,19 @@ pub(crate) mod tests {
         }
         assert_eq!(lookup(server.address, &asked).await, Some(answer(&asked, 1)));
         assert_eq!(server.queries().len(), 1, "only the readable query reached the server");
+    }
+
+    #[tokio::test]
+    async fn a_message_that_is_not_a_standard_query_is_answered_notimp_and_never_sent() {
+        let server = Server::start(LOOPBACK, |_, query| vec![answer(query, 1)], None).await;
+        let asked = query(0x1234, "public.example");
+        // IQUERY, STATUS, NOTIFY and UPDATE, whose zone reads as a question
+        for opcode in [1, 2, 4, 5] {
+            let mut other = asked.clone();
+            other[2] |= opcode << 3;
+            let notimp = vec![0x12, 0x34, QR | opcode << 3 | 1, 0x84, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(lookup(server.address, &other).await, Some(notimp), "opcode {opcode}");
+        }
+        assert!(server.queries().is_empty(), "{:?}", server.queries());
     }
 }
