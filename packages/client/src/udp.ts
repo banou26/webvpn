@@ -1,7 +1,7 @@
-import type { ClosedBy, Context, Opened, SocketStream } from './context'
-import type { Address, UdpOption, UdpPacket } from './protocol'
+import type { ClosedBy, Context, Opened, SocketStream } from './context.js'
+import type { Address, UdpOption, UdpPacket } from './protocol/index.js'
 
-import { framed, noop, ok, readU32, u32, WebVpnError } from './context'
+import { framed, noop, ok, readU32, u32, WebVpnError } from './context.js'
 import {
   decodeUdpPacket,
   encodeFramedUdpPacket,
@@ -9,7 +9,7 @@ import {
   ErrorCode,
   MAX_UDP_PAYLOAD_BYTES,
   ProtocolError,
-} from './protocol'
+} from './protocol/index.js'
 
 // what a socket and the whole session may hold of packets nobody read yet; a packet past either is dropped, so a
 // slow reader of one socket holds back nothing else. Each packet counts at least this many bytes.

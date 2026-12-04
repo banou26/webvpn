@@ -1,11 +1,11 @@
 import type { Address, ClosedBy, UdpOption, UdpSocket } from '@webvpn/client'
-import type { Provider } from './index'
+import type { Provider } from './index.js'
 
 import { dnsAddresses, dnsQuery, ErrorCode, formatIp, parseIp, WebVpnError } from '@webvpn/client'
 import { Buffer } from 'buffer'
 import { EventEmitter } from 'events'
 
-import { lookupError, nodeError, systemError } from './errors'
+import { lookupError, nodeError, systemError } from './errors.js'
 
 type Type = 'udp4' | 'udp6'
 type Endpoint = { address: string, family: 'IPv4' | 'IPv6', port: number }

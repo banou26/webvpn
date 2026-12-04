@@ -2,7 +2,7 @@
   "name": "@webvpn/examples",
   "version": "0.0.0",
   "private": true,
-  "description": "The code samples of the WebVPN site, type-checked against the packages' sources",
+  "description": "The code samples of the WebVPN site, type-checked against the packages' sources and against their builds",
   "license": "MIT",
   "type": "module",
   "scripts": {

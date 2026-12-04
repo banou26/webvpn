@@ -1,7 +1,9 @@
+// loads Node's types for a project that names none in its `types`: this package's types are written with them
+/// <reference types="node" preserve="true" />
 import type { Session } from '@webvpn/client'
 import type * as NodeNet from 'node:net'
 
-import { build } from './net'
+import { build } from './net.js'
 
 /**
  * What the module needs of a relay. A `@webvpn/client` `Session` is one as it is. A host name given to `connect` goes

@@ -1,6 +1,6 @@
-import type { Carrier, CloseInfo, Duplex } from './context'
+import type { Carrier, CloseInfo, Duplex } from './context.js'
 
-import { closeError, readU32, u32, WebVpnError, within } from './context'
+import { closeError, readU32, u32, WebVpnError, within } from './context.js'
 import {
   CloseCode,
   CONTROL_STREAM,
@@ -10,7 +10,7 @@ import {
   MIN_DATA_COUNT,
   MuxKind,
   MuxStreamType,
-} from './protocol'
+} from './protocol/index.js'
 
 const OPEN_TIMEOUT_MS = 6000
 const MAX_DATA_BYTES = 256 * 1024

@@ -1,9 +1,9 @@
-import type { Carrier, CloseInfo, Duplex } from './context'
+import type { Carrier, CloseInfo, Duplex } from './context.js'
 
 import { createWritable, setOutgoingMaxBufferedDatagrams } from '@banou/ponyfill/webtransport'
 
-import { noop, within } from './context'
-import { CloseCode, ErrorCode } from './protocol'
+import { noop, within } from './context.js'
+import { CloseCode, ErrorCode } from './protocol/index.js'
 
 // Chromium's default of 1 makes each awaited datagram write wait a task turn: on a busy event loop 2,000 writes took
 // 2.0 s, and about 40 ms at 256 (measured 2026-10-11)

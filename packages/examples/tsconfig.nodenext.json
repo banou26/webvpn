@@ -1,0 +1,14 @@
+{
+  // The samples against the built packages, as a project on Node's own module resolution reads their types. The root
+  // build runs it last. It has no `paths`, names no `types` and does not skip the packages' type files, so it fails
+  // when a package's types no longer resolve by themselves.
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "lib": ["esnext", "dom", "dom.iterable"],
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["src"]
+}

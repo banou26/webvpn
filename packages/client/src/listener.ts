@@ -1,9 +1,9 @@
-import type { ClosedBy, Context, Opened } from './context'
-import type { Address } from './protocol'
-import type { TcpSocket } from './tcp'
+import type { ClosedBy, Context, Opened } from './context.js'
+import type { Address } from './protocol/index.js'
+import type { TcpSocket } from './tcp.js'
 
-import { noop, ok } from './context'
-import { tcpSocket } from './tcp'
+import { noop, ok } from './context.js'
+import { tcpSocket } from './tcp.js'
 
 const ACCEPTED_STREAM_MS = 30_000
 

@@ -1,7 +1,9 @@
+// loads Node's types for a project that names none in its `types`: this package's types are written with them
+/// <reference types="node" preserve="true" />
 import type { Address, Session, UdpSocket } from '@webvpn/client'
 import type * as NodeDgram from 'node:dgram'
 
-import { build } from './dgram'
+import { build } from './dgram.js'
 
 /**
  * What the module needs of a relay. A `@webvpn/client` `Session` is one as it is, and so is a stack from `openStack`.

@@ -1,10 +1,10 @@
-import type { Session } from './session'
+import type { Session } from './session.js'
 
-import { WebVpnError } from './context'
-import { CloseCode } from './protocol'
-import { openSession } from './session'
-import { webSocketCarrier } from './websocket'
-import { webTransportCarrier } from './webtransport'
+import { WebVpnError } from './context.js'
+import { CloseCode } from './protocol/index.js'
+import { openSession } from './session.js'
+import { webSocketCarrier } from './websocket.js'
+import { webTransportCarrier } from './webtransport.js'
 
 const WEBTRANSPORT_TIMEOUT_MS = 4000
 

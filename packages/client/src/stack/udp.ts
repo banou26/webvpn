@@ -1,12 +1,12 @@
-import type { ClosedBy } from '../context'
-import type { Address } from '../protocol'
-import type { UdpDatagram, UdpSocket } from '../udp'
-import type { Engine } from './engine'
-import type { Buffers } from './tcp'
+import type { ClosedBy } from '../context.js'
+import type { Address } from '../protocol/index.js'
+import type { UdpDatagram, UdpSocket } from '../udp.js'
+import type { Engine } from './engine.js'
+import type { Buffers } from './tcp.js'
 
-import { noop, WebVpnError } from '../context'
-import { ErrorCode } from '../protocol'
-import { changes, stackError, unmapped } from './engine'
+import { noop, WebVpnError } from '../context.js'
+import { ErrorCode } from '../protocol/index.js'
+import { changes, stackError, unmapped } from './engine.js'
 
 const same = (one: Address, other: Address) =>
   one.port === other.port && one.ip.byteLength === other.ip.byteLength && one.ip.every((byte, at) => byte === other.ip[at])

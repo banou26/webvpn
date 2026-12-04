@@ -31,7 +31,7 @@ npm install @webvpn/client
 npm install @webvpn/net @webvpn/dgram
 ```
 
-Each package ships its JavaScript as an ES module, with its types. The types resolve with TypeScript's `moduleResolution` set to `bundler`.
+Each package ships its JavaScript as an ES module, with its types. From an ES module (`"type": "module"` or a `.mts` file), the types resolve with TypeScript's `moduleResolution` set to `bundler`, `node16` or `nodenext`, and they need the `dom` lib. `@webvpn/net` and `@webvpn/dgram` describe their sockets with Node's own types, so they load `@types/node`, and with it Node's global declarations: `setTimeout`, for one, then returns a `Timeout` in the project's types.
 
 ## Connect to a relay
 

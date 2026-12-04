@@ -1,6 +1,6 @@
-import type { Address } from './wire'
+import type { Address } from './wire.js'
 
-import { addressFamily, ProtocolError, reader } from './wire'
+import { addressFamily, ProtocolError, reader } from './wire.js'
 
 /** The longest payload a `UdpPacket` carries. */
 export const MAX_UDP_PAYLOAD_BYTES = 64 * 1024

@@ -1,10 +1,10 @@
-import type { ClosedBy } from '../context'
-import type { IpTunnel } from '../ip'
-import type { Address } from '../protocol'
+import type { ClosedBy } from '../context.js'
+import type { IpTunnel } from '../ip.js'
+import type { Address } from '../protocol/index.js'
 
-import { parseIp } from '../address'
-import { noop, WebVpnError } from '../context'
-import { ErrorCode } from '../protocol'
+import { parseIp } from '../address.js'
+import { noop, WebVpnError } from '../context.js'
+import { ErrorCode } from '../protocol/index.js'
 import wasm from './wasm.js'
 
 // the crate's shared buffer: a packet of up to 65535 bytes, or a UDP payload of 65536 behind its address

@@ -1,9 +1,9 @@
-import type { ClosedBy, Context, SocketStream } from './context'
-import type { RelayPacket } from './protocol'
+import type { ClosedBy, Context, SocketStream } from './context.js'
+import type { RelayPacket } from './protocol/index.js'
 
-import { formatIp } from './address'
-import { framed, noop, ok, unexpected, WebVpnError } from './context'
-import { decodeIpFrame, encodeIpFrame, ErrorCode, MIN_MTU } from './protocol'
+import { formatIp } from './address.js'
+import { framed, noop, ok, unexpected, WebVpnError } from './context.js'
+import { decodeIpFrame, encodeIpFrame, ErrorCode, MIN_MTU } from './protocol/index.js'
 
 // A socket of the stack sends what its window allows in one turn of the event loop, before the carrier takes any of
 // it, so the queue holds two default send buffers of 128 KiB: at 64 KiB one socket's burst did not fit, and one upload

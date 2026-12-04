@@ -1,14 +1,14 @@
-import type { Carrier, CloseInfo, Context, Opened, Opens, Owner, Request, SocketStream } from './context'
-import type { IpTunnel } from './ip'
-import type { TcpListener } from './listener'
-import type { Address, ClientPacket, RelayPacket } from './protocol'
-import type { TcpSocket } from './tcp'
-import type { UdpSocket } from './udp'
+import type { Carrier, CloseInfo, Context, Opened, Opens, Owner, Request, SocketStream } from './context.js'
+import type { IpTunnel } from './ip.js'
+import type { TcpListener } from './listener.js'
+import type { Address, ClientPacket, RelayPacket } from './protocol/index.js'
+import type { TcpSocket } from './tcp.js'
+import type { UdpSocket } from './udp.js'
 
-import { closeError, concat, EMPTY, framed, noop, ok, readU32, unexpected, WebVpnError, within } from './context'
-import { dnsQuery } from './dns'
-import { ipTunnel } from './ip'
-import { tcpListener } from './listener'
+import { closeError, concat, EMPTY, framed, noop, ok, readU32, unexpected, WebVpnError, within } from './context.js'
+import { dnsQuery } from './dns.js'
+import { ipTunnel } from './ip.js'
+import { tcpListener } from './listener.js'
 import {
   CloseCode,
   compatible,
@@ -20,9 +20,9 @@ import {
   hello,
   MAX_CLIENT_FRAME_BYTES,
   ProtocolError,
-} from './protocol'
-import { tcpSocket } from './tcp'
-import { udpSocket } from './udp'
+} from './protocol/index.js'
+import { tcpSocket } from './tcp.js'
+import { udpSocket } from './udp.js'
 
 const AGENT = '@webvpn/client'
 

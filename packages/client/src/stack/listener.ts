@@ -1,12 +1,12 @@
-import type { ClosedBy } from '../context'
-import type { TcpListener } from '../listener'
-import type { Address } from '../protocol'
-import type { TcpSocket } from '../tcp'
-import type { Engine } from './engine'
-import type { Buffers } from './tcp'
+import type { ClosedBy } from '../context.js'
+import type { TcpListener } from '../listener.js'
+import type { Address } from '../protocol/index.js'
+import type { TcpSocket } from '../tcp.js'
+import type { Engine } from './engine.js'
+import type { Buffers } from './tcp.js'
 
-import { changes, stackError } from './engine'
-import { stackTcpSocket } from './tcp'
+import { changes, stackError } from './engine.js'
+import { stackTcpSocket } from './tcp.js'
 
 /**
  * Listens on `port` of the stack, which `local` names as a peer dials it, and gives the listener as a session's

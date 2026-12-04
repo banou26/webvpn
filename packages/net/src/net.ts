@@ -1,12 +1,12 @@
 import type { Address, TcpListener, TcpOption, TcpSocket } from '@webvpn/client'
 import type { DuplexOptions } from 'node:stream'
-import type { Provider } from './index'
+import type { Provider } from './index.js'
 
 import { dnsAddresses, dnsQuery, formatIp, parseIp, WebVpnError } from '@webvpn/client'
 import { EventEmitter } from 'events'
 import { Duplex } from 'readable-stream'
 
-import { lookupError, nodeError } from './errors'
+import { lookupError, nodeError } from './errors.js'
 
 type Endpoint = { address: string, family: string, port: number }
 type Connected = {

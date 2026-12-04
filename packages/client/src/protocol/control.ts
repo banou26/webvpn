@@ -1,8 +1,8 @@
-import type { TcpOption, UdpOption } from './options'
-import type { Address, Reader, Writer } from './wire'
+import type { TcpOption, UdpOption } from './options.js'
+import type { Address, Reader, Writer } from './wire.js'
 
-import { putTcpOption, putUdpOption, readTcpOption, readUdpOption } from './options'
-import { ProtocolError, reader, sized, writer } from './wire'
+import { putTcpOption, putUdpOption, readTcpOption, readUdpOption } from './options.js'
+import { ProtocolError, reader, sized, writer } from './wire.js'
 
 /** The version this package speaks. While the major is 0, peers need the same minor. */
 export const VERSION = { major: 0, minor: 1 } as const

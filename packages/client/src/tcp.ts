@@ -1,8 +1,8 @@
-import type { Context, SocketStream } from './context'
-import type { Address, TcpOption } from './protocol'
+import type { Context, SocketStream } from './context.js'
+import type { Address, TcpOption } from './protocol/index.js'
 
-import { EMPTY, noop, ok, streamErrorCode, WebVpnError } from './context'
-import { ErrorCode, ResetCode } from './protocol'
+import { EMPTY, noop, ok, streamErrorCode, WebVpnError } from './context.js'
+import { ErrorCode, ResetCode } from './protocol/index.js'
 
 // Firefox 151 fails a stream's upload as the relay resets its download, and that error came up to 20 ms ahead of the
 // reset (36 of 256 sockets writing as their peer reset, on a machine at load 40, measured 2026-11-11), so a failed

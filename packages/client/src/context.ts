@@ -1,6 +1,6 @@
-import type { Address, ClientPacket, RelayPacket, UdpPacket } from './protocol'
+import type { Address, ClientPacket, RelayPacket, UdpPacket } from './protocol/index.js'
 
-import { CloseCode, ErrorCode } from './protocol'
+import { CloseCode, ErrorCode } from './protocol/index.js'
 
 /**
  * A request the relay refused, or one the client refused on its own: a feature the relay has off, no answer in

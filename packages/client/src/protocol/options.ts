@@ -1,6 +1,6 @@
-import type { Reader, Writer } from './wire'
+import type { Reader, Writer } from './wire.js'
 
-import { sized } from './wire'
+import { sized } from './wire.js'
 
 /**
  * A TCP socket option a client may set. `unknown` holds the tag of an option this package does not name, which a

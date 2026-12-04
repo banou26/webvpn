@@ -1,10 +1,10 @@
-import type { Address } from '../protocol'
-import type { TcpSocket } from '../tcp'
-import type { WebVpnError } from '../context'
-import type { Engine } from './engine'
+import type { Address } from '../protocol/index.js'
+import type { TcpSocket } from '../tcp.js'
+import type { WebVpnError } from '../context.js'
+import type { Engine } from './engine.js'
 
-import { ErrorCode } from '../protocol'
-import { changes, stackError, TcpState, unmapped } from './engine'
+import { ErrorCode } from '../protocol/index.js'
+import { changes, stackError, TcpState, unmapped } from './engine.js'
 
 const CHUNK_BYTES = 64 * 1024
 

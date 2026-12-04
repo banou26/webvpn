@@ -1,12 +1,12 @@
-import type { Address } from '../protocol'
-import type { Engine } from './engine'
-import type { Buffers } from './tcp'
+import type { Address } from '../protocol/index.js'
+import type { Engine } from './engine.js'
+import type { Buffers } from './tcp.js'
 
-import { concat, EMPTY, noop, WebVpnError } from '../context'
-import { pastName } from '../dns'
-import { ErrorCode } from '../protocol'
-import { stackConnect } from './tcp'
-import { stackUdpBind } from './udp'
+import { concat, EMPTY, noop, WebVpnError } from '../context.js'
+import { pastName } from '../dns.js'
+import { ErrorCode } from '../protocol/index.js'
+import { stackConnect } from './tcp.js'
+import { stackUdpBind } from './udp.js'
 
 // the share of the whole time the first query waits for its answer before it is asked again
 const RETRY_SHARE = 0.4
