@@ -56,6 +56,19 @@ const clocked = (socket: FakeSocket) => {
   }
 }
 
+// the client's requests on the control stream
+const requests = (socket: FakeSocket) =>
+  socket.frames(MuxKind.DATA, CONTROL_STREAM).map(({ payload }) => decodeClientPacket(payload)!.packet)
+
+// the bytes of stream 7 sent ahead of the first request of `type`, or undefined before that request
+const ahead = (socket: FakeSocket, type: string) => {
+  const at = socket.sent.findIndex(({ kind, stream, payload }) =>
+    kind === MuxKind.DATA && stream === CONTROL_STREAM && decodeClientPacket(payload)!.packet.type === type)
+  if (at < 0) return undefined
+  return socket.sent.slice(0, at).reduce((sum, { kind, stream, payload }) =>
+    kind === MuxKind.DATA && stream === 7 ? sum + payload.byteLength : sum, 0)
+}
+
 // a TCP socket of a session over `socket`, on stream 7, whose OPEN gives `window`
 const tcpOver = async (socket: FakeSocket, window: number) => {
   const opening = openSession(await webSocketCarrier(socket as unknown as WebSocket))
@@ -519,6 +532,48 @@ describe('the WebSocket mux', () => {
     expect(written).toBe(reason)
     expect(aborted).toBe(true)
     expect(socket.frames(MuxKind.DATA, 7)).toEqual([])
+  })
+
+  it('sends a TCP socket\'s close after the write in flight, which waits for the relay\'s CREDITs', async () => {
+    const socket = new FakeSocket()
+    const tcp = await tcpOver(socket, 4 * 1024 * 1024)
+    void tcp.writable.getWriter().write(new Uint8Array(1024 * 1024))
+    await settle()
+    expect(total(socket, 7)).toBe(128 * 1024)
+    let closed = false
+    const closing = tcp.close().then(() => { closed = true })
+    await settle()
+    expect(ahead(socket, 'tcpClose')).toBeUndefined()
+    for (let credited = 0, turn = 0; turn < 20 && total(socket, 7) < 1024 * 1024; turn++) {
+      const held = total(socket, 7) - credited
+      socket.receive(MuxKind.CREDIT, 7, u32(held))
+      credited += held
+      await settle()
+    }
+    await settle()
+    expect(ahead(socket, 'tcpClose')).toBe(1024 * 1024)
+    expect(closed).toBe(false)
+    const { id } = requests(socket).at(-1) as { id: number }
+    socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket({ type: 'ok', id }))
+    await closing
+  })
+
+  it('sends a TCP socket\'s close after 10 s when its write gets no CREDIT, and a reset at once', async () => {
+    vi.useFakeTimers()
+    const sockets = [new FakeSocket(), new FakeSocket()]
+    const [late, stopped] = await Promise.all(sockets.map((socket) => tcpOver(socket, 4 * 1024 * 1024)))
+    for (const tcp of [late!, stopped!]) void tcp.writable.getWriter().write(new Uint8Array(1024 * 1024)).catch(noop)
+    void late!.close().catch(noop)
+    await vi.advanceTimersByTimeAsync(9999)
+    expect(ahead(sockets[0]!, 'tcpClose')).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(ahead(sockets[0]!, 'tcpClose')).toBe(128 * 1024)
+    void stopped!.close().catch(noop)
+    void stopped!.reset().catch(noop)
+    await settle()
+    expect(ahead(sockets[1]!, 'tcpReset')).toBe(128 * 1024)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(requests(sockets[1]!).map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpReset'])
   })
 
   it('finishes and resets streams both ways', async () => {

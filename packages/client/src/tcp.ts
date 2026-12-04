@@ -1,7 +1,7 @@
 import type { Context, SocketStream } from './context.js'
 import type { Address, TcpOption } from './protocol/index.js'
 
-import { EMPTY, noop, ok, streamErrorCode, WebVpnError } from './context.js'
+import { EMPTY, noop, ok, streamErrorCode, WebVpnError, within } from './context.js'
 import { ErrorCode, ResetCode } from './protocol/index.js'
 
 // Firefox 151 fails a stream's upload as the relay resets its download, and that error came up to 20 ms ahead of the
@@ -41,13 +41,21 @@ export type TcpSocket = {
   readable: ReadableStream<Uint8Array>,
   writable: WritableStream<Uint8Array>,
   setOption: (option: TcpOption) => Promise<void>,
-  /** Ends the connection in order: the relay sends the peer what it holds of this side, then closes. */
+  /**
+   * Ends the connection in order: the relay sends the peer what it holds of this side, then closes. Over the WebSocket
+   * mux it first waits up to 10 seconds for the write in flight to go out, since that write may wait for credit.
+   */
   close: () => Promise<void>,
   /** Ends the connection with a reset toward the peer, dropping what was not sent. */
   reset: () => Promise<void>,
 }
 
 const peerReset = () => new WebVpnError(ErrorCode.CONNECTION_RESET, 'the peer reset the connection')
+
+// The WebSocket mux holds part of a write back until the relay's credit, so a TcpClose sent at once would reach the
+// relay ahead of those bytes, and the relay stops passing on a closed socket's bytes once they pause for about 100 ms,
+// or after 5 s. So a close first waits for the write in flight, as long as the session waits for an answer.
+const CLOSE_WAIT_MS = 10_000
 
 export const tcpSocket = (
   context: Context,
@@ -150,7 +158,13 @@ export const tcpSocket = (
     readable,
     writable,
     setOption: (option) => context.request({ type: 'tcpSetOption', socket, option }, ok),
-    close: () => end('tcpClose'),
+    // outside `end`, so that a reset asked for during the wait goes at once
+    close: async () => {
+      if (!ending && context.carrier.kind === 'websocket') {
+        await within(writer.ready, CLOSE_WAIT_MS, ErrorCode.TIMED_OUT, 'the write did not go out').catch(noop)
+      }
+      return end('tcpClose')
+    },
     reset: () => end('tcpReset'),
   }
 }
