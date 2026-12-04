@@ -64,12 +64,20 @@ pub(crate) const PEER_RESET_GRACE: Duration = Duration::from_millis(250);
 // carries what the peer sent before its reset: the client's writes go on, so a client that writes before it reads
 // still gets what of that answer the download holds. Past it the relay holds the upload unread, and a write of the
 // download that waits for the client resets the stream, so a client that writes on past it learns of the reset. The
-// write waits the grace above, or DRAIN_QUIET on a carrier that measures no round trip: on the mux each write waits
-// for a CREDIT a round trip away. A download the client keeps taking is never cut, since each write it takes starts
-// the wait again. Once the download passed on the peer's last bytes and met its reset, it resets the stream the grace
-// above later, held or not: over WebTransport that drops what the client has not read, and over the mux the client
-// still reads it first.
+// write waits the grace above, or PEER_RESET_MUX_WAIT on a carrier that measures no round trip. A download the client
+// keeps taking is never cut, since each write it takes starts the wait again. Once the download passed on the peer's
+// last bytes and met its reset, it resets the stream the grace above later, held or not: over WebTransport that drops
+// what the client has not read, and over the mux the client still reads it first.
 pub(crate) const PEER_RESET_DISCARD_BYTES: usize = 4 * 1024 * 1024;
+
+// How long a write of the download waits for the client once the upload is held, on a carrier that measures no round
+// trip: the WebSocket mux. There the CREDIT of a page's read goes out behind what the client already sent of its
+// uploads, which the client bounds for each stream to about 128 KiB plus what is in flight, and 5 s lets that pass on
+// an uplink of about 250 kbit/s. A carrier that measures its round trip, WebTransport, keeps PEER_RESET_GRACE plus two
+// round trips, at most DRAIN_QUIET, since its flow control frames do not wait behind stream data. A page that only
+// writes over the mux then learns of the reset 5 s after the hold, about as late as over WebTransport, where the relay
+// stops the upload up to PEER_RESET_CLOSE_LIMIT after it resets the stream.
+pub(crate) const PEER_RESET_MUX_WAIT: Duration = Duration::from_secs(5);
 
 /// Runs a socket a client asked for. `requests` yields its `TcpConnect` or `TcpConnectName` first.
 pub(crate) async fn connect<T: Transport, S: Session>(
@@ -195,6 +203,7 @@ where
     // that met it first tells the read side that the end is a reset.
     let peer_failed = &AtomicBool::new(false);
     let grace = || (PEER_RESET_GRACE + 2 * session.transport.rtt()).min(DRAIN_QUIET);
+    let held_wait = || if session.transport.rtt().is_zero() { PEER_RESET_MUX_WAIT } else { grace() };
 
     let (hold, mut upload_held) = oneshot::channel::<()>();
     let mut hold = Some(hold);
@@ -219,7 +228,7 @@ where
                             biased;
                             write = to_client.write(&buf[written..n]) => write,
                             _ = &mut upload_held, if stall.is_none() => {
-                                stall = Some(if session.transport.rtt().is_zero() { DRAIN_QUIET } else { grace() });
+                                stall = Some(held_wait());
                                 continue;
                             }
                             _ = sleep(stall.unwrap_or_default()), if stall.is_some() => {

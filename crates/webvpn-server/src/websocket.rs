@@ -352,7 +352,7 @@ mod tests {
     use crate::packet::tests::{ports, ports_back, v4, CLIENT_V4, CLIENT_V6};
     use crate::relay::STOPPING;
     use crate::tcp::tests::{answer, answers_then_resets};
-    use crate::tcp::{DRAIN_QUIET, PEER_RESET_DISCARD_BYTES};
+    use crate::tcp::{PEER_RESET_DISCARD_BYTES, PEER_RESET_MUX_WAIT};
     use crate::testing::{TestForwarder, WAIT};
     use crate::{Basic, Config, Counter};
 
@@ -698,7 +698,7 @@ mod tests {
         })
         .await;
         // nor later, for longer than a held upload waits for its download
-        let reset = timeout(2 * DRAIN_QUIET, async {
+        let reset = timeout(PEER_RESET_MUX_WAIT + Duration::from_millis(500), async {
             while !matches!(client.raw().await, (kind::RESET, on, _) if on == stream) {}
         })
         .await;
@@ -717,34 +717,41 @@ mod tests {
         let (mut received, mut reset) = (data.len(), Some(reset));
 
         // The client keeps to its window and takes nothing of the download, which waits on it with the rest of the
-        // answer: past its limit the relay holds the upload, and resets the stream once the download waited, for
-        // DRAIN_QUIET on the mux, whose round trip the relay does not measure.
-        let (mut sent, mut reset_at) = (0, None);
-        let code = within(async {
+        // answer: past its limit the relay holds the upload, and resets the stream once the download waited
+        // PEER_RESET_MUX_WAIT, on the mux, whose round trip the relay does not measure. The relay read every frame it
+        // credited before the hold, so the hold comes after the client sent the last of them.
+        let (mut sent, mut reset_at, mut credited, mut sent_at) = (0, None, 0, Vec::new());
+        let reading = timeout(PEER_RESET_MUX_WAIT + WAIT, async {
             loop {
                 if let Some(reset) = reset.take_if(|_| received >= STREAM_WINDOW) {
                     let _ = reset.send(());
-                    reset_at = Some((sent, Instant::now()));
+                    reset_at = Some(sent);
                 }
                 if window >= FRAME as u64 {
                     assert!(sent < 64 << 20, "the relay took 64 MiB after the destination's reset");
                     client.frame(kind::DATA, stream, &[3; FRAME]).await;
                     (sent, window) = (sent + FRAME, window - FRAME as u64);
+                    sent_at.push(Instant::now());
                     continue;
                 }
                 match client.raw().await {
-                    (kind::CREDIT, on, amount) if on == stream => window += credit(&amount),
+                    (kind::CREDIT, on, amount) if on == stream => {
+                        window += credit(&amount);
+                        credited += credit(&amount) as usize;
+                    }
                     (kind::DATA, on, payload) if on == stream => received += payload.len(),
-                    (kind::RESET, on, code) if on == stream => return code,
+                    (kind::RESET, on, code) if on == stream => return (code, Instant::now()),
                     _ => {}
                 }
             }
-        })
-        .await;
+        });
+        let (code, at) = reading.await.expect("the stream was reset in time");
         assert_eq!(code, webvpn_proto::reset::PEER_RESET.to_be_bytes());
-        let (before, at) = reset_at.expect("the destination reset");
-        assert!(at.elapsed() >= DRAIN_QUIET, "the stream was reset {:?} after the destination", at.elapsed());
+        let waited = at - sent_at[credited / FRAME - 1];
+        let most = PEER_RESET_MUX_WAIT + Duration::from_secs(1);
+        assert!((PEER_RESET_MUX_WAIT..most).contains(&waited), "the stream was reset {waited:?} after the last read");
         // at least the limit after the failed write, and at most the window more
+        let before = reset_at.expect("the destination reset");
         let after = sent - before;
         assert!(sent >= PEER_RESET_DISCARD_BYTES, "the stream was reset after {sent} bytes of upload");
         assert!(after < PEER_RESET_DISCARD_BYTES + 2 * STREAM_WINDOW, "the relay took {after} bytes after the reset");
@@ -800,7 +807,7 @@ mod tests {
         // The client keeps to its window and takes nothing of the download until the relay holds the upload: after a
         // CREDIT that followed the reset, no frame for two round trips, longer than the CREDITs of a dropped upload
         // leave between them. The CREDIT of its read then reaches the relay three round trips after the hold: past
-        // 250 ms, and within the DRAIN_QUIET the relay waits for it.
+        // 250 ms, and within the PEER_RESET_MUX_WAIT the relay waits for it.
         within(async {
             let (mut sent, mut dropping) = (0, false);
             loop {
@@ -828,6 +835,70 @@ mod tests {
         })
         .await;
         // It then reads: it credits what it took, and each DATA frame as it comes.
+        client.frame(kind::CREDIT, stream, &(data.len() as u32).to_be_bytes()).await;
+        let code = within(async {
+            loop {
+                match client.raw().await {
+                    (kind::DATA, on, payload) if on == stream => {
+                        client.frame(kind::CREDIT, stream, &(payload.len() as u32).to_be_bytes()).await;
+                        data.extend(payload);
+                    }
+                    (kind::RESET, on, code) if on == stream => return code,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert_eq!(code, webvpn_proto::reset::PEER_RESET.to_be_bytes());
+        let whole = [&socket.to_be_bytes()[..], &answer(ANSWER)].concat();
+        assert!(data == whole, "the client got {} bytes, not the {} of the id and the answer", data.len(), whole.len());
+    }
+
+    // On a slow uplink the CREDIT of a read goes out behind what the client sent of its upload before it, about
+    // 150 KiB, which takes more than a second under about 1.1 Mbit/s. This client sends nothing for 2 s instead.
+    #[tokio::test]
+    async fn a_destination_reset_under_an_upload_gives_its_answer_to_a_client_that_first_reads_2_s_after_the_hold() {
+        const FRAME: usize = 16 * 1024;
+        // how long nothing comes on the stream before the client takes the upload for held
+        const QUIET: Duration = Duration::from_millis(250);
+        let (remote, reset) = answers_then_resets(answer(ANSWER)).await;
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+        let (socket, stream, mut window, mut data) = client.tcp_connect(remote).await;
+        let mut reset = Some(reset);
+
+        // The client keeps to its window and takes nothing of the download until the relay holds the upload: after a
+        // CREDIT that followed the reset, nothing for QUIET.
+        within(async {
+            let (mut sent, mut dropping) = (0, false);
+            loop {
+                if let Some(reset) = reset.take_if(|_| data.len() >= STREAM_WINDOW) {
+                    let _ = reset.send(());
+                }
+                if window >= FRAME as u64 {
+                    assert!(sent < 64 << 20, "the relay took 64 MiB after the destination's reset");
+                    client.frame(kind::DATA, stream, &[3; FRAME]).await;
+                    (sent, window) = (sent + FRAME, window - FRAME as u64);
+                    continue;
+                }
+                match timeout(QUIET, client.raw()).await {
+                    Ok((kind::CREDIT, on, amount)) if on == stream => {
+                        window += credit(&amount);
+                        dropping |= reset.is_none();
+                    }
+                    Ok((kind::DATA, on, payload)) if on == stream => data.extend(payload),
+                    Ok((kind::RESET, on, _)) if on == stream => panic!("the relay reset the stream before the hold"),
+                    Ok(_) => {}
+                    Err(_) if dropping && sent >= PEER_RESET_DISCARD_BYTES => break,
+                    Err(_) => {}
+                }
+            }
+        })
+        .await;
+        // It reads 2 s after the hold: it credits what it took, and each DATA frame as it comes.
+        sleep(Duration::from_secs(2) - QUIET).await;
         client.frame(kind::CREDIT, stream, &(data.len() as u32).to_be_bytes()).await;
         let code = within(async {
             loop {
