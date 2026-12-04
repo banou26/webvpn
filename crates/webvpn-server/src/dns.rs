@@ -248,14 +248,17 @@ mod tests {
         }
     }
 
+    // The time is in the message: every lookup ends at LOOKUP_TIMEOUT, so one of these tests on a machine that
+    // stops the test program for that long fails here, and the time tells that from a lookup that failed at once.
     async fn until_seen(seen: &AtomicUsize, lookups: usize) {
+        let started = std::time::Instant::now();
         for _ in 0..400 {
             if seen.load(Ordering::SeqCst) >= lookups {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        panic!("the resolver saw {} lookups, not {lookups}", seen.load(Ordering::SeqCst));
+        panic!("the resolver saw {} lookups, not {lookups}, in {:?}", seen.load(Ordering::SeqCst), started.elapsed());
     }
 
     #[test]
@@ -329,10 +332,11 @@ mod tests {
         assert_eq!(dns.slots.available_permits(), MAX_LOOKUPS - MAX_VISITOR_LOOKUPS);
 
         let other = dns.visitor_slots(IpAddr::from([198, 51, 100, 2]));
+        let asked = std::time::Instant::now();
         let answer = tokio::time::timeout(Duration::from_secs(1), dns.lookup(&other, query("public.example")))
             .await
             .expect("no wait behind the slow visitor");
-        assert!(answer.is_some());
+        assert!(answer.is_some(), "no answer, {:?} after the lookup began", asked.elapsed());
         assert_eq!(seen.load(Ordering::SeqCst), MAX_VISITOR_LOOKUPS + 1);
     }
 
