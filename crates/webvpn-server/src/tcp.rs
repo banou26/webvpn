@@ -405,7 +405,8 @@ async fn drop_unread<R: AsyncRead + Unpin>(upload: &mut Option<R>, dropped: &mut
     let Some(upload) = upload else { return };
     let mut buf = vec![0; 64 * 1024];
     while *dropped < PEER_RESET_DISCARD_BYTES {
-        let Ok(n @ 1..) = upload.read(&mut buf).await else { return };
+        let room = buf.len().min(PEER_RESET_DISCARD_BYTES - *dropped);
+        let Ok(n @ 1..) = upload.read(&mut buf[..room]).await else { return };
         *dropped += n;
     }
 }
@@ -1507,6 +1508,16 @@ pub(crate) mod tests {
         ends(task, PEER_RESET_CLOSE_LIMIT + WAIT).await;
         assert_eq!(*events.lock().unwrap(), ["download failed", "upload dropped"]);
         within(flood).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_relay_drops_no_more_of_an_unread_upload_than_its_limit() {
+        // a first read short of a whole buffer, so that whole buffers after it would pass the limit
+        let bytes = vec![1; 2 * PEER_RESET_DISCARD_BYTES];
+        let mut upload = Some((&bytes[..64 * 1024 - 1]).chain(&bytes[..]));
+        let mut dropped = 0;
+        drop_unread(&mut upload, &mut dropped).await;
+        assert_eq!(dropped, PEER_RESET_DISCARD_BYTES);
     }
 
     #[tokio::test]
