@@ -5,6 +5,7 @@ description: Run the WebVPN relay inside a Rust program of your own, under a pol
 
 import { Code } from '@astrojs/starlight/components'
 import embed from '../../../../../crates/webvpn-server/examples/embed.rs?raw'
+import local from '../../../../../crates/webvpn-server/examples/local.rs?raw'
 
 The `webvpn-server` crate is the relay as a library. It holds the sessions and the sockets and moves the bytes. A policy you write decides who may open a session, what a credential means, which sockets and destinations a session may use, and how fast its bytes move. [`webvpnd`](/docs/running-a-relay/) is one program built on it.
 
@@ -227,6 +228,42 @@ cargo run -p webvpn-server --example embed
 The first line makes a random credential. A client presents the same bytes in its `Auth` request. The program prints the address it listens on, `127.0.0.1:8443` unless its first argument names another. Ctrl+C stops the relay with a 5 second grace, and the program prints the counts.
 
 <Code code={embed} lang="rust" title="crates/webvpn-server/examples/embed.rs" />
+
+## A relay on this computer
+
+`crates/webvpn-server/examples/local.rs` runs a relay for one person on this computer, over WebTransport on `127.0.0.1`, on a port the system picks, with a self-signed certificate. It needs these dependencies:
+
+```toml
+[dependencies]
+webvpn-server = "0.4"
+anyhow = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+```
+
+From a checkout of the source:
+
+```sh
+cargo run -p webvpn-server --example local -- https://dns.example/dns-query
+```
+
+The argument is the DNS over HTTPS endpoint that answers the client's name lookups. The program prints one line at start: the address to dial, then the SHA-256 hash of its certificate as a JSON array of 32 numbers:
+
+```
+https://127.0.0.1:57995 [67, 253, 188, 106, 115, 81, 187, 222, 86, 234, 176, 133, 0, 223, 227, 155, 70, 230, 220, 222, 201, 130, 92, 93, 78, 160, 66, 116, 178, 18, 162, 190]
+```
+
+A page passes the address as `url` and the hash in `serverCertificateHashes`, as [a relay with a self-signed certificate](/docs/using/#a-relay-with-a-self-signed-certificate) shows. Once its certificate is 7 days old by the computer's clock, which the program reads every minute, it serves a new one and prints the line again, with the new hash. Ctrl+C stops the relay with a 5 second grace.
+
+<Code code={local} lang="rust" title="crates/webvpn-server/examples/local.rs" />
+
+- **Dial the address as printed.** The relay binds `127.0.0.1` alone, and `localhost` may name `::1`, where nothing answers.
+- **Renew the certificate before 14 days.** The WebTransport standard has a browser take a certificate by its hash only while it is valid, and only when it is valid for two weeks at most. `Identity::self_signed` makes one valid for 14 days from now. The example serves a new one with `Endpoint::reload_config(config, false)` and a config whose bind binds nothing, so the endpoint keeps its socket and its port. Open sessions keep the certificate they started with, and a client that connects again needs the new hash. On macOS and Linux a tokio timer does not count the time the computer sleeps, so the example reads the clock every minute: a 7 day timer alone can end after the certificate did.
+- **The hash keeps other pages out, not other programs.** A page without the hash cannot finish the handshake. A program on this computer can skip that check and use the relay.
+- **WebTransport only.** A browser's WebSocket takes no certificate hash, so it opens `wss://` only to a certificate it trusts, and a self-signed one is not.
+- **Ceilings for one person.** Size `Basic`'s ceilings and `max_pending_sessions` for one person's pages, and make each relay's `Basic` from `Basic::default()`: two relays given clones of one `Basic` share its count of the sessions and sockets held. A TCP socket takes two open files, and the program's own files count against the same limit: keep `max_sockets` under half the process's limit of open files, which is 256 by default on macOS and 1024 on most Linux systems, or raise the limit, as [what the library leaves to the program](#what-the-library-leaves-to-the-program) says.
+- **What a session reaches.** `Basic` lets a session reach public addresses only, which keeps out loopback and the private and link-local ranges. A session still reaches the computer and the other hosts of its network at their global IPv6 addresses and at a public IPv4 address they hold, and the router at its address toward the internet, which behind a NAT is the network's public IPv4 address. A router may answer there, from inside the network, with services it keeps from the internet, such as its settings page. On Linux, `watch_own_ipv6()`, which the example calls, sends a connection to one of the computer's global IPv6 addresses only to a socket a session bound on the relay, and refuses every other address on their links. On another system it does nothing: refuse the network's IPv6 prefixes in a policy that wraps `Basic`. On every system, list a public IPv4 address the computer holds in `Config::own_addresses`, which the relay reads once, and refuse the router's address toward the internet, which can change, and the network's other public IPv4 addresses in such a policy. `allow_private_targets: true` opens loopback and the private ranges, `127.0.0.1` and every service of this computer that listens there included.
+- **Listeners and unasked datagrams.** `listen: false` refuses every TCP listener, and the relay's hello does not offer one. A session may still bind a UDP socket, and its sockets take datagrams from anyone: `Session::takes_unasked_udp()` returns `true` by default, and `Basic` keeps that. A policy that wraps `Basic` and returns `false` there keeps them to [answers](#unasked-datagrams).
+- **Names.** The relay looks up a client's names only at `dns_upstream`, never with the computer's own resolver. Without it, lookups and connections to a name are refused.
 
 ## A carrier of your own
 

@@ -6,6 +6,7 @@ sockets and destinations a session may use, and how fast its bytes move.
 
 - [Embedding the relay](https://webvpn.dev/docs/embedding/) is the guide.
 - `examples/embed.rs` is a whole program with a policy of its own.
+- `examples/local.rs` is a relay for one person on this computer, over WebTransport with a self-signed certificate.
 - [`webvpnd`](https://webvpn.dev/docs/running-a-relay/) is the relay as a program, built on this crate with its
   default policy.
 
