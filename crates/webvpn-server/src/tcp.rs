@@ -824,7 +824,9 @@ pub(crate) mod tests {
 
     /// A peer that takes in little and reads nothing, as a server that refuses an upload: it sends `answer`, and resets
     /// once the trigger fired. All of the answer has reached the relay by then, since a reset whose sequence passes a
-    /// receive window the relay shut can go unheeded. Its address, and the trigger.
+    /// receive window the relay shut can go unheeded. So the answer passes what the relay reads in by little: with
+    /// 96 KiB more, the relay's kernel shut its window with 10 to 13 KiB unsent in 4 of 6 runs of three such tests at
+    /// once on Linux 7.2.12. Its address, and the trigger.
     pub(crate) async fn answers_then_resets(answer: Vec<u8>) -> (SocketAddr, oneshot::Sender<()>) {
         let socket = TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(4096).unwrap();
@@ -1406,9 +1408,9 @@ pub(crate) mod tests {
         within(writer).await.unwrap();
     }
 
-    /// What a peer that resets under an upload sends ahead of its reset: more than the download's buffer and one read
-    /// of the relay take, so the download waits on the client with the rest, and the reset, still to read.
-    const ANSWER: usize = 160 * 1024;
+    /// What a peer that resets under an upload sends ahead of its reset: more than the download's buffer takes, so the
+    /// download waits on the client with the rest, and the reset, still to read.
+    const ANSWER: usize = 72 * 1024;
 
     /// What the client writes before the relay drops its upload: more than the relay holds toward a peer that reads
     /// nothing, and far under PEER_RESET_DISCARD_BYTES.
@@ -1478,16 +1480,16 @@ pub(crate) mod tests {
     async fn a_peer_reset_under_an_upload_gives_its_answer_to_a_client_that_takes_it_within_each_wait() {
         let rtt = Duration::from_millis(100);
         let wait = PEER_RESET_GRACE + 2 * rtt;
-        let ResetUnderUpload { mut control, mut download, task, events, wrote, limit, flood } =
+        let ResetUnderUpload { control: _control, mut download, task, events, wrote, limit, flood } =
             reset_under_upload(rtt).await;
         tokio::time::pause();
         let held = Instant::now();
         limit.send(64 * MIB).unwrap();
-        // The client reads half the wait after the relay held the upload, then 16 KiB at a time, each three quarters
-        // of the wait after the last, so that its reads span more than one wait.
+        // The client reads half the wait after the relay held the upload, then 4 KiB at a time, each three quarters of
+        // the wait after the last, so that the download waits on its reads for more than one wait.
         sleep(wait / 2).await;
         assert!(wrote.load(Ordering::SeqCst) >= PEER_RESET_DISCARD_BYTES, "the relay did not hold the upload");
-        let (mut received, mut piece) = (Vec::new(), vec![0; 16 * 1024]);
+        let (mut received, mut piece) = (Vec::new(), vec![0; 4 * 1024]);
         while received.len() < ANSWER {
             let n = download.read(&mut piece).await.unwrap();
             assert!(n > 0, "the download ended after {} bytes", received.len());
@@ -1496,11 +1498,10 @@ pub(crate) mod tests {
         }
         assert!(received == answer(ANSWER), "the client got other bytes");
         assert!(held.elapsed() > 2 * wait);
-        // the download met the peer's reset after the answer, and failed after its own grace
-        assert_eq!(first_event(&events).await, "download failed");
-
-        control.end(false).await;
-        ends(task, WAIT).await;
+        // the download met the peer's reset after the answer and failed after its own grace, and the socket ended
+        // itself once the client did not close it
+        ends(task, PEER_RESET_CLOSE_LIMIT + WAIT).await;
+        assert_eq!(*events.lock().unwrap(), ["download failed", "upload dropped"]);
         within(flood).await.unwrap();
     }
 

@@ -646,9 +646,9 @@ mod tests {
     /// The window of a stream toward the client.
     const STREAM_WINDOW: usize = 1 << 20;
 
-    /// What a destination that resets under an upload sends ahead of its reset: more than the stream's window and one
-    /// read of the relay take, so the download waits on the client with the rest, and the reset, still to read.
-    const ANSWER: usize = STREAM_WINDOW + 96 * 1024;
+    /// What a destination that resets under an upload sends ahead of its reset: more than the stream's window, so the
+    /// download waits on the client with the rest, and the reset, still to read.
+    const ANSWER: usize = STREAM_WINDOW + 4 * 1024;
 
     /// What a CREDIT frame's payload adds to a window.
     fn credit(payload: &[u8]) -> u64 {

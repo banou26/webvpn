@@ -671,9 +671,8 @@ mod tests {
     }
 
     /// What a destination that resets under an upload sends ahead of its reset: more than a narrow client's stream
-    /// window and one read of the relay take, so the download waits on the client with the rest, and the reset, still
-    /// to read.
-    const ANSWER: usize = 160 * 1024;
+    /// window, so the download waits on the client with the rest, and the reset, still to read.
+    const ANSWER: usize = 68 * 1024;
 
     /// A session past its hello whose client takes at most 64 KiB of a stream unread, so that a download soon waits on
     /// it.
