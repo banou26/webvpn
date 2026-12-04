@@ -862,6 +862,33 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_name_the_computer_answers_is_dialed_only_where_the_policy_allows() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // an A question of 127.0.0.1, a name std reads as an address and asks no one about
+        let name = [3, b'1', b'2', b'7', 1, b'0', 1, b'0', 1, b'1', 0];
+        let query = [&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0][..], &name, &[0, 1, 0, 1]].concat();
+        let public_only = Basic::default().admit(CLIENT).unwrap();
+        for (policy, reached) in [(local(), true), (public_only, false)] {
+            let (transport, _client) = testing::session(CLIENT);
+            let (session, mut replies) = handle(transport, policy, Config { dns_system: true, ..Config::default() });
+            let request = ClientPacket::TcpConnectName { id: 1, port, query: query.clone() };
+            let (reply, _task, _requests) = start(&session, &mut replies, 1, request).await;
+            let dialed = timeout(Duration::from_millis(300), listener.accept()).await.is_ok();
+            if reached {
+                let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                assert!(matches!(reply, RelayPacket::Socket { id: 1, remote: Some(remote), .. } if remote == target));
+                assert!(dialed, "the computer's answer was dialed");
+            } else {
+                assert_eq!(code(&reply), (1, ErrorCode::REFUSED));
+                assert!(!dialed, "a target the policy refuses is never dialed");
+            }
+            let metrics = &session.relay.metrics;
+            assert_eq!((metrics.get(Counter::DnsAnswered), metrics.get(Counter::DnsFailed)), (1, 0));
+        }
+    }
+
+    #[tokio::test]
     async fn a_target_the_policy_refuses_and_a_peer_that_refuses_answer_their_codes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let open = listener.local_addr().unwrap();

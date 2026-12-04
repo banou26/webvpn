@@ -1,22 +1,28 @@
 //! Name lookups: a client's whole DNS message goes to one DNS over HTTPS resolver and the resolver's whole message
-//! comes back. The relay reads no name, keeps nothing and logs nothing of a lookup.
+//! comes back, or, with this computer's resolver, the relay reads the message's one question, asks the computer for
+//! the name's addresses on a thread of its own and builds the answer (`system_dns`). The first reads no name. Neither
+//! keeps anything or logs anything of a lookup.
 
 use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, Weak};
+use std::thread;
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
-use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, Semaphore};
 use webvpn_proto::ErrorCode;
 
 use crate::metrics::{Counter, Metrics};
 use crate::policy::Refusal;
+use crate::system_dns;
 
 /// Lookups one session may have waiting or in flight. One more is answered `CAPACITY`.
 pub(crate) const MAX_LOOKUPS_PER_SESSION: usize = 256;
 
-// each one holds a connection of its own to the resolver, since reqwest is built here without HTTP/2
+// each one holds a connection of its own to the resolver, since reqwest is built here without HTTP/2, or a thread of
+// its own in this computer's resolver until the system returns
 const MAX_LOOKUPS: usize = 64;
 
 // so the names of one visitor that never answer wait on each other and leave the other slots to everyone else
@@ -34,24 +40,44 @@ const MAX_ANSWER_BYTES: usize = u16::MAX as usize;
 
 const DNS_MESSAGE: &str = "application/dns-message";
 
+// the addresses a computer gives for a name
+type Addresses = dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync;
+
+/// Where the relay's lookups go.
+enum Upstream {
+    /// A DNS over HTTPS endpoint (RFC 8484), posted to with `client`.
+    Https { client: reqwest::Client, url: String },
+    /// This computer's resolver, asked on a thread of its own: the addresses it gives for a name.
+    System(Arc<Addresses>),
+}
+
 /// The relay's resolver, and the share of it each visitor gets.
 pub(crate) struct Dns {
-    client: reqwest::Client,
-    upstream: String,
-    slots: Semaphore,
+    upstream: Upstream,
+    slots: Arc<Semaphore>,
     visitors: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
 }
 
 impl Dns {
-    /// A resolver that posts every lookup to `upstream`, a DNS over HTTPS endpoint (RFC 8484).
-    pub fn new(upstream: String) -> Self {
-        Self {
-            // reqwest takes a proxy from the environment unless told not to
-            client: reqwest::Client::builder().no_proxy().build().expect("an HTTP client"),
-            upstream,
-            slots: Semaphore::new(MAX_LOOKUPS),
-            visitors: Mutex::default(),
-        }
+    /// A resolver that posts every lookup to `url`, a DNS over HTTPS endpoint (RFC 8484).
+    pub fn new(url: String) -> Self {
+        // reqwest takes a proxy from the environment unless told not to
+        let client = reqwest::Client::builder().no_proxy().build().expect("an HTTP client");
+        Self::with(Upstream::Https { client, url })
+    }
+
+    /// A resolver that asks this computer's own, as the computer's other programs do.
+    pub fn system() -> Self {
+        Self::asking(system_dns::addresses)
+    }
+
+    // answers from the addresses `addresses` gives for a name: the computer's, or a test's
+    fn asking(addresses: impl Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync + 'static) -> Self {
+        Self::with(Upstream::System(Arc::new(addresses)))
+    }
+
+    fn with(upstream: Upstream) -> Self {
+        Self { upstream, slots: Arc::new(Semaphore::new(MAX_LOOKUPS)), visitors: Mutex::default() }
     }
 
     /// The lookups one visitor may have at the resolver at once, shared by every session from its address. It is
@@ -70,22 +96,41 @@ impl Dns {
 
     /// The resolver's whole answer to `query`, or `None` when it gave none in time. The caller refuses a query over
     /// [`MAX_QUERY_BYTES`] first, with [`check_query`]. No reason is kept, since an error could carry what was asked.
-    pub async fn lookup(&self, visitor_slots: &Semaphore, query: Vec<u8>) -> Option<Vec<u8>> {
+    /// A lookup of this computer's resolver keeps both slots on its thread until the system returns, after the time
+    /// limit too, so the slots bound the threads the system holds.
+    pub async fn lookup(&self, visitor_slots: &Arc<Semaphore>, query: Vec<u8>) -> Option<Vec<u8>> {
         let answer = async {
-            let _visitor_slot = visitor_slots.acquire().await.ok()?;
-            let _slot = self.slots.acquire().await.ok()?;
-            let response = self
-                .client
-                .post(&self.upstream)
-                .header(CONTENT_TYPE, DNS_MESSAGE)
-                .header(ACCEPT, DNS_MESSAGE)
-                .body(query)
-                .send()
-                .await
-                .ok()
-                .filter(|response| response.status().is_success())?;
-            let answer = response.bytes().await.ok()?;
-            (answer.len() <= MAX_ANSWER_BYTES).then(|| answer.into())
+            let visitor_slot = visitor_slots.clone().acquire_owned().await.ok()?;
+            let slot = self.slots.clone().acquire_owned().await.ok()?;
+            let answer: Vec<u8> = match &self.upstream {
+                Upstream::Https { client, url } => {
+                    let response = client
+                        .post(url)
+                        .header(CONTENT_TYPE, DNS_MESSAGE)
+                        .header(ACCEPT, DNS_MESSAGE)
+                        .body(query)
+                        .send()
+                        .await
+                        .ok()
+                        .filter(|response| response.status().is_success())?;
+                    response.bytes().await.ok()?.into()
+                }
+                Upstream::System(addresses) => {
+                    let (addresses, (sender, answer)) = (addresses.clone(), oneshot::channel());
+                    // a call to the system cannot be stopped: it keeps both slots until it returns, after the time
+                    // limit too, so the slots bound the threads. They go back before the answer leaves, and a panic
+                    // drops them before the sender, so they are free once either reaches this side.
+                    let ask = move || {
+                        let slots = (visitor_slot, slot);
+                        let answer = system_dns::answer(&query, &*addresses);
+                        drop(slots);
+                        let _ = sender.send(answer);
+                    };
+                    thread::Builder::new().name("webvpn-dns".into()).spawn(ask).ok()?;
+                    answer.await.ok()?
+                }
+            };
+            (answer.len() <= MAX_ANSWER_BYTES).then_some(answer)
         };
         tokio::time::timeout(LOOKUP_TIMEOUT, answer).await.ok().flatten()
     }
@@ -147,6 +192,7 @@ pub(crate) fn first_a_record(message: &[u8]) -> Option<Ipv4Addr> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Condvar;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -281,21 +327,21 @@ mod tests {
     #[tokio::test]
     async fn the_resolver_s_answer_comes_back_whole() {
         let (dns, _) = upstream().await;
-        let answer = dns.lookup(&Semaphore::new(1), query("public.example")).await;
+        let answer = dns.lookup(&Arc::new(Semaphore::new(1)), query("public.example")).await;
         assert_eq!(answer, Some(with_a_record(&query("public.example"))));
     }
 
     #[tokio::test]
     async fn a_name_with_no_records_is_an_answer_not_a_failure() {
         let (dns, _) = upstream().await;
-        let answer = dns.lookup(&Semaphore::new(1), query("missing.example")).await.expect("an answer");
+        let answer = dns.lookup(&Arc::new(Semaphore::new(1)), query("missing.example")).await.expect("an answer");
         assert_eq!(answer[3] & 0x0f, 3, "the NXDOMAIN code reaches the client");
     }
 
     #[tokio::test]
     async fn a_resolver_error_is_no_answer() {
         let (dns, seen) = upstream().await;
-        assert_eq!(dns.lookup(&Semaphore::new(1), query("broken.example")).await, None);
+        assert_eq!(dns.lookup(&Arc::new(Semaphore::new(1)), query("broken.example")).await, None);
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
@@ -303,14 +349,14 @@ mod tests {
     async fn a_resolver_that_never_answers_ends_at_the_limit() {
         let (dns, _) = upstream().await;
         let started = tokio::time::Instant::now();
-        assert_eq!(dns.lookup(&Semaphore::new(1), query("hangs.example")).await, None);
+        assert_eq!(dns.lookup(&Arc::new(Semaphore::new(1)), query("hangs.example")).await, None);
         assert_eq!(started.elapsed(), LOOKUP_TIMEOUT);
     }
 
     #[tokio::test]
     async fn an_answer_longer_than_a_dns_message_is_no_answer() {
         let (dns, _) = upstream().await;
-        let slots = Semaphore::new(1);
+        let slots = Arc::new(Semaphore::new(1));
         assert_eq!(dns.lookup(&slots, query("longest.example")).await.map(|a| a.len()), Some(MAX_ANSWER_BYTES));
         assert_eq!(dns.lookup(&slots, query("oversized.example")).await, None);
     }
@@ -354,6 +400,106 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(200), dns.lookup(&other, query("public.example"))).await;
         assert!(waited.is_err(), "a lookup past the relay's bound waits");
         assert_eq!(seen.load(Ordering::SeqCst), MAX_LOOKUPS);
+    }
+
+    /// The test's own computer, whose lookups each wait until the test opens its gate.
+    #[derive(Default)]
+    struct Gate {
+        began: AtomicUsize,
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+
+    impl Gate {
+        fn pass(&self) {
+            self.began.fetch_add(1, Ordering::SeqCst);
+            let open = self.open.lock().unwrap();
+            drop(self.opened.wait_while(open, |open| !*open).unwrap());
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// Opens the gate when the test ends, as it fails too, so that no thread waits on it for ever.
+    struct Opens(Arc<Gate>);
+
+    impl Drop for Opens {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+
+    /// A resolver of a computer that finds no address for any name, once the gate is open.
+    fn gated() -> (Dns, Arc<Gate>, Opens) {
+        let gate = Arc::new(Gate::default());
+        let passing = gate.clone();
+        let dns = Dns::asking(move |_| {
+            passing.pass();
+            Ok(Vec::new())
+        });
+        (dns, gate.clone(), Opens(gate))
+    }
+
+    // A lookup's thread gives its slots back, so this waits for them on the computer's clock: a paused tokio clock
+    // would end any timer at once, since a thread of the test's own is no work tokio waits for.
+    fn until_free(dns: &Dns, visitor: &Semaphore) {
+        let started = std::time::Instant::now();
+        let free = || (dns.slots.available_permits(), visitor.available_permits());
+        for _ in 0..5000 {
+            if free() == (MAX_LOOKUPS, MAX_VISITOR_LOOKUPS) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the free slots are {:?} after {:?}", free(), started.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_system_lookup_past_the_limit_is_answered_then_keeps_its_slots_until_it_returns() {
+        let (dns, gate, _opens) = gated();
+        let visitor = dns.visitor_slots(IpAddr::from([198, 51, 100, 1]));
+        let started = tokio::time::Instant::now();
+        assert_eq!(dns.lookup(&visitor, query("slow.example")).await, None);
+        assert_eq!(started.elapsed(), LOOKUP_TIMEOUT);
+        // the slots went to the thread before the time could run out
+        let free = (dns.slots.available_permits(), visitor.available_permits());
+        assert_eq!(free, (MAX_LOOKUPS - 1, MAX_VISITOR_LOOKUPS - 1));
+
+        gate.open();
+        until_free(&dns, &visitor);
+        assert_eq!(gate.began.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_system_holds_16_lookups_of_one_visitor_and_64_in_all() {
+        let (dns, gate, _opens) = gated();
+        let dns = Arc::new(dns);
+        hang(&dns, IpAddr::from([198, 51, 100, 1]), 2 * MAX_VISITOR_LOOKUPS);
+        until_seen(&gate.began, MAX_VISITOR_LOOKUPS).await;
+        assert_eq!(dns.slots.available_permits(), MAX_LOOKUPS - MAX_VISITOR_LOOKUPS);
+
+        for visitor in 2..=(MAX_LOOKUPS / MAX_VISITOR_LOOKUPS) as u8 {
+            hang(&dns, IpAddr::from([198, 51, 100, visitor]), MAX_VISITOR_LOOKUPS);
+        }
+        until_seen(&gate.began, MAX_LOOKUPS).await;
+        let other = dns.visitor_slots(IpAddr::from([203, 0, 113, 1]));
+        let waited = tokio::time::timeout(Duration::from_millis(200), dns.lookup(&other, query("slow.example"))).await;
+        assert!(waited.is_err(), "a lookup past the relay's bound waits");
+        assert_eq!(gate.began.load(Ordering::SeqCst), MAX_LOOKUPS);
+    }
+
+    #[tokio::test]
+    async fn a_system_lookup_that_panics_is_no_answer_and_gives_its_slots_back() {
+        let dns = Dns::asking(|_| panic!("this test's computer fails on purpose"));
+        let visitor = dns.visitor_slots(IpAddr::from([198, 51, 100, 1]));
+        let started = std::time::Instant::now();
+        assert_eq!(dns.lookup(&visitor, query("public.example")).await, None);
+        assert!(started.elapsed() < LOOKUP_TIMEOUT, "the panic was seen only after {:?}", started.elapsed());
+        let free = (dns.slots.available_permits(), visitor.available_permits());
+        assert_eq!(free, (MAX_LOOKUPS, MAX_VISITOR_LOOKUPS));
     }
 
     /// Every event and span field, as text.
@@ -405,7 +551,7 @@ mod tests {
         // have none
         let _second = tracing::Dispatch::new(Captured(Arc::default()));
 
-        let slots = Semaphore::new(1);
+        let slots = Arc::new(Semaphore::new(1));
         assert!(dns.lookup(&slots, query("public.example")).await.is_some());
         assert_eq!(dns.lookup(&slots, query("secretsite.example")).await, None);
 

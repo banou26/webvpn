@@ -15,6 +15,7 @@ mod packet;
 mod policy;
 mod relay;
 mod session;
+mod system_dns;
 mod tcp;
 #[cfg(test)]
 mod testing;
