@@ -800,6 +800,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_relays_on_ports_the_system_picked_serve_and_stop_apart() {
+        let (one, two) = (relay(Config::default()), relay(Config::default()));
+        let (at_one, serving_one) = start(&one, Options::default()).await;
+        let (at_two, serving_two) = start(&two, Options::default()).await;
+        assert_ne!(at_one.port(), at_two.port());
+        a_whole_session(&mut connect(at_one).await).await;
+        a_whole_session(&mut connect(at_two).await).await;
+
+        within(two.stop(Duration::ZERO)).await;
+        within(serving_two).await.unwrap();
+        assert!(!one.stopping());
+        a_whole_session(&mut connect(at_one).await).await;
+        assert!(!serving_one.is_finished());
+        let sessions = |relay: &Relay<Basic>| relay.metrics().get(Counter::WsSessions);
+        assert_eq!((sessions(&one), sessions(&two)), (2, 1));
+    }
+
+    #[tokio::test]
     async fn a_connection_that_sends_nothing_is_dropped_at_the_setup_deadline_and_frees_its_place() {
         let setup_timeout = Duration::from_millis(500);
         let relay = relay(Config { max_pending_sessions: 1, setup_timeout, ..Config::default() });

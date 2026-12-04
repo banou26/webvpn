@@ -565,6 +565,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_relays_on_ports_the_system_picked_keep_their_sessions_certificates_and_stop_apart() {
+        let one = served(Basic { max_sessions: 2, ..Basic::default() }, Config::default());
+        let two = served(Basic { max_sessions: 1, ..Basic::default() }, Config::default());
+        assert_ne!(one.address.port(), two.address.port());
+        assert_ne!(one.hash, two.hash);
+        let trusts_one = Endpoint::client(client_config(&one.hash)).unwrap();
+        assert!(within(trusts_one.connect(format!("https://{}/", two.address))).await.is_err());
+
+        let _first_on_one = one.open().await;
+        let (on_two, mut control) = two.open().await;
+        assert_eq!((one.relay.sessions(), two.relay.sessions()), (1, 1));
+
+        let relay = two.relay.clone();
+        let stopping = tokio::spawn(async move { relay.stop(Duration::from_secs(60)).await });
+        assert_eq!(control.next().await, RelayPacket::Draining);
+        assert!(refused(two.quic().await), "an arrival after the stop is refused");
+        on_two.close(VarInt::from_u32(0), b"");
+        within(stopping).await.unwrap();
+        within(two.serving).await.unwrap();
+
+        assert!(!one.relay.stopping());
+        let _second_on_one = one.open().await;
+        assert_eq!((one.relay.sessions(), two.relay.sessions()), (2, 0));
+        assert!(!one.serving.is_finished());
+    }
+
+    #[tokio::test]
     async fn a_client_that_never_finishes_its_handshake_holds_its_place_until_the_deadline_drops_it() {
         const SETUP: Duration = Duration::from_millis(500);
         let config = Config { max_pending_sessions: 1, setup_timeout: SETUP, ..Config::default() };
