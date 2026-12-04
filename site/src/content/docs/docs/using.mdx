@@ -106,7 +106,7 @@ Over WebTransport, a socket's datagrams travel as WebTransport datagrams until t
 
 ## Look names up
 
-`session.lookup(query)` sends a whole DNS message to the relay. The relay asks its resolver, and returns the resolver's whole answer. `dnsQuery(name, type)` builds the query, for `A` records, the default, or `AAAA` records. `dnsAddresses(answer)` reads the addresses in the answer.
+`session.lookup(query)` sends a whole DNS message to the relay. The relay asks its resolver, and returns the resolver's whole answer. A relay that asks its computer's own resolver answers `A` and `AAAA` questions only, and another type `NOTIMP`. `dnsQuery(name, type)` builds the query, for `A` records, the default, or `AAAA` records. `dnsAddresses(answer)` reads the addresses in the answer.
 
 <Code code={lookupExample} lang="ts" />
 

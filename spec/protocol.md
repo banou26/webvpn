@@ -350,6 +350,9 @@ less than the 1280 bytes an IPv6 link has to carry.
 in `DnsAnswer`, so a name with no records is an answer and not an error. A relay applies its egress rules to the
 address a name resolves to exactly as to an address the client gave.
 
+A relay's resolver may answer only some kinds of question, such as `A` and `AAAA` alone. It answers another kind with
+a whole DNS message that holds a response code, such as `NOTIMP`, and no record.
+
 A query, in `DnsQuery` or in `TcpConnectName`, holds at most 512 bytes. The relay answers a longer one `REFUSED`, and
 does not send it to its resolver.
 

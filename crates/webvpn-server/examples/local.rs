@@ -1,7 +1,7 @@
 //! A relay for one person on this computer: WebTransport on 127.0.0.1, on a port the system picks, under a self-signed
-//! certificate that a page takes by its hash. A client's name lookups go to the DNS over HTTPS endpoint the first
-//! argument names, and are refused without one. Prints the address and the hash, serves a new certificate once the one
-//! in use is 7 days old and prints its hash, and stops on Ctrl+C.
+//! certificate that a page takes by its hash. A client's names are looked up as this computer's other programs look
+//! them up, or at the DNS over HTTPS endpoint the first argument names instead. Prints the address and the hash,
+//! serves a new certificate once the one in use is 7 days old and prints its hash, and stops on Ctrl+C.
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -26,6 +26,8 @@ async fn main() -> Result<()> {
     let policy = Basic { max_sessions: 16, max_sockets: 100, ..Basic::default() };
     let config = Config {
         listen: false,
+        // the computer's own resolver, unless the argument names a DNS over HTTPS endpoint to take its place
+        dns_system: true,
         dns_upstream: std::env::args().nth(1),
         max_pending_sessions: 16,
         ..Config::default()
