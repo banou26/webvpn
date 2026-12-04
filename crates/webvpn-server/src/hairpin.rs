@@ -86,13 +86,16 @@ impl Hairpin {
     /// second on a thread of its own, so an address a router advertisement adds later is the relay's own within a
     /// second. Call it once, before the relay takes sessions. The thread ends within a second of `self` being dropped.
     ///
-    /// An error means the kernel's list exists but could not be read or parsed; it names no address. A kernel with
-    /// IPv6 off has no list, which reads as no IPv6. A failed later read keeps the addresses read before. Linux only:
-    /// on another system it reads nothing, starts no thread and adds no address.
+    /// The list is `/proc/net/if_inet6` on Linux, and what `getifaddrs` gives on macOS and the other Apple systems. An
+    /// error means the kernel's list exists but could not be read or parsed; it names no address. A Linux kernel with
+    /// IPv6 off has no list, which reads as no IPv6. A failed later read keeps the addresses read before. On another
+    /// system, Windows among them, it reads nothing, starts no thread and adds no address.
     pub fn watch_kernel_ipv6(&self) -> std::io::Result<()> {
         if cfg!(target_os = "linux") {
             self.watch(KERNEL_IPV6.into())?;
         }
+        #[cfg(target_vendor = "apple")]
+        self.watch_with(ifaddrs::read)?;
         Ok(())
     }
 
@@ -102,13 +105,21 @@ impl Hairpin {
     }
 
     fn watch(&self, path: PathBuf) -> std::io::Result<JoinHandle<()>> {
-        let kernel = read_if_inet6(&path)?;
+        self.watch_with(move || read_if_inet6(&path))
+    }
+
+    // `read` gives the kernel's global IPv6 addresses with their prefix lengths, as parse_if_inet6 does.
+    fn watch_with(
+        &self,
+        read: impl Fn() -> std::io::Result<Vec<(Ipv6Addr, u8)>> + Send + 'static,
+    ) -> std::io::Result<JoinHandle<()>> {
+        let kernel = read()?;
         *self.own.write().unwrap() = Own::new(&self.given, &kernel);
         let (own, given) = (Arc::downgrade(&self.own), self.given.clone());
         thread::Builder::new().name("own-ipv6".into()).spawn(move || loop {
             thread::sleep(REREAD);
             let Some(own) = own.upgrade() else { return };
-            if let Ok(kernel) = read_if_inet6(&path) {
+            if let Ok(kernel) = read() {
                 *own.write().unwrap() = Own::new(&given, &kernel);
             }
         })
@@ -260,6 +271,81 @@ fn parse_if_inet6(text: &str) -> std::io::Result<Vec<(Ipv6Addr, u8)>> {
         }
     }
     Ok(global)
+}
+
+/// The kernel's IPv6 addresses as `getifaddrs` lists them, on macOS and the other Apple systems.
+#[cfg(target_vendor = "apple")]
+mod ifaddrs {
+    use std::io::Error;
+    use std::net::Ipv6Addr;
+
+    /// The addresses of `list` that parse_if_inet6 would keep on Linux.
+    pub(super) fn read() -> std::io::Result<Vec<(Ipv6Addr, u8)>> {
+        let mut list = list()?;
+        list.retain(|&(address, _)| in_global_scope(address));
+        Ok(list)
+    }
+
+    // Linux gives scope 00 to every address but loopback, link local (fe80::/10) and site local (fec0::/10) ones,
+    // whatever its flags: a unique local address, a temporary one and one still in duplicate address detection are in.
+    // getifaddrs lists those too, flags aside.
+    pub(super) fn in_global_scope(address: Ipv6Addr) -> bool {
+        !address.is_loopback() && !matches!(address.segments()[0] & 0xffc0, 0xfe80 | 0xfec0)
+    }
+
+    /// Every IPv6 address of every interface, with the prefix length of its netmask.
+    pub(super) fn list() -> std::io::Result<Vec<(Ipv6Addr, u8)>> {
+        let mut head = std::ptr::null_mut();
+        // SAFETY: `head` is a valid place for the pointer to the list.
+        if unsafe { libc::getifaddrs(&mut head) } != 0 {
+            return Err(Error::last_os_error());
+        }
+        let mut addresses = Vec::new();
+        let mut next = head;
+        // nothing in the walk returns early, so the list is freed below on every path
+        while !next.is_null() {
+            // SAFETY: `next` is the list's head or an entry's ifa_next, so an entry of the list, valid until
+            // freeifaddrs. The entry is copied, so no reference into the list is made.
+            let entry = unsafe { next.read() };
+            next = entry.ifa_next;
+            if entry.ifa_addr.is_null() || entry.ifa_netmask.is_null() {
+                continue;
+            }
+            // SAFETY: a non-null ifa_addr points at a sockaddr of the list, which holds at least its length and family.
+            let family = unsafe { (&raw const (*entry.ifa_addr).sa_family).read() };
+            if libc::c_int::from(family) != libc::AF_INET6 {
+                continue;
+            }
+            // SAFETY: both point at sockaddrs of the list. An AF_INET6 address has an IPv6 netmask.
+            let (address, netmask) = unsafe { (sockaddr_in6(entry.ifa_addr), sockaddr_in6(entry.ifa_netmask)) };
+            addresses.push((Ipv6Addr::from(address.sin6_addr.s6_addr), prefix_length(netmask.sin6_addr.s6_addr)));
+        }
+        // SAFETY: `head` came from getifaddrs, is freed once, and nothing reads the list after this.
+        unsafe { libc::freeifaddrs(head) };
+        Ok(addresses)
+    }
+
+    /// The sockaddr at `address` as a sockaddr_in6, its bytes past its length zero: a netmask may stop after its last
+    /// nonzero byte.
+    ///
+    /// # Safety
+    ///
+    /// `address` points at a readable sockaddr: its first byte, its length, and as many bytes as that length.
+    pub(super) unsafe fn sockaddr_in6(address: *const libc::sockaddr) -> libc::sockaddr_in6 {
+        // SAFETY: an all-zero sockaddr_in6 is valid.
+        let mut whole: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        // SAFETY: the caller's promise, and no more bytes than `whole` holds are written to it.
+        unsafe {
+            let length = usize::from((&raw const (*address).sa_len).read()).min(size_of::<libc::sockaddr_in6>());
+            std::ptr::copy_nonoverlapping(address.cast::<u8>(), (&raw mut whole).cast::<u8>(), length);
+        }
+        whole
+    }
+
+    /// The prefix length a netmask spells: its leading one bits.
+    pub(super) fn prefix_length(netmask: [u8; 16]) -> u8 {
+        u128::from_be_bytes(netmask).leading_ones() as u8
+    }
 }
 
 /// Whether `ip` and `net` share their first `length` bits, 0 to 128.
@@ -803,5 +889,72 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         let ended = soon(|| reader.is_finished());
         std::fs::remove_file(&path).unwrap();
         assert!(ended, "the reader ends once the relay is dropped");
+    }
+
+    #[test]
+    fn the_system_s_list_is_watched_on_linux_and_apple_systems() {
+        let hairpin = Hairpin::new(vec![ip("203.0.113.7")], Vec::new());
+        hairpin.watch_kernel_ipv6().unwrap();
+        // the reader's thread holds the only weak reference to the addresses
+        let watched = cfg!(any(target_os = "linux", target_vendor = "apple"));
+        assert_eq!(Arc::weak_count(&hairpin.own), usize::from(watched), "a reader is running");
+        let own = hairpin.own_addresses();
+        assert_eq!(own[0], ip("203.0.113.7"));
+        assert!(own[1..].iter().all(|&address| address.is_ipv6() && is_public(address)), "{own:?}");
+    }
+
+    // Every Mac holds ::1 alone and a link local address with a /64 on its loopback interface.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_s_list_holds_loopback_and_link_local_and_the_reader_leaves_both_out() {
+        let list = ifaddrs::list().unwrap();
+        assert!(list.contains(&(Ipv6Addr::LOCALHOST, 128)), "{list:?}");
+        assert!(list.iter().any(|&(address, length)| address.is_unicast_link_local() && length == 64), "{list:?}");
+        let read = ifaddrs::read().unwrap();
+        assert!(!read.iter().any(|(address, _)| address.is_loopback() || address.is_unicast_link_local()), "{read:?}");
+        let global: Vec<_> = list.into_iter().filter(|&(address, _)| ifaddrs::in_global_scope(address)).collect();
+        assert_eq!(read, global);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn the_system_reader_keeps_what_linux_lists_with_scope_00() {
+        for kept in ["3000:1:2::5", "2001:db8::1", "fd00::1", "2002:b00:7::1"] {
+            assert!(ifaddrs::in_global_scope(kept.parse().unwrap()), "{kept}");
+        }
+        // loopback, and the whole of fe80::/10 and fec0::/10
+        for left in ["::1", "fe80::1", "fe80:4::1", "febf::1", "fec0::1", "feff::1"] {
+            assert!(!ifaddrs::in_global_scope(left.parse().unwrap()), "{left}");
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_netmask_spells_its_prefix_length() {
+        for (netmask, length) in [
+            ("::", 0),
+            ("8000::", 1),
+            ("ffff:ff80::", 25),
+            ("ffff:ffff:ffff:fffe::", 63),
+            ("ffff:ffff:ffff:ffff::", 64),
+            ("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe", 127),
+            ("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 128),
+        ] {
+            assert_eq!(ifaddrs::prefix_length(netmask.parse::<Ipv6Addr>().unwrap().octets()), length, "{netmask}");
+        }
+    }
+
+    // A /64 netmask that stops after its last nonzero byte, at a length of 16, followed by bytes that are not its own.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_netmask_is_read_to_its_length() {
+        let mut bytes = [0xff_u8; 32];
+        bytes[..8].copy_from_slice(&[16, 0, 0, 0, 0, 0, 0, 0]);
+        for (length, prefix) in [(16, 64), (28, 128)] {
+            bytes[0] = length;
+            // SAFETY: `bytes` holds more bytes than its first byte names.
+            let netmask = unsafe { ifaddrs::sockaddr_in6(bytes.as_ptr().cast()) };
+            assert_eq!(ifaddrs::prefix_length(netmask.sin6_addr.s6_addr), prefix, "a length of {length}");
+        }
     }
 }

@@ -31,7 +31,7 @@ async fn main() -> Result<()> {
         ..Config::default()
     };
     let relay = Relay::new(policy, config);
-    // on Linux, keeps out the other hosts on this computer's IPv6 links
+    // on Linux and macOS, keeps out the other hosts on this computer's IPv6 links
     relay.watch_own_ipv6()?;
 
     let (identity, hash) = certificate()?;
