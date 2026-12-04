@@ -27,7 +27,7 @@ level (`info` by default).
 | `WEBVPN_OWN_ADDRESSES` | none | The relay's own public addresses. A client that connects to one of them reaches a socket another client bound on the relay, or is refused. With IP tunnels, a TCP connection to an IPv4 one on a tunnel's public port reaches that tunnel instead, when the setup step was given the same address in its `WEBVPN_OWN_ADDRESSES`: without it, that connection reaches whatever program of the host listens on the port. |
 | `WEBVPN_WATCH_OWN_IPV6` | `false` | Reads the relay's own global IPv6 addresses from the system every second, and treats them as own addresses. Linux only: on another system the setting does nothing. |
 | `WEBVPN_LISTEN` | `true` | Lets clients listen for inbound TCP connections. |
-| `WEBVPN_DNS_UPSTREAM` | none | The DNS over HTTPS endpoint (RFC 8484) that answers the clients' name lookups. Unset or empty, the relay looks up no names. Any other value is taken as an endpoint: `webvpnd` asks neither the host's own resolver nor a plain DNS server. |
+| `WEBVPN_DNS_UPSTREAM` | none | The DNS over HTTPS endpoint (RFC 8484) that answers the clients' name lookups. Unset, empty or blank, the relay looks up no names. Any other value is taken as an endpoint: `webvpnd` asks neither the host's own resolver nor a plain DNS server. |
 | `WEBVPN_MAX_SOCKETS_PER_SESSION` | `4096` | Sockets one session may hold at once. |
 | `WEBVPN_MAX_SESSIONS` | `1024` | Sessions the relay holds at once. |
 | `WEBVPN_MAX_SOCKETS` | `65536` | Sockets the relay holds at once, across sessions. The program raises its open-files limit, and warns when the limit stays under this. |
