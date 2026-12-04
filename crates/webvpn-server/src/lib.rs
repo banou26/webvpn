@@ -32,6 +32,7 @@ pub mod webtransport;
 #[cfg(feature = "websocket")]
 mod ws;
 
+pub use dns::Dns;
 pub use metrics::{Counter, Metrics};
 pub use policy::{
     same_credential, Auth, Basic, BasicHeld, BasicSession, Direction, Policy, Proto, Refusal, Session, Slot,

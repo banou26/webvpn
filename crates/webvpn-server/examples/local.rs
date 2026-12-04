@@ -11,7 +11,7 @@ use anyhow::Result;
 use webvpn_server::webtransport::wtransport::endpoint::endpoint_side::Server;
 use webvpn_server::webtransport::wtransport::tls::{Sha256Digest, Sha256DigestFmt};
 use webvpn_server::webtransport::wtransport::{Endpoint, Identity, ServerConfig};
-use webvpn_server::{webtransport, Basic, Config, Relay};
+use webvpn_server::{webtransport, Basic, Config, Dns, Relay};
 
 /// A browser takes a certificate by its hash only while it is valid, 14 days at most from when it was made.
 const RENEW: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -27,8 +27,7 @@ async fn main() -> Result<()> {
     let config = Config {
         listen: false,
         // the computer's own resolver, unless the argument names a DNS over HTTPS endpoint to take its place
-        dns_system: true,
-        dns_upstream: std::env::args().nth(1),
+        dns: Some(std::env::args().nth(1).filter(|url| !url.trim().is_empty()).map_or(Dns::System, Dns::Https)),
         max_pending_sessions: 16,
         ..Config::default()
     };

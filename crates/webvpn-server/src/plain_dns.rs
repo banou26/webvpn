@@ -1,10 +1,7 @@
-//! Name lookups at one DNS server: a client's whole DNS message goes to the server over UDP, and over TCP when the
-//! answer is cut short, and the server's whole answer comes back. Only the id is changed on the way and put back. To
-//! know the answer, the module reads the id, two flag bits, the question count and the bytes of the first question,
-//! which it compares and never reads as a name. It keeps nothing and logs nothing of a lookup.
-
-// the change that gives the relay its DNS server setting calls `forward` and removes this line
-#![allow(dead_code)]
+//! Name lookups at one DNS server (`Dns::Server`): a client's whole DNS message goes to the server over UDP, and over
+//! TCP when the answer is cut short, and the server's whole answer comes back. Only the id is changed on the way and
+//! put back. To know the answer, the module reads the id, two flag bits, the question count and the bytes of the first
+//! question, which it compares and never reads as a name. It keeps nothing and logs nothing of a lookup.
 
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -143,7 +140,7 @@ fn random_id() -> [u8; 2] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::SocketAddrV6;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -157,9 +154,9 @@ mod tests {
     // how long a test waits on its server before it fails
     const WAIT: Duration = Duration::from_secs(5);
 
-    const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    pub(crate) const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-    fn query(id: u16, name: &str) -> Vec<u8> {
+    pub(crate) fn query(id: u16, name: &str) -> Vec<u8> {
         let mut message = [&id.to_be_bytes()[..], &[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]].concat();
         for label in name.split('.') {
             message.push(label.len() as u8);
@@ -170,7 +167,7 @@ mod tests {
     }
 
     /// The answer to `query` with one A record, whose address ends in `last`.
-    fn answer(query: &[u8], last: u8) -> Vec<u8> {
+    pub(crate) fn answer(query: &[u8], last: u8) -> Vec<u8> {
         let mut message = query.to_vec();
         message[2..4].copy_from_slice(&[0x81, 0x80]);
         message[7] = 1;
@@ -178,7 +175,7 @@ mod tests {
         message
     }
 
-    fn cut(_: usize, query: &[u8]) -> Vec<Vec<u8>> {
+    pub(crate) fn cut(_: usize, query: &[u8]) -> Vec<Vec<u8>> {
         let mut cut = query.to_vec();
         cut[2] |= QR | TC;
         vec![cut]
@@ -202,18 +199,18 @@ mod tests {
 
     /// The datagrams a test server sends back for the query it received with this number, counted from 0: none for
     /// silence.
-    type Datagrams = fn(usize, &[u8]) -> Vec<Vec<u8>>;
+    pub(crate) type Datagrams = fn(usize, &[u8]) -> Vec<Vec<u8>>;
 
     /// The message a test server writes back for a query that came over TCP.
-    type Message = fn(&[u8]) -> Vec<u8>;
+    pub(crate) type Message = fn(&[u8]) -> Vec<u8>;
 
     /// Each query a test server received over UDP, and the address it came from.
-    type Received = Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
+    pub(crate) type Received = Arc<Mutex<Vec<(SocketAddr, Vec<u8>)>>>;
 
     /// A DNS server on loopback that a test scripts, over UDP and TCP on one port.
-    struct Server {
-        address: SocketAddr,
-        received: Received,
+    pub(crate) struct Server {
+        pub address: SocketAddr,
+        pub received: Received,
         over_tcp: Arc<AtomicUsize>,
     }
 
@@ -221,7 +218,7 @@ mod tests {
         /// A server on `ip` that answers over UDP as `datagrams` says, and over TCP as `message` says, or refuses TCP
         /// with no `message`: nothing is bound to its port over TCP then, since macOS drops a connection to a socket
         /// bound without listening where Linux refuses it.
-        async fn start(ip: IpAddr, datagrams: Datagrams, message: Option<Message>) -> Server {
+        pub(crate) async fn start(ip: IpAddr, datagrams: Datagrams, message: Option<Message>) -> Server {
             for _ in 0..100 {
                 let udp = UdpSocket::bind((ip, 0)).await.unwrap();
                 let address = udp.local_addr().unwrap();
@@ -245,7 +242,7 @@ mod tests {
             panic!("no port free over both UDP and TCP");
         }
 
-        fn queries(&self) -> Vec<Vec<u8>> {
+        pub(crate) fn queries(&self) -> Vec<Vec<u8>> {
             self.received.lock().unwrap().iter().map(|(_, query)| query.clone()).collect()
         }
 
@@ -254,7 +251,7 @@ mod tests {
         }
 
         /// Waits in real time until `count` queries came over UDP.
-        async fn until_received(&self, count: usize) {
+        pub(crate) async fn until_received(&self, count: usize) {
             let started = std::time::Instant::now();
             loop {
                 let received = self.received.lock().unwrap().len();

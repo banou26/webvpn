@@ -1,11 +1,13 @@
-//! Name lookups: a client's whole DNS message goes to one DNS over HTTPS resolver and the resolver's whole message
-//! comes back, or, with this computer's resolver, the relay reads the message's one question, asks the computer for
-//! the name's addresses on a thread of its own and builds the answer (`system_dns`). The first reads no name. Neither
-//! keeps anything or logs anything of a lookup.
+//! Name lookups, at the one source a relay is set to ([`Dns`]): a DNS over HTTPS endpoint, to which a client's whole
+//! DNS message is posted and from which the whole answer comes back; one DNS server, which `plain_dns` asks with the
+//! whole message over UDP and TCP; or this computer's resolver, for which the relay reads the message's one question,
+//! asks the computer for the name's addresses on a thread of its own and builds the answer (`system_dns`). The first
+//! reads no name, and the second compares the answer's question with the one it sent without reading it as a name.
+//! The relay keeps nothing and logs nothing of a lookup on any of them.
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
@@ -15,14 +17,45 @@ use tokio::sync::{oneshot, Semaphore};
 use webvpn_proto::ErrorCode;
 
 use crate::metrics::{Counter, Metrics};
+use crate::plain_dns;
 use crate::policy::Refusal;
 use crate::system_dns;
+
+/// Where a relay looks its clients' names up, in [`Config::dns`](crate::Config::dns). A client asks with a whole DNS
+/// message and gets a whole DNS message back, or `LOOKUP_FAILED` when none came within 5 seconds. The relay holds at
+/// most 64 lookups at a time, and 16 for the sessions of one client address, and keeps and logs nothing of a lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dns {
+    /// This computer's own resolver, which answers as it answers the computer's other programs: from its hosts file,
+    /// its DNS servers and search domains, and the rules the system adds to them. The relay reads a query's one
+    /// question and answers an `A` or `AAAA` question with the addresses of that family the system gives, under the
+    /// name asked and with a time to live of 0, or `NXDOMAIN` when the system finds no address at all or fails. It
+    /// answers any other query with a response code and no record, such as `NOTIMP`. A client then learns every name
+    /// the computer resolves and its addresses, private ones included, while the policy still decides what a session
+    /// reaches.
+    ///
+    /// The system cannot be interrupted, so each lookup runs on a thread of its own that keeps the lookup's place until
+    /// the system returns, also after the client was answered `LOOKUP_FAILED` at 5 seconds: at most 64 for the relay
+    /// and 16 for the sessions of one client address. The pages of a relay on this computer all come from one address,
+    /// so 16 names the system is slow to answer hold up every lookup of every page until it does.
+    System,
+    /// One DNS server, at this address and port. The client's whole DNS message goes to it over UDP, and again over
+    /// TCP when its answer is cut short, and its whole answer comes back, so every record type works. The lookup
+    /// travels in clear text. On the way the message's id becomes a random one, which the answer must carry with the
+    /// question asked, and the client's id is put back. A server that gives no answer is asked again every second, and
+    /// the lookup's socket closes when the client is answered `LOOKUP_FAILED` at 5 seconds.
+    Server(SocketAddr),
+    /// A DNS over HTTPS endpoint (RFC 8484), such as `https://dns.example/dns-query`. The client's whole DNS message is
+    /// posted to it, and its whole answer comes back. The value is taken as it is given: one that names no endpoint,
+    /// an empty one included, fails every lookup with `LOOKUP_FAILED`.
+    Https(String),
+}
 
 /// Lookups one session may have waiting or in flight. One more is answered `CAPACITY`.
 pub(crate) const MAX_LOOKUPS_PER_SESSION: usize = 256;
 
-// each one holds a connection of its own to the resolver, since reqwest is built here without HTTP/2, or a thread of
-// its own in this computer's resolver until the system returns
+// each one holds a connection of its own to the endpoint, since reqwest is built here without HTTP/2, a socket of its
+// own toward a DNS server, or a thread of its own in this computer's resolver until the system returns
 const MAX_LOOKUPS: usize = 64;
 
 // so the names of one visitor that never answer wait on each other and leave the other slots to everyone else
@@ -47,28 +80,31 @@ type Addresses = dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync;
 enum Upstream {
     /// A DNS over HTTPS endpoint (RFC 8484), posted to with `client`.
     Https { client: reqwest::Client, url: String },
+    /// One DNS server, asked by `plain_dns::forward`.
+    Server(SocketAddr),
     /// This computer's resolver, asked on a thread of its own: the addresses it gives for a name.
     System(Arc<Addresses>),
 }
 
 /// The relay's resolver, and the share of it each visitor gets.
-pub(crate) struct Dns {
+pub(crate) struct Resolver {
     upstream: Upstream,
     slots: Arc<Semaphore>,
     visitors: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
 }
 
-impl Dns {
-    /// A resolver that posts every lookup to `url`, a DNS over HTTPS endpoint (RFC 8484).
-    pub fn new(url: String) -> Self {
-        // reqwest takes a proxy from the environment unless told not to
-        let client = reqwest::Client::builder().no_proxy().build().expect("an HTTP client");
-        Self::with(Upstream::Https { client, url })
-    }
-
-    /// A resolver that asks this computer's own, as the computer's other programs do.
-    pub fn system() -> Self {
-        Self::asking(system_dns::addresses)
+impl Resolver {
+    /// The resolver `dns` names.
+    pub fn new(dns: &Dns) -> Self {
+        match dns {
+            Dns::System => Self::asking(system_dns::addresses),
+            Dns::Server(server) => Self::with(Upstream::Server(*server)),
+            Dns::Https(url) => {
+                // reqwest takes a proxy from the environment unless told not to
+                let client = reqwest::Client::builder().no_proxy().build().expect("an HTTP client");
+                Self::with(Upstream::Https { client, url: url.clone() })
+            }
+        }
     }
 
     // answers from the addresses `addresses` gives for a name: the computer's, or a test's
@@ -96,8 +132,9 @@ impl Dns {
 
     /// The resolver's whole answer to `query`, or `None` when it gave none in time. The caller refuses a query over
     /// [`MAX_QUERY_BYTES`] first, with [`check_query`]. No reason is kept, since an error could carry what was asked.
-    /// A lookup of this computer's resolver keeps both slots on its thread until the system returns, after the time
-    /// limit too, so the slots bound the threads the system holds.
+    /// A lookup at a DNS server holds one socket at a time, closed with the lookup at the time limit. A lookup of this
+    /// computer's resolver keeps both slots on its thread until the system returns, after the time limit too, so the
+    /// slots bound the threads the system holds.
     pub async fn lookup(&self, visitor_slots: &Arc<Semaphore>, query: Vec<u8>) -> Option<Vec<u8>> {
         let answer = async {
             let visitor_slot = visitor_slots.clone().acquire_owned().await.ok()?;
@@ -115,6 +152,7 @@ impl Dns {
                         .filter(|response| response.status().is_success())?;
                     response.bytes().await.ok()?.into()
                 }
+                Upstream::Server(server) => plain_dns::forward(*server, &query).await?,
                 Upstream::System(addresses) => {
                     let (addresses, (sender, answer)) = (addresses.clone(), oneshot::channel());
                     // a call to the system cannot be stopped: it keeps both slots until it returns, after the time
@@ -191,6 +229,8 @@ pub(crate) fn first_a_record(message: &[u8]) -> Option<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plain_dns::tests::{self as plain, Server};
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Condvar;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -227,9 +267,9 @@ mod tests {
 
     /// A relay's resolver posting to a local one, which answers by the name asked, and the count of lookups that
     /// reached the local one.
-    async fn upstream() -> (Dns, Arc<AtomicUsize>) {
+    async fn upstream() -> (Resolver, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dns = Dns::new(format!("http://{}/dns-query", listener.local_addr().unwrap()));
+        let dns = Resolver::new(&Dns::Https(format!("http://{}/dns-query", listener.local_addr().unwrap())));
         let seen = Arc::new(AtomicUsize::new(0));
         let counter = seen.clone();
         tokio::spawn(async move {
@@ -286,7 +326,7 @@ mod tests {
         stream.write_all(&body).await.ok()
     }
 
-    fn hang(dns: &Arc<Dns>, visitor: IpAddr, lookups: usize) {
+    fn hang(dns: &Arc<Resolver>, visitor: IpAddr, lookups: usize) {
         let slots = dns.visitor_slots(visitor);
         for _ in 0..lookups {
             let (dns, slots) = (dns.clone(), slots.clone());
@@ -309,7 +349,7 @@ mod tests {
 
     #[test]
     fn a_visitor_is_every_session_from_one_address_kept_only_while_one_holds_it() {
-        let dns = Dns::new(String::new());
+        let dns = Resolver::new(&Dns::Https(String::new()));
         let first = dns.visitor_slots(IpAddr::from([198, 51, 100, 60]));
         assert!(Arc::ptr_eq(&first, &dns.visitor_slots(IpAddr::from([198, 51, 100, 60]))));
         assert!(Arc::ptr_eq(&first, &dns.visitor_slots("::ffff:198.51.100.60".parse().unwrap())));
@@ -402,6 +442,38 @@ mod tests {
         assert_eq!(seen.load(Ordering::SeqCst), MAX_LOOKUPS);
     }
 
+    /// The sockets that asked `server` something, each lookup's own.
+    fn askers(server: &Server) -> usize {
+        server.received.lock().unwrap().iter().map(|(from, _)| *from).collect::<HashSet<_>>().len()
+    }
+
+    // The time is in the message, as in until_seen.
+    async fn until_askers(server: &Server, count: usize) {
+        let started = std::time::Instant::now();
+        for _ in 0..400 {
+            if askers(server) >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{} lookups asked the server, not {count}, in {:?}", askers(server), started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_dns_server_is_asked_16_lookups_of_one_visitor_at_a_time_and_another_visitor_s_still_reaches_it() {
+        let server = Server::start(plain::LOOPBACK, |_, _| Vec::new(), None).await;
+        let dns = Arc::new(Resolver::new(&Dns::Server(server.address)));
+        hang(&dns, IpAddr::from([198, 51, 100, 1]), 2 * MAX_VISITOR_LOOKUPS);
+        until_askers(&server, MAX_VISITOR_LOOKUPS).await;
+        assert_eq!(dns.slots.available_permits(), MAX_LOOKUPS - MAX_VISITOR_LOOKUPS);
+
+        hang(&dns, IpAddr::from([198, 51, 100, 2]), 1);
+        until_askers(&server, MAX_VISITOR_LOOKUPS + 1).await;
+        // time for the first visitor's other lookups to reach the server, were they not waiting for a slot
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(askers(&server), MAX_VISITOR_LOOKUPS + 1);
+    }
+
     /// The test's own computer, whose lookups each wait until the test opens its gate.
     #[derive(Default)]
     struct Gate {
@@ -433,10 +505,10 @@ mod tests {
     }
 
     /// A resolver of a computer that finds no address for any name, once the gate is open.
-    fn gated() -> (Dns, Arc<Gate>, Opens) {
+    fn gated() -> (Resolver, Arc<Gate>, Opens) {
         let gate = Arc::new(Gate::default());
         let passing = gate.clone();
-        let dns = Dns::asking(move |_| {
+        let dns = Resolver::asking(move |_| {
             passing.pass();
             Ok(Vec::new())
         });
@@ -445,7 +517,7 @@ mod tests {
 
     // A lookup's thread gives its slots back, so this waits for them on the computer's clock: a paused tokio clock
     // would end any timer at once, since a thread of the test's own is no work tokio waits for.
-    fn until_free(dns: &Dns, visitor: &Semaphore) {
+    fn until_free(dns: &Resolver, visitor: &Semaphore) {
         let started = std::time::Instant::now();
         let free = || (dns.slots.available_permits(), visitor.available_permits());
         for _ in 0..5000 {
@@ -493,7 +565,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_system_lookup_that_panics_is_no_answer_and_gives_its_slots_back() {
-        let dns = Dns::asking(|_| panic!("this test's computer fails on purpose"));
+        let dns = Resolver::asking(|_| panic!("this test's computer fails on purpose"));
         let visitor = dns.visitor_slots(IpAddr::from([198, 51, 100, 1]));
         let started = std::time::Instant::now();
         assert_eq!(dns.lookup(&visitor, query("public.example")).await, None);
@@ -541,15 +613,21 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
+    /// What this thread's subscriber captures while the guards live: every event and span field, as text.
+    fn capturing() -> (Arc<Mutex<String>>, (tracing::subscriber::DefaultGuard, tracing::Dispatch)) {
+        let log = Arc::new(Mutex::new(String::new()));
+        let subscriber = tracing::subscriber::set_default(Captured(log.clone()));
+        // with one dispatcher alive, tracing settles a callsite for good by the first thread to reach it, which may
+        // have none
+        let second = tracing::Dispatch::new(Captured(Arc::default()));
+        (log, (subscriber, second))
+    }
+
     // tokio::test's single thread runs every task, so this thread's subscriber sees them all
     #[tokio::test]
     async fn no_log_line_carries_a_name_at_any_level() {
         let (dns, _) = upstream().await;
-        let log = Arc::new(Mutex::new(String::new()));
-        let _subscriber = tracing::subscriber::set_default(Captured(log.clone()));
-        // with one dispatcher alive, tracing settles a callsite for good by the first thread to reach it, which may
-        // have none
-        let _second = tracing::Dispatch::new(Captured(Arc::default()));
+        let (log, _capturing) = capturing();
 
         let slots = Arc::new(Semaphore::new(1));
         assert!(dns.lookup(&slots, query("public.example")).await.is_some());
@@ -561,6 +639,30 @@ mod tests {
         assert_eq!(text.matches("secretsite").count(), 1, "{text}");
         assert!(text.contains("hyper"), "{text}");
         assert!(!text.contains("public"), "{text}");
+    }
+
+    // A lookup at a DNS server runs on this thread too, inside the test's own future: the UDP send and its answer, then
+    // an answer cut short and the refused TCP connection after it. Nothing under it writes to tracing at all, so the
+    // control is the test's own line. A line written on another thread would not be seen here.
+    #[tokio::test]
+    async fn no_log_line_of_a_lookup_at_a_dns_server_carries_a_name_at_any_level() {
+        let answering = |_: usize, query: &[u8]| match query[13] {
+            b'p' => vec![plain::answer(query, 1)],
+            _ => plain::cut(0, query),
+        };
+        let server = Server::start(plain::LOOPBACK, answering, None).await;
+        let dns = Resolver::new(&Dns::Server(server.address));
+        let (log, _capturing) = capturing();
+
+        let slots = Arc::new(Semaphore::new(1));
+        assert!(dns.lookup(&slots, query("public.example")).await.is_some());
+        assert_eq!(dns.lookup(&slots, query("secretsite.example")).await, None);
+
+        tracing::info!("control secretsite");
+        let text = log.lock().unwrap().clone();
+        assert_eq!(text.matches("secretsite").count(), 1, "{text}");
+        assert!(!text.contains("public"), "{text}");
+        assert_eq!(server.queries().len(), 2);
     }
 
     const QUESTION: &[u8] = &[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1];

@@ -11,7 +11,7 @@ use tokio_util::task::TaskTracker;
 use tracing::debug;
 use webvpn_proto::{close, features};
 
-use crate::dns::Dns;
+use crate::dns::{Dns, Resolver};
 use crate::hairpin::Hairpin;
 use crate::metrics::Metrics;
 use crate::policy::{Auth, Policy};
@@ -35,23 +35,10 @@ pub struct Config {
     pub agent: String,
     /// Whether clients may listen for inbound TCP connections.
     pub listen: bool,
-    /// The DNS over HTTPS endpoint (RFC 8484) that answers name lookups, in place of this computer's resolver when
-    /// [`dns_system`](Self::dns_system) is on too. An empty or blank value counts as `None`. With neither, lookups are
-    /// off.
-    pub dns_upstream: Option<String>,
-    /// Whether this computer's own resolver answers name lookups when [`dns_upstream`](Self::dns_upstream) is `None`,
-    /// as it answers the computer's other programs: from its hosts file, its DNS servers and search domains, and the
-    /// rules the system adds to them. The relay reads a query's one question and answers an `A` or `AAAA` question
-    /// with the addresses of that family the system gives, under the name asked and with a time to live of 0, or
-    /// `NXDOMAIN` when the system finds no address at all or fails. It answers any other query with a response code
-    /// and no record, such as `NOTIMP`. A client then learns every name the computer resolves and its addresses,
-    /// private ones included, while the policy still decides what a session reaches.
-    ///
-    /// The system cannot be interrupted, so each lookup runs on a thread of its own that keeps the lookup's place until
-    /// the system returns, also after the client was answered `LOOKUP_FAILED` at 5 seconds: at most 64 for the relay
-    /// and 16 for the sessions of one client address. The pages of a relay on this computer all come from one address,
-    /// so 16 names the system is slow to answer hold up every lookup of every page until it does. Off by default.
-    pub dns_system: bool,
+    /// Where the relay looks a client's names up: this computer's resolver, one DNS server or a DNS over HTTPS
+    /// endpoint, as [`Dns`] says. `None`, the default, looks up no name: the relay's hello does not offer lookups, and
+    /// a lookup or a connection to a name is answered `UNSUPPORTED`.
+    pub dns: Option<Dns>,
     /// Sockets one session may hold at once.
     pub max_sockets_per_session: usize,
     /// The relay's own public addresses. A connection to one of them goes to the socket another session bound on
@@ -95,8 +82,7 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("agent", &self.agent)
             .field("listen", &self.listen)
-            .field("dns_upstream", &self.dns_upstream)
-            .field("dns_system", &self.dns_system)
+            .field("dns", &self.dns)
             .field("max_sockets_per_session", &self.max_sockets_per_session)
             .field("own_addresses", &self.own_addresses)
             .field("max_pending_sessions", &self.max_pending_sessions)
@@ -114,8 +100,7 @@ impl Default for Config {
         Self {
             agent: concat!("webvpn-server/", env!("CARGO_PKG_VERSION")).into(),
             listen: true,
-            dns_upstream: None,
-            dns_system: false,
+            dns: None,
             max_sockets_per_session: 4096,
             own_addresses: Vec::new(),
             max_pending_sessions: 256,
@@ -135,7 +120,7 @@ impl Default for Config {
 pub(crate) struct Shared {
     pub config: Config,
     pub hairpin: Hairpin,
-    pub dns: Option<Dns>,
+    pub dns: Option<Resolver>,
     pub metrics: Arc<Metrics>,
     /// Cancelled when the stop begins: sessions are told `Draining`, and no new one is served.
     pub stopping: CancellationToken,
@@ -147,11 +132,9 @@ impl Shared {
     pub fn new(config: Config) -> Arc<Self> {
         let public = config.forwarder.as_ref().and_then(|forwarder| forwarder.public_ports());
         let public = public.into_iter().chain(config.other_public_ports.iter().cloned()).collect();
-        // an empty value, such as an empty field of a settings page, names no endpoint
-        let upstream = config.dns_upstream.clone().filter(|url| !url.trim().is_empty());
         Arc::new(Self {
             hairpin: Hairpin::new(config.own_addresses.clone(), public),
-            dns: upstream.map(Dns::new).or_else(|| config.dns_system.then(Dns::system)),
+            dns: config.dns.as_ref().map(Resolver::new),
             metrics: Arc::default(),
             stopping: CancellationToken::new(),
             closing: CancellationToken::new(),
@@ -627,42 +610,6 @@ mod tests {
         within(long).await.unwrap();
         assert_eq!(start.elapsed(), GRACE + CLOSE_WAIT);
         drop(never_ends);
-    }
-
-    /// Whether a relay made with `config` offers lookups, and its answer to `query` when it does.
-    async fn looked_up(config: Config, query: &[u8]) -> (bool, Option<Option<Vec<u8>>>) {
-        let shared = Shared::new(config);
-        let offered = shared.features(Auth::None) & features::DNS != 0;
-        let Some(dns) = &shared.dns else { return (offered, None) };
-        (offered, Some(dns.lookup(&dns.visitor_slots(CLIENT), query.to_vec()).await))
-    }
-
-    #[tokio::test]
-    async fn a_lookup_goes_to_the_endpoint_when_one_is_named_else_to_the_computer() {
-        // an A question of 127.0.0.1, a name std reads as an address and asks no one about
-        let name = [3, b'1', b'2', b'7', 1, b'0', 1, b'0', 1, b'1', 0];
-        let query = [&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0][..], &name, &[0, 1, 0, 1]].concat();
-        let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let system = |upstream: Option<&str>| Config {
-            dns_system: true,
-            dns_upstream: upstream.map(str::to_owned),
-            ..Config::default()
-        };
-
-        for upstream in [None, Some(""), Some(" \t")] {
-            let (offered, answer) = looked_up(system(upstream), &query).await;
-            let answer = answer.expect("lookups are on").expect("the computer answers");
-            assert!(offered, "{upstream:?}");
-            assert_eq!(answer[3] & 0x0f, 0, "{upstream:?}");
-            assert_eq!(crate::dns::first_a_record(&answer), Some(Ipv4Addr::LOCALHOST), "{upstream:?}");
-        }
-        // the endpoint wins: the computer would have answered
-        let endpoint = format!("http://{nobody}/dns-query");
-        assert_eq!(looked_up(system(Some(&endpoint)), &query).await, (true, Some(None)));
-        for blank in ["", "  "] {
-            let config = Config { dns_upstream: Some(blank.into()), ..Config::default() };
-            assert_eq!(looked_up(config, &query).await, (false, None), "{blank:?}");
-        }
     }
 
     #[tokio::test]

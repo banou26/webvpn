@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 #[cfg(target_os = "linux")]
 use webvpn_server::tun::{Ipv4Pool, PortBlocks};
-use webvpn_server::{Basic, Config};
+use webvpn_server::{Basic, Config, Dns};
 
 /// Everything the program is set up with, read from the `WEBVPN_` environment variables by [`Settings::from_env`].
 /// It is not `Debug`, so a credential cannot reach a log through it.
@@ -84,7 +84,9 @@ impl Settings {
         let defaults = Config::default();
         let config = Config {
             listen: vars.or("WEBVPN_LISTEN", defaults.listen)?,
-            dns_upstream: vars.get("WEBVPN_DNS_UPSTREAM")?,
+            // an endpoint only: the host's own resolver, or a server inside its network, would give every client the
+            // names of the host's network
+            dns: vars.get("WEBVPN_DNS_UPSTREAM")?.filter(|url| !url.is_empty()).map(Dns::Https),
             max_sockets_per_session: vars.or("WEBVPN_MAX_SOCKETS_PER_SESSION", defaults.max_sockets_per_session)?,
             own_addresses: vars.list("WEBVPN_OWN_ADDRESSES")?,
             #[cfg(target_os = "linux")]
@@ -333,7 +335,7 @@ mod tests {
         assert_eq!(settings.reread, Duration::from_secs(60));
         let config = Config::default();
         assert_eq!(settings.config.listen, config.listen);
-        assert_eq!(settings.config.dns_upstream, None);
+        assert_eq!(settings.config.dns, None);
         assert_eq!(settings.config.max_sockets_per_session, config.max_sockets_per_session);
         assert!(settings.config.own_addresses.is_empty());
         assert!(!settings.watch_own_ipv6);
@@ -383,7 +385,7 @@ mod tests {
         assert_eq!(settings.config.own_addresses, own);
         assert!(settings.watch_own_ipv6);
         assert!(!settings.config.listen);
-        assert_eq!(settings.config.dns_upstream.as_deref(), Some("https://dns.example/dns-query"));
+        assert_eq!(settings.config.dns, Some(Dns::Https("https://dns.example/dns-query".into())));
         assert_eq!(settings.config.max_sockets_per_session, 12);
         assert_eq!((settings.policy.max_sessions, settings.policy.max_sockets), (3, 30));
         assert!(settings.policy.allow_private_targets);

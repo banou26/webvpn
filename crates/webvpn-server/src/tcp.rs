@@ -408,6 +408,8 @@ pub(crate) mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::dns::Dns;
+    use crate::plain_dns::tests::{query as asking, Server, LOOPBACK};
     use crate::policy::{Basic, BasicSession, Policy, SocketKind};
     use crate::relay::{Config, Shared};
     use crate::session::UdpCarrier;
@@ -783,7 +785,7 @@ pub(crate) mod tests {
 
     /// The address of a local DNS over HTTPS resolver that answers by a query's id: 1 with an A record of 127.0.0.1,
     /// 2 with no record, and any other with an HTTP error.
-    async fn resolver() -> String {
+    pub(crate) async fn resolver() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -839,7 +841,7 @@ pub(crate) mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (transport, _client) = testing::session(CLIENT);
-        let config = Config { dns_upstream: Some(resolver().await), ..Config::default() };
+        let config = Config { dns: Some(Dns::Https(resolver().await)), ..Config::default() };
         let (session, mut replies) = handle(transport, local(), config);
         let name = |id: u8| ClientPacket::TcpConnectName { id: id.into(), port, query: query(id) };
 
@@ -871,7 +873,8 @@ pub(crate) mod tests {
         let public_only = Basic::default().admit(CLIENT).unwrap();
         for (policy, reached) in [(local(), true), (public_only, false)] {
             let (transport, _client) = testing::session(CLIENT);
-            let (session, mut replies) = handle(transport, policy, Config { dns_system: true, ..Config::default() });
+            let config = Config { dns: Some(Dns::System), ..Config::default() };
+            let (session, mut replies) = handle(transport, policy, config);
             let request = ClientPacket::TcpConnectName { id: 1, port, query: query.clone() };
             let (reply, _task, _requests) = start(&session, &mut replies, 1, request).await;
             let dialed = timeout(Duration::from_millis(300), listener.accept()).await.is_ok();
@@ -886,6 +889,45 @@ pub(crate) mod tests {
             let metrics = &session.relay.metrics;
             assert_eq!((metrics.get(Counter::DnsAnswered), metrics.get(Counter::DnsFailed)), (1, 0));
         }
+    }
+
+    /// A DNS server's answer by the first letter of the name asked: `l` with an A record of 127.0.0.1, `e` with no
+    /// record, and any other cut short, which the server does not give over TCP.
+    fn by_name(_: usize, query: &[u8]) -> Vec<Vec<u8>> {
+        let mut answer = query.to_vec();
+        answer[2] |= 0x80;
+        match query[13] {
+            b'l' => {
+                answer[7] = 1;
+                answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            }
+            b'e' => {}
+            _ => answer[2] |= 0x02,
+        }
+        vec![answer]
+    }
+
+    #[tokio::test]
+    async fn a_name_a_dns_server_answers_connects_to_its_first_address_or_answers_why_it_cannot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = Server::start(LOOPBACK, by_name, None).await;
+        let (transport, _client) = testing::session(CLIENT);
+        let config = Config { dns: Some(Dns::Server(server.address)), ..Config::default() };
+        let (session, mut replies) = handle(transport, local(), config);
+        let name = |id: u8, name| ClientPacket::TcpConnectName { id: id.into(), port, query: asking(0, name) };
+
+        let (resolved, _task, _requests) = start(&session, &mut replies, 1, name(1, "loopback.example")).await;
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(matches!(resolved, RelayPacket::Socket { id: 1, remote: Some(remote), .. } if remote == target));
+        within(listener.accept()).await.unwrap();
+        let (no_address, ..) = start(&session, &mut replies, 2, name(2, "empty.example")).await;
+        assert_eq!(code(&no_address), (2, ErrorCode::NAME_NOT_FOUND));
+        let (failed, ..) = start(&session, &mut replies, 3, name(3, "cut.example")).await;
+        assert_eq!(code(&failed), (3, ErrorCode::LOOKUP_FAILED));
+        let metrics = &session.relay.metrics;
+        assert_eq!((metrics.get(Counter::DnsAnswered), metrics.get(Counter::DnsFailed)), (2, 1));
+        assert_eq!(server.queries().len(), 3);
     }
 
     #[tokio::test]
@@ -1312,7 +1354,7 @@ pub(crate) mod tests {
                 own_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
                 other_public_ports: other,
                 forwarder,
-                dns_upstream: Some(resolver().await),
+                dns: Some(Dns::Https(resolver().await)),
                 ..Config::default()
             };
             let (transport, _client) = testing::session(CLIENT);

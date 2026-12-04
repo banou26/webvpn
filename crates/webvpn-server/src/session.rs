@@ -933,7 +933,9 @@ mod tests {
     use webvpn_proto::{features, ip, TcpOption, UdpOption, MAX_CLIENT_FRAME_BYTES, VERSION};
 
     use super::*;
+    use crate::dns::Dns;
     use crate::packet::tests::{ports, v4};
+    use crate::plain_dns::tests::{self as plain, Server, LOOPBACK};
     use crate::policy::{Proto, Slot};
     use crate::relay::Config;
     use crate::testing::{self, Client, Control, TestForwarder, WAIT};
@@ -1347,7 +1349,7 @@ mod tests {
     #[tokio::test]
     async fn a_query_over_512_bytes_is_refused_and_one_of_512_goes_to_the_resolver() {
         let nobody = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let config = Config { dns_upstream: Some(format!("http://{nobody}/dns-query")), ..Config::default() };
+        let config = Config { dns: Some(Dns::Https(format!("http://{nobody}/dns-query"))), ..Config::default() };
         let mut harness = Harness::open(config, Auth::None).await;
         let lookups = [
             ClientPacket::DnsQuery { id: 1, query: vec![0; dns::MAX_QUERY_BYTES] },
@@ -1356,6 +1358,73 @@ mod tests {
         assert_eq!(harness.codes(lookups).await, [(1, ErrorCode::LOOKUP_FAILED), (2, ErrorCode::REFUSED)]);
         let metrics = &harness.relay.metrics;
         assert_eq!((metrics.get(Counter::DnsFailed), metrics.get(Counter::DnsRefused)), (1, 1));
+    }
+
+    /// Whether the hello of a relay set to `dns` offers lookups, and its reply to `query`, asked under request id 1.
+    async fn looked_up(dns: Option<Dns>, query: &[u8]) -> (bool, RelayPacket) {
+        let mut harness = Harness::open(Config { dns, ..Config::default() }, Auth::None).await;
+        let offered = harness.hello.features & features::DNS != 0;
+        (offered, harness.ask(ClientPacket::DnsQuery { id: 1, query: query.to_vec() }).await)
+    }
+
+    #[tokio::test]
+    async fn each_form_of_the_dns_setting_answers_through_its_own_path_and_none_offers_no_lookups() {
+        // An A question of 127.0.0.1 under id 2: the computer answers it without asking anyone, the test's DNS server
+        // with 192.0.2.7, and the test's DNS over HTTPS resolver with no record, as it answers every query of id 2.
+        let name = [3, b'1', b'2', b'7', 1, b'0', 1, b'0', 1, b'1', 0];
+        let a = [&[0, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0][..], &name, &[0, 1, 0, 1]].concat();
+        let mut txt = a.clone();
+        txt[a.len() - 3] = 16;
+        let server = Server::start(LOOPBACK, |_, query| vec![plain::answer(query, 7)], None).await;
+        let endpoint = crate::tcp::tests::resolver().await;
+        let answer = |reply: RelayPacket| match reply {
+            RelayPacket::DnsAnswer { id: 1, answer } => answer,
+            other => panic!("not an answer: {other:?}"),
+        };
+
+        let (offered, reply) = looked_up(None, &a).await;
+        assert_eq!((offered, code(&reply)), (false, (1, ErrorCode::UNSUPPORTED)));
+
+        let (offered, reply) = looked_up(Some(Dns::System), &a).await;
+        assert!(offered);
+        assert_eq!(dns::first_a_record(&answer(reply)), Some(Ipv4Addr::LOCALHOST));
+        let (_, reply) = looked_up(Some(Dns::System), &txt).await;
+        assert_eq!(answer(reply)[3] & 0x0f, 4, "the computer's resolver answers a TXT question NOTIMP");
+
+        // the server's whole answer under the client's id, for a TXT question too
+        for question in [&a, &txt] {
+            let (offered, reply) = looked_up(Some(Dns::Server(server.address)), question).await;
+            assert!(offered);
+            assert_eq!(answer(reply), plain::answer(question, 7));
+        }
+
+        let (offered, reply) = looked_up(Some(Dns::Https(endpoint)), &a).await;
+        assert!(offered);
+        let answered = answer(reply);
+        assert_eq!((answered[3] & 0x0f, dns::first_a_record(&answered)), (3, None));
+        // the library takes a value as given: an endpoint that names nothing is offered, and fails each lookup
+        let (offered, reply) = looked_up(Some(Dns::Https(String::new())), &a).await;
+        assert_eq!((offered, code(&reply)), (true, (1, ErrorCode::LOOKUP_FAILED)));
+        assert_eq!(server.queries().len(), 2, "only the server form asked the server");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_a_dns_server_never_answers_is_answered_lookup_failed_at_5_seconds_and_leaves_no_socket() {
+        let server = Server::start(LOOPBACK, |_, _| Vec::new(), None).await;
+        let config = Config { dns: Some(Dns::Server(server.address)), ..Config::default() };
+        let mut harness = Harness::open(config, Auth::None).await;
+        harness.control.send(ClientPacket::DnsQuery { id: 1, query: plain::query(0, "public.example") }).await;
+        // the client's read waits 5 seconds at most, as long as the lookup, so it starts after the lookup ended
+        tokio::time::sleep(Duration::from_millis(4999)).await;
+        assert_eq!(harness.relay.metrics.get(Counter::DnsFailed), 0, "the lookup still waits at 4.999 s");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let reply = harness.control.next().await.expect("the relay answers");
+        assert_eq!((code(&reply), harness.relay.metrics.get(Counter::DnsFailed)), ((1, ErrorCode::LOOKUP_FAILED), 1));
+
+        tokio::time::resume();
+        server.until_received(1).await;
+        let port = server.received.lock().unwrap()[0].0.port();
+        assert!(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok(), "the lookup's socket is closed");
     }
 
     #[tokio::test]
