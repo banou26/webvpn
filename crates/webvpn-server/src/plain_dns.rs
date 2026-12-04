@@ -151,7 +151,6 @@ fn random_id() -> [u8; 2] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::net::SocketAddrV6;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::net::{TcpListener, TcpSocket};
@@ -196,6 +195,14 @@ pub(crate) mod tests {
         message
     }
 
+    // longer than 4096 bytes, the size a client usually offers over EDNS, and no longer than the 9216 bytes that macOS
+    // sends in one datagram
+    fn long(query: &[u8]) -> Vec<u8> {
+        let mut message = answer(query, 1);
+        message.resize(9000, 0);
+        message
+    }
+
     /// `forward` under the caller's bound, as dns.rs runs it.
     async fn lookup(server: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
         timeout(LIMIT, forward(server, query)).await.ok().flatten()
@@ -228,12 +235,17 @@ pub(crate) mod tests {
         /// with no `message`: nothing is bound to its port over TCP then, since macOS drops a connection to a socket
         /// bound without listening where Linux refuses it.
         pub(crate) async fn start(ip: IpAddr, datagrams: Datagrams, message: Option<Message>) -> Server {
+            Self::start_at(SocketAddr::new(ip, 0), datagrams, message).await
+        }
+
+        /// As [`Server::start`], at `local`, whose port is 0 and whose scope id, for a link-local address, is kept.
+        async fn start_at(local: SocketAddr, datagrams: Datagrams, message: Option<Message>) -> Server {
             for _ in 0..100 {
-                let udp = UdpSocket::bind((ip, 0)).await.unwrap();
+                let udp = UdpSocket::bind(local).await.unwrap();
                 let address = udp.local_addr().unwrap();
-                let tcp = match ip {
-                    IpAddr::V4(_) => TcpSocket::new_v4(),
-                    IpAddr::V6(_) => TcpSocket::new_v6(),
+                let tcp = match local {
+                    SocketAddr::V4(_) => TcpSocket::new_v4(),
+                    SocketAddr::V6(_) => TcpSocket::new_v6(),
                 };
                 let tcp = tcp.unwrap();
                 // another test may hold the port over TCP
@@ -304,10 +316,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_server_s_whole_answer_comes_back_under_the_client_s_id() {
-        let server = Server::start(LOOPBACK, |_, query| vec![answer(query, 1)], None).await;
+        let server = Server::start(LOOPBACK, |_, query| vec![long(query)], None).await;
         let asked = query(0, "public.example");
         for _ in 0..4 {
-            assert_eq!(lookup(server.address, &asked).await, Some(answer(&asked, 1)));
+            let answered = lookup(server.address, &asked).await;
+            assert!(answered == Some(long(&asked)), "{:?}", answered.map(|answer| answer.len()));
         }
         let sent = server.queries();
         assert!(sent.iter().all(|sent| sent[2..] == asked[2..]), "only the id changes on the way: {sent:?}");
@@ -324,7 +337,9 @@ pub(crate) mod tests {
             other_name[13] = b'q';
             let mut no_answer_bit = answer(query, 4);
             no_answer_bit[2] &= !QR;
-            vec![other_id, answer(&other_name, 3), no_answer_bit, answer(query, 1)]
+            // a wrong datagram for each send, so that a lookup that sends again at a wrong datagram gets no answer
+            let wrong = [other_id, answer(&other_name, 3), no_answer_bit];
+            wrong.into_iter().cycle().take(SENDS).chain([answer(query, 1)]).collect()
         };
         let server = Server::start(LOOPBACK, noisy, None).await;
         let asked = query(0, "public.example");
@@ -419,10 +434,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_server_at_an_ipv6_address_with_a_scope_id_is_asked_over_udp_and_tcp() {
+    async fn a_server_at_an_ipv6_address_is_asked_over_udp_and_tcp() {
         let server = Server::start(IpAddr::V6(Ipv6Addr::LOCALHOST), cut, Some(|query| answer(query, 1))).await;
-        // 1 is the loopback interface on Linux and macOS
-        let scoped = SocketAddrV6::new(Ipv6Addr::LOCALHOST, server.address.port(), 0, 1);
+        let asked = query(0, "public.example");
+        assert_eq!(lookup(server.address, &asked).await, Some(answer(&asked, 1)));
+        assert_eq!((server.queries().len(), server.tcp_queries()), (1, 1));
+    }
+
+    // macOS gives its loopback interface, number 1, the link-local address fe80::1, which only that scope id reaches.
+    // Linux gives its loopback no link-local address, so a test there cannot reach one without root.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_server_at_a_link_local_address_is_asked_through_its_scope_id_over_udp_and_tcp() {
+        let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let local = std::net::SocketAddrV6::new(link_local, 0, 0, 1);
+        let server = Server::start_at(local.into(), cut, Some(|query| answer(query, 1))).await;
+        let scoped = std::net::SocketAddrV6::new(link_local, server.address.port(), 0, 1);
         let asked = query(0, "public.example");
         assert_eq!(lookup(scoped.into(), &asked).await, Some(answer(&asked, 1)));
         assert_eq!((server.queries().len(), server.tcp_queries()), (1, 1));
@@ -471,8 +498,9 @@ pub(crate) mod tests {
     async fn a_query_whose_question_cannot_be_read_is_never_sent() {
         let server = Server::start(LOOPBACK, |_, query| vec![answer(query, 1)], None).await;
         let asked = query(0, "public.example");
-        let pointer = [&asked[..HEADER], &[0xc0, 12, 0, 1, 0, 1]].concat();
-        let label_type = [&asked[..HEADER], &[0x40, 0, 0, 1, 0, 1]].concat();
+        // long enough that a reader taking either first byte as a length would land inside the message
+        let pointer = [&asked[..HEADER], &[0xc0, 12, 0, 1, 0, 1], &[0; 300]].concat();
+        let label_type = [&asked[..HEADER], &[0x40, 0, 0, 1, 0, 1], &[0; 300]].concat();
         for (what, unreadable) in [
             ("shorter than a header", asked[..HEADER - 1].to_vec()),
             ("cut in its question", asked[..asked.len() - 1].to_vec()),
