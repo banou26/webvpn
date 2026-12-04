@@ -25,7 +25,9 @@ const SOCKET_BUFFER_TARGET = 1024 * 1024
 // holds in flight, or that and this, when more. The relay credits a frame as it reads it: what the stream held when
 // the frame went, over the time its CREDIT took, is the stream's rate, and that rate over the shortest such time of the
 // session is what the way holds in flight. Beside the release, the echo's median fell from 1225 to 142 ms on that link
-// and from 884 to 171 ms on a 10 Mbit/s uplink, at the same upload rate.
+// and from 884 to 171 ms on a 10 Mbit/s uplink. An upload whose CREDITs wait behind a download that fills the way back
+// carries less: on a 50 Mbit/s uplink with a 100 ms queue each way, 22 instead of 45 Mbit/s, while the download beside
+// it carried 80 instead of 30. A lone upload over a 20 ms round trip with no loss ran about 8% slower.
 const UNSENT_BYTES = 128 * 1024
 // a datagram is dropped rather than queued past this
 const DATAGRAM_SHED_BYTES = 2 * 1024 * 1024
@@ -90,7 +92,7 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
   let timer: ReturnType<typeof setTimeout> | undefined
   let poll = POLL_MIN_MS
   // The shortest time a frame took from here to its CREDIT. It never rises again, so on a way that grows to more than
-  // twice as long for good a stream carries less than the way could.
+  // twice as long for good, as when a download fills the way back, a stream carries less than the way could.
   let shortest = Infinity
   // one piece per stream in turn; a stream whose window or limit is spent leaves the turns until a CREDIT
   const pump = () => {
