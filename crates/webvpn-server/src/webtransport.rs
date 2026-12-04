@@ -294,6 +294,7 @@ mod tests {
     /// A relay serving WebTransport on loopback.
     struct Served {
         relay: Relay<Basic>,
+        endpoint: Arc<Endpoint<Server>>,
         address: SocketAddr,
         hash: Sha256Digest,
         serving: JoinHandle<()>,
@@ -302,11 +303,11 @@ mod tests {
     fn served(policy: Basic, config: Config) -> Served {
         let (identity, hash) = identity();
         let bind = ServerConfig::builder().with_bind_address(loopback());
-        let endpoint = Endpoint::server(server_config(bind, identity)).unwrap();
+        let endpoint = Arc::new(Endpoint::server(server_config(bind, identity)).unwrap());
         let address = endpoint.local_addr().unwrap();
         let relay = Relay::new(policy, config);
-        let serving = tokio::spawn(serve(relay.clone(), Arc::new(endpoint)));
-        Served { relay, address, hash, serving }
+        let serving = tokio::spawn(serve(relay.clone(), endpoint.clone()));
+        Served { relay, endpoint, address, hash, serving }
     }
 
     impl Served {
@@ -589,6 +590,21 @@ mod tests {
         let _second_on_one = one.open().await;
         assert_eq!((one.relay.sessions(), two.relay.sessions()), (2, 0));
         assert!(!one.serving.is_finished());
+    }
+
+    #[tokio::test]
+    async fn a_new_certificate_is_served_on_the_same_socket_and_a_session_open_before_keeps_working() {
+        let mut served = served(Basic::default(), Config::default());
+        let (_before, mut control) = served.open().await;
+
+        let (identity, hash) = identity();
+        let config = server_config(ServerConfig::builder().with_bind_default(0), identity);
+        served.endpoint.reload_config(config, false).unwrap();
+        assert_eq!(served.endpoint.local_addr().unwrap(), served.address);
+        assert!(served.connect().await.is_err(), "a client that presents the old hash connected");
+        served.hash = hash;
+        let _after = served.open().await;
+        assert_eq!(control.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
     }
 
     #[tokio::test]
