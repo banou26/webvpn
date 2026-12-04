@@ -46,8 +46,7 @@ Each carrier re-exports the crate its types come from, at the version `webvpn-se
 | --- | --- | --- |
 | `agent` | `webvpn-server/` and the crate's version | The name in the relay's hello, for a person reading a client's log. |
 | `listen` | `true` | Whether clients may listen for inbound TCP connections. |
-| `dns_upstream` | `None` | The DNS over HTTPS endpoint (RFC 8484) that answers name lookups, in place of the computer's resolver when `dns_system` is on too. An empty or blank value counts as `None`. With neither, lookups are off. |
-| `dns_system` | `false` | Whether the computer's own resolver answers name lookups when `dns_upstream` is `None`, as it answers the computer's other programs. [Names from this computer](#names-from-this-computer) says what it follows, answers and shows. |
+| `dns` | `None` | Where the relay looks a client's names up: `Dns::System`, the computer's own resolver, `Dns::Server(address)`, one DNS server, or `Dns::Https(url)`, a DNS over HTTPS endpoint (RFC 8484). `None` looks up no name. [Where names are looked up](#where-names-are-looked-up) says what each form does and shows. |
 | `max_sockets_per_session` | `4096` | Sockets one session may hold at once. |
 | `own_addresses` | empty | The relay's own public addresses. A connection to one of them goes to the socket a session bound on that port, and is refused when there is none. A TCP connection to an IPv4 one on one of the host's public ports, the forwarder's or `other_public_ports`, goes to that address itself, which the forwarder's network sends on to the IP tunnel that holds the port (see [`public_ports()`](#forwarder)); a UDP socket's there is refused. |
 | `max_pending_sessions` | `256` | Sessions in setup at once, from the client's arrival to its hello. A client that arrives while that many are in setup is turned away at once. |
@@ -57,12 +56,40 @@ Each carrier re-exports the crate its types come from, at the version `webvpn-se
 | `max_tunnels_per_session` | `1` | IP tunnels one session may hold at once, each also one of its sockets. A closed tunnel counts until its `IpClose` is answered `Ok`, so a client opens the next one after the `Ok`. |
 | `max_tunnel_packets_per_second` | `Some(20000)` | The packets one IP tunnel takes from its client each second. `None` lifts the ceiling. |
 
-### Names from this computer
+### Where names are looked up
 
-`dns_system: true` has the relay look a client's names up with the computer's own resolver, the one its other programs use. A DNS over HTTPS endpoint in `dns_upstream` takes its place.
+`Config::dns` takes one of three forms of `Dns`. `None`, the default, looks up no name: the relay's hello offers no lookups, and a lookup or a connection to a name is answered `UNSUPPORTED`.
+
+| Form | What the relay does with a client's DNS message |
+| --- | --- |
+| `Dns::Https(url)` | Posts the whole message to a DNS over HTTPS endpoint (RFC 8484), and passes its whole answer back. |
+| `Dns::Server(address)` | Sends the whole message to one DNS server, at an IP address and port, over UDP, and over TCP when the answer is cut short, and passes its whole answer back. |
+| `Dns::System` | Reads the message's one question, asks the computer's own resolver for the name's addresses, and builds the answer. |
+
+With every form, a client is answered `LOOKUP_FAILED` when no answer came within 5 seconds, and a connection to a name dials the first IPv4 address of the answer where the policy allows. The relay holds at most 64 lookups at a time, and 16 for the sessions of one client address, and keeps and logs nothing of a lookup.
+
+The library takes the form as it is given, with no rule of its own about an empty value: `Dns::Https` with an empty URL is offered to clients and fails each lookup. A program with a settings field decides what an empty field means, as the [example](#a-relay-on-this-computer) does.
+
+#### A DNS over HTTPS endpoint
+
+- **Every record type.** The whole message goes through, and the whole answer comes back.
+- **What leaves the relay.** Each name goes to the endpoint over an encrypted connection, from the relay's address, and the endpoint may log it. Each lookup holds a connection of its own to it while it waits.
+- **A relay others use** is given a public endpoint, which knows none of the names of the relay's own network.
+
+#### A DNS server
+
+- **Every record type.** The whole message goes through, and the whole answer comes back. On the way the message's id becomes a random one, an answer is taken only with that id and the question asked, and the client's id is put back. A server that gives no answer is asked again every second.
+- **Clear text.** The lookup travels in clear text on the network between the relay and the server, which can read every name and change an answer. Use a server on the same computer, or one across a network you trust.
+- **Some networks send such questions to their own server.** A network may take every DNS question to port 53 to its own resolver, which then answers in place of the server named.
+- **Long answers need TCP.** A server cuts an answer longer than the client's message allows over UDP: 512 bytes for a query of `@webvpn/client`, which asks for no more. The relay then asks again over TCP. A server that does not answer over TCP gives no answer to a question whose answer is long, and the client is answered `LOOKUP_FAILED`.
+- **What it shows.** A server inside the relay's network answers with that network's names and private addresses, for every record type. A page learns them, while the policy decides what a session reaches. A relay others use shows them all of this.
+
+#### Names from this computer
+
+`Dns::System` has the relay look a client's names up with the computer's own resolver, the one its other programs use.
 
 - **What it follows.** The relay asks the system's standard address lookup, `getaddrinfo`, as the computer's other programs do, so it follows what they follow. On Linux that is the hosts line of `/etc/nsswitch.conf`: the hosts file, a local DNS stub with its per-network servers and VPN domains, the servers and search domains of `/etc/resolv.conf`, and names of the local network when a module for them is listed. On macOS it is the resolver configuration that `scutil --dns` shows, with per-domain and per-interface resolvers, a VPN's resolvers, `.local` names and the hosts file. On Windows the relay calls the same system lookup, and its behavior there has not been tested.
-- **What it answers.** An `A` or `AAAA` question gets the addresses the system gives, in its order, under the name asked even when a search domain completed it, with a time to live of 0 and no `CNAME`. A name the system does not find gets `NXDOMAIN`, and so does every other failure, a computer with no network included. Any other question gets a response code and no record, such as `NOTIMP` for another type. A DNS over HTTPS endpoint answers every type.
+- **What it answers.** An `A` or `AAAA` question gets the addresses the system gives, in its order, under the name asked even when a search domain completed it, with a time to live of 0 and no `CNAME`. A name the system does not find gets `NXDOMAIN`, and so does every other failure, a computer with no network included. Any other question gets a response code and no record, such as `NOTIMP` for another type. A DNS server or a DNS over HTTPS endpoint answers every type.
 - **What it costs.** The system is asked for every address family at once, so an `A` question costs an `AAAA` lookup too. A call to the system cannot be stopped: each lookup holds a thread, and its place among the relay's 64 lookups and the 16 of one client address, until the system returns, also after the relay answered the client `LOOKUP_FAILED` at 5 seconds. A missing `.local` name can take 5 seconds, and a missing name of one label several seconds where the local network is asked for it.
 - **What it shows.** A page learns every name the computer resolves and the addresses they hold, private ones included: names in its hosts file, on its network, of a company network or a VPN, the computer's own name and `localhost`. The policy decides what a session reaches, not what it learns: `Basic` refuses a connection to a loopback or private address, by name as by address. How fast an answer comes also tells a page which names the computer looked up a moment ago.
 - **What leaves the computer.** Each name goes to the computer's DNS servers under the computer's identity, and they may log it. Where the system asks the local network for them, a name of one label, or one under `.local`, goes to it as a multicast question. The computer's resolver may log what it is asked, as it does for its other programs.
@@ -257,10 +284,11 @@ From a checkout of the source:
 
 ```sh
 cargo run -p webvpn-server --example local
+cargo run -p webvpn-server --example local -- 192.0.2.53
 cargo run -p webvpn-server --example local -- https://dns.example/dns-query
 ```
 
-Without an argument the relay looks a client's names up as this computer does, and an argument, a DNS over HTTPS endpoint, takes the computer's place. The program prints one line at start: the address to dial, then the SHA-256 hash of its certificate as a JSON array of 32 numbers:
+Without an argument, or with an empty one, the relay looks a client's names up as this computer does. Otherwise the argument is read as a settings field would be: an address that starts with `http://` or `https://` is a DNS over HTTPS endpoint, and an IP address, with or without a port, is a DNS server, on port 53 when it has none, with an IPv6 address in brackets when a port follows. Any other argument ends the program with an error. The program prints one line at start: the address to dial, then the SHA-256 hash of its certificate as a JSON array of 32 numbers:
 
 ```
 https://127.0.0.1:57995 [67, 253, 188, 106, 115, 81, 187, 222, 86, 234, 176, 133, 0, 223, 227, 155, 70, 230, 220, 222, 201, 130, 92, 93, 78, 160, 66, 116, 178, 18, 162, 190]
@@ -277,7 +305,7 @@ A page passes the address as `url` and the hash in `serverCertificateHashes`, as
 - **Ceilings for one person.** Size `Basic`'s ceilings and `max_pending_sessions` for one person's pages, and make each relay's `Basic` from `Basic::default()`: two relays given clones of one `Basic` share its count of the sessions and sockets held. A TCP socket takes two open files, and the program's own files count against the same limit: keep `max_sockets` under half the process's limit of open files, which is 256 by default on macOS and 1024 on most Linux systems, or raise the limit, as [what the library leaves to the program](#what-the-library-leaves-to-the-program) says.
 - **What a session reaches.** `Basic` lets a session reach public addresses only, which keeps out loopback and the private and link-local ranges. A session still reaches the computer and the other hosts of its network at their global IPv6 addresses and at a public IPv4 address they hold, and the router at its address toward the internet, which behind a NAT is the network's public IPv4 address. A router may answer there, from inside the network, with services it keeps from the internet, such as its settings page. On Linux, `watch_own_ipv6()`, which the example calls, sends a connection to one of the computer's global IPv6 addresses only to a socket a session bound on the relay, and refuses every other address on their links. On another system it does nothing: refuse the network's IPv6 prefixes in a policy that wraps `Basic`. On every system, list a public IPv4 address the computer holds in `Config::own_addresses`, which the relay reads once, and refuse the router's address toward the internet, which can change, and the network's other public IPv4 addresses in such a policy. `allow_private_targets: true` opens loopback and the private ranges, `127.0.0.1` and every service of this computer that listens there included.
 - **Listeners and unasked datagrams.** `listen: false` refuses every TCP listener, and the relay's hello does not offer one. A session may still bind a UDP socket, and its sockets take datagrams from anyone: `Session::takes_unasked_udp()` returns `true` by default, and `Basic` keeps that. A policy that wraps `Basic` and returns `false` there keeps them to [answers](#unasked-datagrams).
-- **Names.** The example sets `dns_system: true`, so the relay looks a client's names up as this computer's other programs do, and a DNS over HTTPS endpoint given as the argument takes the computer's place. Many of those names lead to private addresses: a lookup hands them to the page, while `Basic` refuses a connection to them. Every page of this computer comes from one address, so all of them share the 16 lookups of one client address: a page that asks 16 names the system is slow to answer, such as missing `.local` names, holds up every page's lookups and connections by name until the system answers. [Names from this computer](#names-from-this-computer) says what the relay follows and what it shows.
+- **Names.** Without an argument the example sets `dns` to `Dns::System`, so the relay looks a client's names up as this computer's other programs do, and a DNS server or a DNS over HTTPS endpoint given as the argument takes the computer's place. A DNS server carries each name in clear text, as [a DNS server](#a-dns-server) says. Many of those names lead to private addresses: a lookup hands them to the page, while `Basic` refuses a connection to them. Every page of this computer comes from one address, so all of them share the 16 lookups of one client address: a page that asks 16 names the system is slow to answer, such as missing `.local` names, holds up every page's lookups and connections by name until the system answers. [Names from this computer](#names-from-this-computer) says what the relay follows and what it shows.
 
 ## A carrier of your own
 
@@ -318,7 +346,7 @@ An accept loop of your own stops taking clients once `relay.stopping()` is true.
 ## What the library leaves to the program
 
 - **It reads no environment variable.** The settings are the `Config` and the policy the program builds.
-- **It asks the computer no name unless told.** Lookups are off until the program sets `dns_upstream` or `dns_system`.
+- **It looks up no name unless told.** Lookups are off until the program sets `Config::dns` to one of its three forms.
 - **It logs no address.** It logs through `tracing`, and nothing it logs names a client. The program chooses the subscriber.
 - **It keeps no state between relays.** Each relay has its own sessions and its own counts, and writes nothing to disk. A new relay starts from nothing.
 - **It installs no signal handler.** The program waits for the signal it stops on, and calls `stop`.
