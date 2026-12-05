@@ -18,7 +18,7 @@ use crate::flow::UDP_LIFE;
 use crate::hairpin::{Hairpin, Lease};
 use crate::metrics::Counter;
 use crate::policy::{Direction, Proto, Refusal, Session};
-use crate::session::{error, read_upload_stream, QueuedDatagram, SessionHandle, UdpCarrier};
+use crate::session::{error, read_upload_stream, QueuedDatagram, SessionHandle, UdpCarrier, PER_SOCKET_CHANNEL_BUFFER};
 use crate::tcp::MAX_CLIENT_SOCKET_BUFFER_BYTES;
 use crate::transport::{open_udp_bi_with_prefix, open_uni_with_prefix, SendHalf, Transport};
 
@@ -145,7 +145,14 @@ pub(crate) async fn bind<T: Transport, S: Session>(
     });
 
     let mut upload_pump = Box::pin(async {
+        // packets taken since the pump last yielded here, which the loop below gives the reason for
+        let mut taken = 0;
         while let Some(queued) = datagrams.recv().await {
+            taken += 1;
+            if taken == PER_SOCKET_CHANNEL_BUFFER {
+                taken = 0;
+                tokio::task::yield_now().await;
+            }
             // The reservation lives to the end of this pass, so the session's budget gets the bytes back only once
             // the packet is sent.
             let QueuedDatagram { socket: named, remote, data, reservation: _reservation } = queued;
@@ -224,7 +231,14 @@ pub(crate) async fn bind<T: Transport, S: Session>(
     // set when the socket ends without the client asking, which the client is then told
     let mut ended_alone = None;
     let ended = loop {
+        // Polled in this order: the upload pump comes before the upload reader, which yields to it on a full queue
+        // (within `session::UPLOAD_HOLD`) so that the pump drains it first. It also comes before the download, whose
+        // reads spend tokio's budget for the task and would leave the pump none while the download is busy. The pump's
+        // takes spend that budget too, and the session's main loop can refill the queue from another task while the
+        // pump drains it, so the pump yields after each queue's worth of packets: it never takes more of a poll than
+        // its queue holds, and the download keeps the rest of the budget.
         tokio::select! {
+            biased;
             request = requests.recv(), if staged.is_none() => match request {
                 Some(ClientPacket::UdpClose { id, .. }) => {
                     closing = Some(id);
@@ -263,11 +277,11 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                 Ok(permit) => permit.send(staged.take().expect("a reply is staged")),
                 Err(_) => break Err(anyhow!("the session's control stream closed")),
             },
-            () = &mut download => {
+            () = &mut upload_pump => {
                 ended_alone = Some(ErrorCode::OTHER);
                 break Ok(());
             }
-            () = &mut upload_pump => {
+            () = &mut download => {
                 ended_alone = Some(ErrorCode::OTHER);
                 break Ok(());
             }

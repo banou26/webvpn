@@ -6,10 +6,11 @@ use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{self, AbortHandle, JoinError, JoinSet};
@@ -110,6 +111,13 @@ const UPLOAD_CHANNEL_BUFFER: usize = 512;
 
 /// Checked before a frame is allocated. `UdpPacket::decode` bounds the payload; this bounds the frame around it.
 const MAX_UPLOAD_FRAME_BYTES: usize = 66_000;
+
+/// How long a UDP upload stream's reader may yield to its queue's taker, from its first yield since it last read all
+/// the stream held. It lets the taker send on a burst that reaches the reader whole; past it, the packets a slower
+/// taker has no room for are dropped until the reader catches up, so the stream does not fill with stale packets. In a
+/// debug build of this crate's tests, a burst of 1000 packets beside a busy download needed 6 to 12 ms of it, and
+/// beside other work up to 24 ms, with about one run in 200 needing more than all of it (macOS, measured 2026-12-05).
+pub(crate) const UPLOAD_HOLD: Duration = Duration::from_millis(25);
 
 /// The client UDP payload bytes one session holds queued, across the upload queue and every socket's queue, so that
 /// the queues' item limits alone cannot hold gigabytes across sockets. A packet the budget cannot hold is dropped
@@ -893,8 +901,11 @@ pub(crate) async fn read_upload_stream(
     budget: &Arc<Semaphore>,
     metrics: &Metrics,
 ) -> Result<()> {
+    let mut stream = UploadStream { stream, held_since: None };
     stream.read_exact(&mut [0; 4]).await?;
     let mut frame = Vec::new();
+    // set when a packet found no room in the queue, and cleared once the queue takes one
+    let mut full = false;
     loop {
         let mut length = [0; 4];
         if let Err(error) = stream.read_exact(&mut length).await {
@@ -909,15 +920,52 @@ pub(crate) async fn read_upload_stream(
         match UdpPacket::decode(&frame) {
             Ok(packet) => {
                 // A full queue drops the packet rather than stall this reader, which would hold back the stream's
-                // flow credit.
+                // flow credit. A QUIC stream's reads do not yield while it holds data, so a burst would fill the
+                // queue before its taker ran: the reader yields once first. A taker that took nothing during that
+                // yield is taken as held up, and the packets that find the queue full are dropped with no more yields
+                // until it takes one: a yield for each would let the reader take one packet a scheduling round. A
+                // taker that takes some, but fewer than the stream brings, holds the reader back for `UPLOAD_HOLD`
+                // at most.
                 if let Some(queued) = reserve(&packet, budget, metrics) {
-                    if queue.try_send(queued).is_err() {
+                    let sent = match queue.try_send(queued) {
+                        Err(TrySendError::Full(queued)) if !full && stream.may_hold() => {
+                            task::yield_now().await;
+                            queue.try_send(queued)
+                        }
+                        sent => sent,
+                    };
+                    full = sent.is_err();
+                    if full {
                         metrics.count(Counter::UdpDroppedChannel);
                     }
                 }
             }
             Err(error) => debug!("a UDP upload frame could not be read: {error}"),
         }
+    }
+}
+
+/// A UDP upload stream, which notes how long its reader has held it back to let the queue's taker run.
+struct UploadStream<R> {
+    stream: R,
+    /// When the reader first yielded since it last read all the stream held, which a read that finds nothing clears.
+    held_since: Option<Instant>,
+}
+
+impl<R> UploadStream<R> {
+    /// Whether the reader may yield, which it may for [`UPLOAD_HOLD`] from its first yield.
+    fn may_hold(&mut self) -> bool {
+        self.held_since.get_or_insert_with(Instant::now).elapsed() < UPLOAD_HOLD
+    }
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for UploadStream<R> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let read = Pin::new(&mut self.stream).poll_read(cx, buf);
+        if read.is_pending() {
+            self.held_since = None;
+        }
+        read
     }
 }
 

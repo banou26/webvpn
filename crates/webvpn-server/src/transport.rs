@@ -44,6 +44,11 @@ pub trait SendHalf: AsyncWrite + Unpin + Send + 'static {
 /// The one stream a client opens is the one [`accept_uni`](Transport::accept_uni) returns.
 pub trait Transport: Send + Sync + 'static {
     type Send: SendHalf;
+    /// A stream the relay reads a UDP socket's packets from, which is the one [`open_udp_bi`](Transport::open_udp_bi)
+    /// gives or [`accept_uni`](Transport::accept_uni) returns, should return `Pending` from a read only when nothing is
+    /// left to read, as a QUIC stream does: its reader yields to the socket's sender for 25 ms at most between two such
+    /// reads, so a stream that also returns `Pending` for tokio's cooperative budget lets a slower sender hold that
+    /// reader back for longer.
     type Recv: AsyncRead + Unpin + Send + 'static;
 
     /// The client's address as the carrier saw it, which the policy is asked about.
