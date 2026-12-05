@@ -972,6 +972,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for UploadStream<R> {
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
+    use std::pin::pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -1806,6 +1807,61 @@ mod tests {
         assert_eq!(budget.available_permits(), 2);
         drop(queued);
         assert_eq!(budget.available_permits(), 8);
+    }
+
+    // Each time the reader yields, the taker sends one packet and a millisecond passes: a pump paced at one packet a
+    // millisecond, on a worker busy enough that a yield takes that long, so that every yield finds room again.
+    #[tokio::test(start_paused = true)]
+    async fn a_taker_slower_than_its_upload_stream_holds_the_reader_back_for_the_hold_at_most() {
+        let mut wire = 5u32.to_be_bytes().to_vec();
+        for _ in 0..2000 {
+            wire.extend(framed(5, &[0; 100]));
+        }
+        let (budget, metrics) = (Arc::new(Semaphore::new(1 << 20)), Metrics::default());
+        let (queue, mut queued) = mpsc::channel(16);
+        let mut taker = pin!(async {
+            while queued.recv().await.is_some() {
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+        });
+        let (started, mut stream) = (Instant::now(), &wire[..]);
+        // one task polls both, the taker first, as a socket's task polls its pump and its stream's reader
+        let read = tokio::select! {
+            biased;
+            () = &mut taker => unreachable!("the queue stays open"),
+            read = read_upload_stream(&mut stream, &queue, &budget, &metrics) => read,
+        };
+        assert!(read.is_ok());
+        let held = started.elapsed();
+        assert!(held >= UPLOAD_HOLD && held < 2 * UPLOAD_HOLD, "the reader held its stream for {held:?}");
+        assert!(metrics.get(Counter::UdpDroppedChannel) > 1900);
+    }
+
+    // A taker held up for good, polled first, on a worker where each round takes a millisecond: the reader yields once,
+    // then drops the rest at once, where a yield for each full packet would hold it back for all of `UPLOAD_HOLD`.
+    #[tokio::test(start_paused = true)]
+    async fn a_taker_that_takes_nothing_costs_its_upload_stream_s_reader_one_yield() {
+        let mut wire = 5u32.to_be_bytes().to_vec();
+        for _ in 0..200 {
+            wire.extend(framed(5, &[0; 100]));
+        }
+        let (budget, metrics) = (Arc::new(Semaphore::new(1 << 20)), Metrics::default());
+        let (queue, _queued) = mpsc::channel(16);
+        let mut taker = pin!(async {
+            loop {
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+        });
+        let (started, mut stream) = (Instant::now(), &wire[..]);
+        let read = tokio::select! {
+            biased;
+            () = &mut taker => unreachable!("the taker never ends"),
+            read = read_upload_stream(&mut stream, &queue, &budget, &metrics) => read,
+        };
+        assert!(read.is_ok());
+        let held = started.elapsed();
+        assert!(held <= Duration::from_millis(2), "the reader held its stream for {held:?}");
+        assert_eq!(metrics.get(Counter::UdpDroppedChannel), 200 - 16);
     }
 
     /// Sets its flag when dropped.

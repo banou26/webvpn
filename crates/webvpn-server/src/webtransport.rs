@@ -245,13 +245,13 @@ async fn connection<P: Policy>(relay: Relay<P>, incoming: IncomingSession, setup
 mod tests {
     use std::future::Future;
     use std::net::{Ipv4Addr, SocketAddr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::{timeout, Instant};
-    use webvpn_proto::{close, ClientPacket, Hello, RelayPacket};
+    use webvpn_proto::{close, ClientPacket, Hello, RelayPacket, UdpPacket};
     use wtransport::error::{ConnectingError, ConnectionError, StreamReadError};
     use wtransport::proto::frame::Frame;
     use wtransport::proto::headers::Headers;
@@ -263,6 +263,7 @@ mod tests {
     use wtransport::ClientConfig;
 
     use super::*;
+    use crate::metrics::Counter;
     use crate::policy::Basic;
     use crate::relay::{Config, STOPPING};
     use crate::tcp::tests::{answer, answers_then_resets};
@@ -668,6 +669,67 @@ mod tests {
         let mut after = [0; 5];
         within(recv.read_exact(&mut after)).await.unwrap();
         assert_eq!(&after, b"after", "the peer's bytes still reach the client");
+    }
+
+    // A QUIC stream's reads do not yield while it holds data, so frames that arrive together (a burst written at once,
+    // or what a lost packet held back) reach the socket's task together, many more than its queue holds. It runs on
+    // several workers, since on one it passed without the fix in 17 of 20 runs (2026-12-05). The burst is six times
+    // what the queue holds: one of 1000 needed more than the whole hold in about one debug run in 200 beside other
+    // work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_burst_on_a_udp_socket_s_stream_is_sent_whole_while_its_download_is_busy() {
+        const BURST: usize = 600;
+        let served = served(local(), Config::default());
+        let (connection, mut control) = served.open().await;
+        let bind = ClientPacket::UdpBind { id: 1, local: loopback() };
+        let RelayPacket::Socket { id: 1, socket, local, .. } = control.ask(bind).await else {
+            panic!("the bind was not answered with its socket");
+        };
+        let (mut send, mut recv) = socket_stream(&connection, socket).await;
+        within(send.write_all(&socket.to_be_bytes())).await.unwrap();
+        tokio::spawn(async move { while let Ok(Some(_)) = recv.read(&mut [0; 4096]).await {} });
+        // a peer that sends to the socket as fast as it can until the test ends, which keeps its download busy
+        let peer = std::net::UdpSocket::bind(loopback()).unwrap();
+        let destination = peer.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let flood = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                for _ in 0..1_000_000 {
+                    if done.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let _ = peer.send_to(&[0; 200], local);
+                }
+            }
+        });
+
+        let metrics = served.relay.metrics();
+        within(async {
+            while metrics.get(Counter::BytesDown) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+
+        // payloads of 60 to 300 bytes, as a peer-to-peer client sends
+        let (mut frames, mut bytes) = (Vec::new(), 0);
+        for index in 0..BURST {
+            let data = vec![0; 60 + index * 97 % 241];
+            bytes += data.len() as u64;
+            UdpPacket { socket, remote: Some(destination), data: &data }.encode_framed(&mut frames);
+        }
+        within(send.write_all(&frames)).await.unwrap();
+        let sent = || (metrics.get(Counter::BytesUp), metrics.get(Counter::UdpDroppedChannel));
+        within(async {
+            while sent().0 < bytes && sent().1 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        done.store(true, Ordering::Relaxed);
+        flood.join().unwrap();
+        assert_eq!(sent(), (bytes, 0), "bytes sent and packets dropped");
     }
 
     /// What a destination that resets under an upload sends ahead of its reset: more than a narrow client's stream

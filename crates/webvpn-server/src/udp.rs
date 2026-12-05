@@ -553,6 +553,7 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, DuplexStream};
+    use tokio::sync::mpsc::error::TrySendError;
     use tokio::sync::Semaphore;
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
@@ -560,6 +561,7 @@ mod tests {
     use super::*;
     use crate::policy::{Basic, BasicSession, Policy, SocketKind};
     use crate::relay::{Config, Shared};
+    use crate::session::UPLOAD_HOLD;
     use crate::testing::{self, Client, MemoryTransport, Opened, STREAM_BUFFER, WAIT};
 
     const SOCKET: u32 = 7;
@@ -809,6 +811,33 @@ mod tests {
             }
         });
         waited.await.expect("the condition holds in time");
+    }
+
+    /// Threads that each repeat a step until this is dropped, so that they stop with the test, also one that fails.
+    #[derive(Default)]
+    struct Threads {
+        stop: Arc<AtomicBool>,
+        running: Vec<std::thread::JoinHandle<()>>,
+    }
+
+    impl Threads {
+        fn repeat(&mut self, mut step: impl FnMut() + Send + 'static) {
+            let stop = self.stop.clone();
+            self.running.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    step();
+                }
+            }));
+        }
+    }
+
+    impl Drop for Threads {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            for thread in self.running.drain(..) {
+                let _ = thread.join();
+            }
+        }
     }
 
     fn code(reply: &RelayPacket) -> (u32, ErrorCode) {
@@ -1228,6 +1257,98 @@ mod tests {
         assert_eq!(harness.metric(Counter::UdpBytesDelivered), 2, "held in the hook");
         policy.down.add_permits(1);
         assert_eq!(stream.next().await, (Some(peer_address), b"down!".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_socket_held_by_the_pacing_hook_drops_what_its_queue_cannot_hold_and_keeps_reading_its_stream() {
+        let (harness, _, mut stream) = Opening::new(Probe::holding()).bind().await;
+        let (peer, peer_address) = outside().await;
+        // twice what the stream holds unread, so the writes end only if the relay keeps reading
+        let count = 2 * STREAM_BUFFER / 100;
+        let writes = async {
+            for index in 0..count as u16 {
+                stream.send(Some(peer_address), &[&index.to_be_bytes()[..], &[0; 98]].concat()).await;
+            }
+        };
+        timeout(WAIT, writes).await.expect("the relay reads the stream while its sends wait on the hook");
+        // one packet waits in the hook and the queue holds the next ones; the rest is dropped
+        let held = 1 + harness.datagrams.max_capacity();
+        until(|| harness.metric(Counter::UdpDroppedChannel) == (count - held) as u64).await;
+
+        for index in 0..held as u16 {
+            harness.handle.policy.up.add_permits(1);
+            assert_eq!(receive(&peer).await.0[..2], index.to_be_bytes());
+        }
+        harness.handle.policy.up.add_permits(1);
+        stream.send(Some(peer_address), b"after").await;
+        assert_eq!(receive(&peer).await.0, b"after");
+    }
+
+    #[tokio::test]
+    async fn a_burst_larger_than_the_queue_is_sent_whole_once_the_pacing_hook_lets_go() {
+        let (harness, _, mut stream) = Opening::new(Probe::holding()).bind().await;
+        let (peer, peer_address) = outside().await;
+        // one packet waits in the hook and the queue holds the next ones; the ten after them are dropped
+        let held = 1 + harness.datagrams.max_capacity();
+        for index in 0..(held + 10) as u16 {
+            stream.send(Some(peer_address), &index.to_be_bytes()).await;
+        }
+        until(|| harness.metric(Counter::UdpDroppedChannel) == 10).await;
+        harness.handle.policy.up.add_permits(1 << 20);
+        for _ in 0..held {
+            receive(&peer).await;
+        }
+
+        // Later than the hold, as a later burst comes, and fewer frames than the in-memory stream gives before tokio's
+        // budget makes its reader yield, which a QUIC stream's reader never does.
+        tokio::time::sleep(UPLOAD_HOLD).await;
+        let mut frames = Vec::new();
+        for index in 0..48u16 {
+            let packet = UdpPacket { socket: SOCKET, remote: Some(peer_address), data: &index.to_be_bytes() };
+            packet.encode_framed(&mut frames);
+        }
+        stream.send.as_mut().unwrap().write_all(&frames).await.unwrap();
+        let sent = 2 * (held as u64 + 48);
+        until(|| harness.metric(Counter::BytesUp) == sent || harness.metric(Counter::UdpDroppedChannel) > 10).await;
+        assert_eq!((harness.metric(Counter::BytesUp), harness.metric(Counter::UdpDroppedChannel)), (sent, 10));
+    }
+
+    // The session's main loop refills a socket's queue from another task, here two threads, so the pump may find a
+    // packet waiting every time it takes one, while a peer keeps the socket's download busy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_socket_s_download_keeps_its_turn_while_another_task_keeps_its_queue_full() {
+        let (harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
+        let (_sink, sink_address) = outside().await;
+        let mut threads = Threads::default();
+        for _ in 0..2 {
+            let (datagrams, budget) = (harness.datagrams.clone(), harness.handle.upload_budget.clone());
+            let mut unsent = None;
+            threads.repeat(move || {
+                let queued = unsent.take().or_else(|| {
+                    let reservation = budget.clone().try_acquire_many_owned(200).ok()?;
+                    Some(QueuedDatagram { socket: SOCKET, remote: Some(sink_address), data: vec![0; 200], reservation })
+                });
+                if let Some(Err(TrySendError::Full(queued))) = queued.map(|queued| datagrams.try_send(queued)) {
+                    unsent = Some(queued);
+                }
+            });
+        }
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        threads.repeat(move || {
+            let _ = peer.send_to(&[0; 200], local);
+        });
+        until(|| harness.metric(Counter::BytesUp) > 0).await;
+
+        // Counted against the pump's own sends, which machines of any speed share: a pump that yields after every
+        // `PER_SOCKET_CHANNEL_BUFFER` packets sent 4 to 5 for each frame that reached the client, and one that takes
+        // the whole budget of each poll sent over a thousand for each frame, when any came through (2026-12-05).
+        let sent = || harness.metric(Counter::BytesUp) / 200;
+        let (from, mut frames) = (sent(), 0);
+        while frames < 1000 && sent() - from < 50 * 1000 {
+            stream.next().await;
+            frames += 1;
+        }
+        assert_eq!(frames, 1000, "frames that reached the client while the pump sent {} packets", sent() - from);
     }
 
     #[tokio::test]
