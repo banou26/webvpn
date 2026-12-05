@@ -196,7 +196,8 @@ next socket at once sends `TcpReset`.
 
 For every TCP socket the relay opens one bidirectional stream whose first four bytes are the socket id. The stream and
 the reply that names the socket may arrive in either order, so a client holds a stream whose socket it does not know
-yet. The same holds for a UDP socket's stream and its `Socket` reply.
+yet. The same holds for a UDP socket's stream and its `Socket` reply. A relay may reset a stream it opened before its
+socket id is complete; a client discards such a stream.
 
 ### TCP
 

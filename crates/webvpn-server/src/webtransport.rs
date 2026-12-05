@@ -7,11 +7,13 @@
 //! The types these take come from [`wtransport`], at the version this crate pins, which is re-exported here so a
 //! program needs no dependency of its own on it.
 
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 use tracing::debug;
 use webvpn_proto::reset;
@@ -19,6 +21,7 @@ use wtransport::config::states::WantsIdentity;
 use wtransport::config::{QuicTransportConfig, ServerConfigBuilder};
 use wtransport::endpoint::endpoint_side::Server;
 use wtransport::endpoint::IncomingSession;
+use wtransport::error::StreamOpeningError;
 use wtransport::quinn::congestion::BbrConfig;
 use wtransport::quinn::{self, MtuDiscoveryConfig};
 use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig, VarInt};
@@ -103,12 +106,71 @@ pub fn bind_socket(address: SocketAddr) -> std::io::Result<std::net::UdpSocket> 
 /// such method, so with it this crate does not build with the feature.
 pub struct WtTransport {
     connection: Connection,
+    /// The tasks that write the WebTransport header of each stream the relay opens (see `opened`).
+    headers: TaskTracker,
+    /// A token for each of those tasks whose opener went away.
+    orphans: TaskTracker,
 }
+
+/// How many streams of one session whose opener went away may wait on their WebTransport header before the session's
+/// next stream is refused at once. A client that allows many streams and gives its connection no room would otherwise
+/// have the relay hold a task and a stream for each socket it gave up, without end. A header whose opener still waits
+/// is not counted, since the sockets a session may hold and the opener's own deadline bound those, so a page granted
+/// more streams than this whose connection window is full for a moment waits within that deadline.
+const HEADERS_WAITING: usize = 100;
 
 impl WtTransport {
     /// The session of a connection `SessionRequest::accept` returned.
     pub fn new(connection: Connection) -> Self {
-        Self { connection }
+        Self { connection, headers: TaskTracker::new(), orphans: TaskTracker::new() }
+    }
+
+    /// The stream `opening` once its WebTransport header is written, in a task of its own that outlives a caller who
+    /// gives up, and then resets the stream through its send half, which `send` gives. Dropped during its header, the
+    /// stream would end with a FIN and no byte, and a browser closes the whole connection on that: Chromium 156 on a
+    /// bidirectional stream (H3_FRAME_UNEXPECTED, "Received FIN before finishing receiving HTTP headers."), Firefox 157
+    /// on a unidirectional one too (H3_STREAM_CREATION_ERROR). Both kept the connection when such a stream was reset,
+    /// before its header or after it (measured 2026-12-06). The header waits whenever the client's connection window
+    /// is full: given up there 5 s after its stream had its place, such a stream closed 33 of 37 Chromium connections,
+    /// and none of 8 runs closed one with the streams reset after their header instead (measured 2026-12-05).
+    async fn opened<S: Send + 'static>(
+        &self,
+        opening: impl Future<Output = Result<S, StreamOpeningError>> + Send + 'static,
+        send: fn(&mut S) -> &mut SendStream,
+    ) -> Result<S> {
+        let (mut opened, taken) = oneshot::channel();
+        let orphans = self.orphans.clone();
+        self.headers.spawn(async move {
+            let mut opening = std::pin::pin!(opening);
+            let stream = tokio::select! {
+                stream = &mut opening => stream,
+                () = opened.closed() => {
+                    let _orphan = orphans.token();
+                    opening.await
+                }
+            };
+            let _ = opened.send(stream.map(|stream| Handed(Some(stream), send)));
+        });
+        Ok(taken.await??.take())
+    }
+}
+
+/// A stream on its way from the task that wrote its header to its opener. Dropped before the opener took it, as when
+/// the opener gave up or went away during the hand-over, it resets the stream, which would otherwise finish: Firefox
+/// 157 closed the whole connection on a stream that finished right after its header (measured 2026-12-06).
+struct Handed<S>(Option<S>, fn(&mut S) -> &mut SendStream);
+
+impl<S> Handed<S> {
+    fn take(mut self) -> S {
+        self.0.take().expect("a stream is taken once")
+    }
+}
+
+impl<S> Drop for Handed<S> {
+    fn drop(&mut self) {
+        if let Some(stream) = &mut self.0 {
+            let _ = (self.1)(stream).reset(http3_code(reset::CLOSED));
+        }
     }
 }
 
@@ -152,12 +214,15 @@ impl Transport for WtTransport {
         self.connection.rtt()
     }
 
+    /// Resolves once no stream's header is left to write either, which ends with the connection.
     async fn close(&self, code: u32, reason: &str) {
         #[cfg(not(feature = "close-capsule"))]
         self.connection.close(VarInt::from_u32(code), reason.as_bytes());
         #[cfg(feature = "close-capsule")]
         self.connection.close_session(code, reason.as_bytes());
         self.connection.closed().await;
+        self.headers.close();
+        self.headers.wait().await;
     }
 
     fn send_datagram(&self, data: Vec<u8>) -> Result<()> {
@@ -169,12 +234,16 @@ impl Transport for WtTransport {
         self.open_bi().await
     }
 
+    /// Fails at once while as many streams whose opener went away wait on their header as the session may hold.
     async fn open_bi(&self) -> Result<(SendStream, RecvStream)> {
-        Ok(self.connection.open_bi().await?.await?)
+        if self.orphans.len() >= HEADERS_WAITING {
+            anyhow::bail!("as many streams whose opener went away wait on their header as the session may hold");
+        }
+        self.opened(self.connection.open_bi().await?, |(send, _)| send).await
     }
 
     async fn open_uni(&self) -> Result<SendStream> {
-        Ok(self.connection.open_uni().await?.await?)
+        self.opened(self.connection.open_uni().await?, |send| send).await
     }
 
     /// A stream carries no type: the client tells a UDP socket's stream from a TCP socket's by the id it starts with.
@@ -251,7 +320,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::{timeout, Instant};
-    use webvpn_proto::{close, ClientPacket, Hello, RelayPacket, UdpPacket};
+    use webvpn_proto::{close, ClientPacket, ErrorCode, Hello, RelayPacket, UdpPacket};
     use wtransport::error::{ConnectingError, ConnectionError, StreamReadError};
     use wtransport::proto::frame::Frame;
     use wtransport::proto::headers::Headers;
@@ -266,8 +335,9 @@ mod tests {
     use crate::metrics::Counter;
     use crate::policy::Basic;
     use crate::relay::{Config, STOPPING};
-    use crate::tcp::tests::{answer, answers_then_resets};
+    use crate::tcp::tests::{answer, answers_then_resets, code};
     use crate::tcp::{DRAIN_QUIET, PEER_RESET_CLOSE_LIMIT, PEER_RESET_DISCARD_BYTES};
+    use crate::transport::{with_prefix, SOCKET_STREAM_SETUP_TIMEOUT};
 
     /// How long a client waits on the relay before the test fails.
     const WAIT: Duration = Duration::from_secs(5);
@@ -399,7 +469,11 @@ mod tests {
         control
     }
 
-    async fn tcp_connect(control: &mut Control<SendStream, RecvStream>, id: u32, remote: SocketAddr) -> u32 {
+    async fn tcp_connect<S, R>(control: &mut Control<S, R>, id: u32, remote: SocketAddr) -> u32
+    where
+        S: AsyncWrite + Unpin,
+        R: AsyncRead + Unpin,
+    {
         let RelayPacket::Socket { id: answered, socket, remote: Some(peer), .. } =
             control.ask(ClientPacket::TcpConnect { id, remote }).await
         else {
@@ -879,13 +953,20 @@ mod tests {
         value
     }
 
-    // wtransport 0.7.1 took every frame on the CONNECT stream for DATA, so a HEADERS frame or a reserved frame type
-    // there panicked the connection's driver task and ended the session (wtransport issue 317, fixed in 0.7.2). No
-    // WebTransport client writes a frame of its own choosing there, so this client speaks HTTP/3 itself.
-    #[tokio::test]
-    async fn a_frame_other_than_data_on_the_connect_stream_leaves_the_session_working() {
-        let served = served(Basic::default(), Config::default());
-        let connection = served.quic().await.unwrap();
+    /// A client that speaks HTTP/3 itself, on QUIC settings of its own, past its CONNECT request: the connection and
+    /// the CONNECT stream. It holds its HTTP/3 control stream as long as it lives, since finishing that stream closes
+    /// the connection.
+    struct Raw {
+        connection: quinn::Connection,
+        connect: quinn::SendStream,
+        _streams: (quinn::RecvStream, quinn::SendStream),
+    }
+
+    async fn raw(address: SocketAddr, hash: &Sha256Digest, transport: quinn::TransportConfig) -> Raw {
+        let client = quinn::Endpoint::client(loopback()).unwrap();
+        let mut quic_config = client_config(hash).quic_config().clone();
+        quic_config.transport_config(Arc::new(transport));
+        let connection = within(client.connect_with(quic_config, address, "localhost").unwrap()).await.unwrap();
         let mut h3_control = Vec::new();
         StreamHeader::new_control().write(&mut h3_control).unwrap();
         let settings = Settings::builder()
@@ -894,30 +975,269 @@ mod tests {
             .webtransport_max_sessions(VarInt::from_u32(1))
             .build();
         settings.generate_frame().write(&mut h3_control).unwrap();
-        // finishing this stream would close the connection, so it lives as long as the test
         let mut h3_control_stream = within(connection.open_uni()).await.unwrap();
         within(h3_control_stream.write_all(&h3_control)).await.unwrap();
-        let (mut connect, _response) = within(connection.open_bi()).await.unwrap();
-        let request = SessionRequest::new(format!("https://localhost:{}/", served.address.port())).unwrap();
+        let (mut connect, response) = within(connection.open_bi()).await.unwrap();
+        let request = SessionRequest::new(format!("https://localhost:{}/", address.port())).unwrap();
         within(connect.write_all(&encoded(request.headers().generate_frame()))).await.unwrap();
+        Raw { connection, connect, _streams: (response, h3_control_stream) }
+    }
 
-        // the relay's stream starts with WEBTRANSPORT_STREAM and the session id
-        let (send, mut recv) = within(connection.accept_bi()).await.unwrap();
-        assert_eq!(varint(&mut recv).await, 0x41);
-        varint(&mut recv).await;
-        let mut control = greet(send, recv).await;
+    impl Raw {
+        /// The next stream the relay opened, past WEBTRANSPORT_STREAM and the session id it starts with.
+        async fn accept(&self) -> (quinn::SendStream, quinn::RecvStream) {
+            let (send, mut recv) = within(self.connection.accept_bi()).await.unwrap();
+            assert_eq!(varint(&mut recv).await, 0x41);
+            varint(&mut recv).await;
+            (send, recv)
+        }
+
+        async fn control(&self) -> Control<quinn::SendStream, quinn::RecvStream> {
+            let (send, recv) = self.accept().await;
+            greet(send, recv).await
+        }
+
+        /// The stream the relay opened for `socket`, past the socket id it starts with.
+        async fn socket_stream(&self, socket: u32) -> (quinn::SendStream, quinn::RecvStream) {
+            let (send, mut recv) = self.accept().await;
+            let mut id = [0; 4];
+            within(AsyncReadExt::read_exact(&mut recv, &mut id)).await.unwrap();
+            assert_eq!(u32::from_be_bytes(id), socket);
+            (send, recv)
+        }
+    }
+
+    // wtransport 0.7.1 took every frame on the CONNECT stream for DATA, so a HEADERS frame or a reserved frame type
+    // there panicked the connection's driver task and ended the session (wtransport issue 317, fixed in 0.7.2). No
+    // WebTransport client writes a frame of its own choosing there, so this client speaks HTTP/3 itself.
+    #[tokio::test]
+    async fn a_frame_other_than_data_on_the_connect_stream_leaves_the_session_working() {
+        let served = served(Basic::default(), Config::default());
+        let mut raw = raw(served.address, &served.hash, quinn::TransportConfig::default()).await;
+        let mut control = raw.control().await;
 
         let frames = [
             ("a reserved frame type", Frame::new_exercise(VarInt::from_u32(0x21), b"".into())),
             ("HEADERS", Headers::from_iter([("x-trailer", "1")]).generate_frame()),
         ];
         for (id, (kind, frame)) in (1..).zip(frames) {
-            within(connect.write_all(&encoded(frame))).await.unwrap();
+            within(raw.connect.write_all(&encoded(frame))).await.unwrap();
             // wtransport reads the CONNECT stream in a task of its own, which nothing on the session waits on
             tokio::time::sleep(Duration::from_millis(500)).await;
             let answer = control.ask(ClientPacket::AuthClear { id }).await;
             assert_eq!(answer, RelayPacket::Ok { id }, "the session stopped answering after {kind}");
         }
         served.open().await;
+    }
+
+    /// QUIC settings of a client that takes at most 64 KiB unread across its connection and 1 MiB of one stream, so
+    /// that one socket's download fills the whole connection.
+    fn narrow_connection() -> quinn::TransportConfig {
+        let mut transport = quinn::TransportConfig::default();
+        transport.receive_window(quinn::VarInt::from_u32(64 * 1024));
+        transport.stream_receive_window(quinn::VarInt::from_u32(1 << 20));
+        transport
+    }
+
+    /// A peer that sends `bytes` once its trigger fired and holds the connection open after: its address, and the
+    /// trigger.
+    async fn sends_on_trigger(bytes: usize) -> (SocketAddr, oneshot::Sender<()>) {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (trigger, fired) = oneshot::channel();
+        tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let _ = fired.await;
+            let _ = peer.write_all(&vec![1; bytes]).await;
+            let _ = peer.read(&mut [0; 1]).await;
+        });
+        (address, trigger)
+    }
+
+    /// What the client reads of a stream until its end: the bytes, and the code of the reset that ended it, `None`
+    /// for a finish.
+    async fn until_end(recv: &mut quinn::RecvStream) -> (Vec<u8>, Option<u64>) {
+        within(async {
+            let (mut read, mut buf) = (Vec::new(), [0; 4096]);
+            loop {
+                match recv.read(&mut buf).await {
+                    Ok(Some(n)) => read.extend_from_slice(&buf[..n]),
+                    Ok(None) => return (read, None),
+                    Err(quinn::ReadError::Reset(code)) => return (read, Some(code.into_inner())),
+                    Err(error) => panic!("the stream failed with {error}"),
+                }
+            }
+        })
+        .await
+    }
+
+    // Chromium closes the whole connection on a stream the relay opened that ends before its WebTransport header
+    // (H3_FRAME_UNEXPECTED), and a stream the relay gave up while its header waited on the client's connection window
+    // ended so, with a FIN and no byte. This client allows streams but gives the connection no room until the relay
+    // gave the socket up.
+    #[tokio::test]
+    async fn a_socket_whose_header_waits_on_a_full_connection_is_refused_and_its_stream_never_ends_before_the_header() {
+        const DOWNLOAD: usize = 1 << 20;
+        let served = served(local(), Config::default());
+        let raw = raw(served.address, &served.hash, narrow_connection()).await;
+        let mut control = raw.control().await;
+        let (busy, send_now) = sends_on_trigger(DOWNLOAD).await;
+        let socket = tcp_connect(&mut control, 1, busy).await;
+        let (_upload, mut download) = raw.socket_stream(socket).await;
+        let _ = send_now.send(());
+        within(async {
+            while raw.connection.stats().frame_rx.data_blocked == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        control.send(ClientPacket::TcpConnect { id: 2, remote: listener.local_addr().unwrap() }).await;
+        let _peer = within(listener.accept()).await.unwrap();
+        let given_up = SOCKET_STREAM_SETUP_TIMEOUT + Duration::from_secs(1);
+        if let Ok(arrived) = timeout(given_up, raw.connection.accept_bi()).await {
+            let (read, reset) = until_end(&mut arrived.unwrap().1).await;
+            assert!(!read.is_empty() || reset.is_some(), "a stream ended before its header");
+            panic!("a stream reached a client whose connection had no room: {read:?}, reset {reset:?}");
+        }
+
+        let reading = tokio::spawn(async move { download.read_exact(&mut vec![0; DOWNLOAD]).await });
+        assert_eq!(code(&control.next().await), (2, ErrorCode::NO_STREAM));
+        let (_, mut abandoned) = within(raw.connection.accept_bi()).await.unwrap();
+        let (header, reset) = until_end(&mut abandoned).await;
+        assert_eq!(reset, Some(0x52e4_a40f_a8db), "the stream is reset with CLOSED once its header went out");
+        assert!(header.len() <= 3, "the stream carried more than its header: {header:?}");
+        within(reading).await.unwrap().unwrap();
+
+        let socket = tcp_connect(&mut control, 3, listener.local_addr().unwrap()).await;
+        let (mut peer, _) = within(listener.accept()).await.unwrap();
+        let (mut send, mut recv) = raw.socket_stream(socket).await;
+        within(send.write_all(b"ping")).await.unwrap();
+        let mut bytes = [0; 4];
+        within(peer.read_exact(&mut bytes)).await.unwrap();
+        within(peer.write_all(b"pong")).await.unwrap();
+        within(AsyncReadExt::read_exact(&mut recv, &mut bytes)).await.unwrap();
+        assert_eq!(&bytes, b"pong");
+    }
+
+    /// A transport on a raw client with the QUIC settings `client`, and the client.
+    async fn connected(client: quinn::TransportConfig) -> (WtTransport, Raw) {
+        let (identity, hash) = identity();
+        let endpoint = Endpoint::server(server_config(ServerConfig::builder().with_bind_address(loopback()), identity));
+        let endpoint = endpoint.unwrap();
+        let (accepted, raw) = tokio::join!(
+            within(async { endpoint.accept().await.await?.accept().await }),
+            raw(endpoint.local_addr().unwrap(), &hash, client),
+        );
+        (WtTransport::new(accepted.unwrap()), raw)
+    }
+
+    /// Writes on `send` until a narrow client's connection window holds no more.
+    async fn fill(send: &mut SendStream) {
+        let chunk = [0; 16 * 1024];
+        let mut blocked = false;
+        // 64 chunks are 16 times what the client takes unread
+        for _ in 0..64 {
+            blocked = timeout(Duration::from_millis(100), send.write_all(&chunk)).await.is_err();
+            if blocked {
+                break;
+            }
+        }
+        assert!(blocked, "the client took 1 MiB unread");
+    }
+
+    /// A transport on a raw client with the QUIC settings `client`, whose connection window the relay's first stream
+    /// filled: the transport, the client, the relay's sides of that stream, and the client's side of its download.
+    async fn full(client: quinn::TransportConfig) -> (WtTransport, Raw, (SendStream, RecvStream), quinn::RecvStream) {
+        let (transport, raw) = connected(client).await;
+        let (mut send, recv) = within(transport.open_bi()).await.unwrap();
+        let (_, download) = within(raw.connection.accept_bi()).await.unwrap();
+        fill(&mut send).await;
+        (transport, raw, (send, recv), download)
+    }
+
+    #[tokio::test]
+    async fn a_header_still_waiting_when_the_session_closes_leaves_no_task_behind() {
+        let (transport, _client, _first, _download) = full(narrow_connection()).await;
+        let opening = timeout(Duration::from_millis(200), transport.open_bi()).await;
+        assert!(opening.is_err(), "a stream opened on a connection with no room");
+        assert_eq!(transport.headers.len(), 1);
+
+        within(transport.close(close::NORMAL, "")).await;
+        assert!(transport.headers.is_empty() && transport.orphans.is_empty());
+    }
+
+    // The header's task hands the stream over through a channel, and an opener that goes away in between, as when its
+    // deadline passes on another thread or its task is aborted, drops the stream with the channel.
+    #[tokio::test]
+    async fn a_stream_whose_opener_goes_away_as_its_header_is_handed_over_is_reset() {
+        let (transport, raw, _first, mut download) = full(narrow_connection()).await;
+        let mut opening = Box::pin(transport.open_bi());
+        while transport.headers.is_empty() {
+            assert!(timeout(Duration::from_millis(1), &mut opening).await.is_err(), "a stream opened with no room");
+        }
+        tokio::spawn(async move { while let Ok(Some(_)) = download.read(&mut [0; 4096]).await {} });
+        within(async {
+            while !transport.headers.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        drop(opening);
+        let (_, mut handed) = within(raw.connection.accept_bi()).await.unwrap();
+        let (header, reset) = until_end(&mut handed).await;
+        assert_eq!(reset, Some(0x52e4_a40f_a8db), "the stream carried {header:?} and was not reset with CLOSED");
+    }
+
+    // A socket's task aborted while its id waited on the client's connection window dropped its stream right after the
+    // header, which finishes it, as when the client closed a socket with a full request queue.
+    #[tokio::test]
+    async fn a_stream_whose_opener_goes_away_while_its_socket_id_waits_is_reset_and_never_finished() {
+        let (transport, raw) = connected(narrow_connection()).await;
+        let opened = within(transport.open_bi()).await.unwrap();
+        let mut busy = within(transport.open_bi()).await.unwrap();
+        let (_, mut stream) = raw.accept().await;
+        fill(&mut busy.0).await;
+
+        let writing = with_prefix(async { Ok(opened) }, 7, None, "the stream");
+        assert!(timeout(Duration::from_millis(100), writing).await.is_err(), "the id was written on a full connection");
+        let (id, reset) = until_end(&mut stream).await;
+        assert_eq!(reset, Some(0x52e4_a40f_a8db), "the stream carried {id:?} and was not reset with CLOSED");
+    }
+
+    #[tokio::test]
+    async fn while_as_many_headers_wait_for_no_opener_as_a_session_may_hold_one_more_stream_is_refused_at_once() {
+        let mut client = narrow_connection();
+        client.max_concurrent_bidi_streams(quinn::VarInt::from_u32(1000));
+        let (transport, _client, _first, _download) = full(client).await;
+        let transport = Arc::new(transport);
+        // more openers than that, which all still wait, as on a page granted more streams whose window is full
+        let openers: Vec<_> = (0..HEADERS_WAITING + 20)
+            .map(|_| {
+                let transport = transport.clone();
+                tokio::spawn(async move { transport.open_bi().await })
+            })
+            .collect();
+        within(async {
+            while transport.headers.len() < openers.len() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(openers.iter().all(|opener| !opener.is_finished()), "an opener that still waits was refused");
+
+        openers[..HEADERS_WAITING].iter().for_each(JoinHandle::abort);
+        within(async {
+            while transport.orphans.len() < HEADERS_WAITING {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        let refused = timeout(Duration::from_millis(100), transport.open_bi()).await;
+        assert!(matches!(refused, Ok(Err(_))), "one more stream was not refused at once");
+        assert_eq!(transport.headers.len(), openers.len());
+        assert!(openers[HEADERS_WAITING..].iter().all(|opener| !opener.is_finished()));
+        within(transport.close(close::NORMAL, "")).await;
     }
 }

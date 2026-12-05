@@ -19,8 +19,9 @@ pub trait SendHalf: AsyncWrite + Unpin + Send + 'static {
     /// peer reset its connection. Finishing the stream instead would tell the client the peer closed in order.
     fn fail(&mut self) {}
 
-    /// Ends the stream for a socket the client closed, dropping what is unsent. The default does nothing, which
-    /// leaves the stream to finish when it is dropped.
+    /// Ends the stream for a socket the client closed, dropping what is unsent, and a socket's stream the relay gave up
+    /// before it wrote the whole socket id. The default does nothing, which leaves the stream to finish when it is
+    /// dropped.
     ///
     /// Over WebTransport this must be a reset with `webvpn_proto::reset::CLOSED` and not that finish. Firefox (151 and 158
     /// measured, bug 1986138) forgets a stream on the STOP_SENDING that dropping its receive side sends, and quinn
@@ -102,46 +103,99 @@ fn stream_setup_deadline(session_setup: Option<Instant>) -> Instant {
     session_setup.map_or(own, |deadline| deadline.min(own))
 }
 
+/// Opens a socket's stream with `opening` and writes the socket's 4-byte id on it, both by the stream's deadline. A
+/// stream left before its whole id is written, at the deadline or when this future is dropped, as when its socket's
+/// task is aborted, is abandoned rather than finished, since a browser may take a stream that ends there for a broken
+/// one: Firefox 157 closed the whole connection on a stream that ended right after its WebTransport header, and kept it
+/// when such a stream was reset (measured 2026-12-06).
+pub(crate) async fn with_prefix<S: SendHalf, R>(
+    opening: impl Future<Output = Result<(S, R)>>,
+    socket: u32,
+    session_setup: Option<Instant>,
+    what: &'static str,
+) -> Result<(S, R)> {
+    let deadline = stream_setup_deadline(session_setup);
+    let (mut send, recv) = tokio::time::timeout_at(deadline, opening).await.context(what)??;
+    let unwritten = Unwritten(&mut send);
+    let written = tokio::time::timeout_at(deadline, unwritten.0.write_all(&socket.to_be_bytes())).await;
+    written.context(what)??;
+    std::mem::forget(unwritten);
+    Ok((send, recv))
+}
+
+/// A socket's stream whose id is not all written yet, which it abandons when dropped. Forgotten once the id is written.
+struct Unwritten<'a, S: SendHalf>(&'a mut S);
+
+impl<S: SendHalf> Drop for Unwritten<'_, S> {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
 pub(crate) async fn open_bi_with_prefix<T: Transport>(
     transport: &T,
     socket: u32,
     deadline: Option<Instant>,
 ) -> Result<(T::Send, T::Recv)> {
-    tokio::time::timeout_at(stream_setup_deadline(deadline), async {
-        let (mut send, recv) = transport.open_bi().await?;
-        send.write_all(&socket.to_be_bytes()).await?;
-        Ok((send, recv))
-    })
-    .await
-    .context("the socket's stream was not open in time")?
+    with_prefix(transport.open_bi(), socket, deadline, "the socket's stream was not open in time").await
 }
 
 pub(crate) async fn open_udp_bi_with_prefix<T: Transport>(transport: &T, socket: u32) -> Result<(T::Send, T::Recv)> {
-    tokio::time::timeout_at(stream_setup_deadline(None), async {
-        let (mut send, recv) = transport.open_udp_bi().await?;
-        send.write_all(&socket.to_be_bytes()).await?;
-        Ok((send, recv))
-    })
-    .await
-    .context("the UDP socket's stream was not open in time")?
+    with_prefix(transport.open_udp_bi(), socket, None, "the UDP socket's stream was not open in time").await
 }
 
 pub(crate) async fn open_ip_bi_with_prefix<T: Transport>(transport: &T, socket: u32) -> Result<(T::Send, T::Recv)> {
-    tokio::time::timeout_at(stream_setup_deadline(None), async {
-        let (mut send, recv) = transport.open_ip_bi().await?;
-        send.write_all(&socket.to_be_bytes()).await?;
-        Ok((send, recv))
-    })
-    .await
-    .context("the tunnel's stream was not open in time")?
+    with_prefix(transport.open_ip_bi(), socket, None, "the tunnel's stream was not open in time").await
 }
 
 pub(crate) async fn open_uni_with_prefix<T: Transport>(transport: &T, socket: u32) -> Result<T::Send> {
-    tokio::time::timeout_at(stream_setup_deadline(None), async {
-        let mut send = transport.open_uni().await?;
-        send.write_all(&socket.to_be_bytes()).await?;
-        Ok(send)
-    })
-    .await
-    .context("the UDP socket's stream was not open in time")?
+    let opening = async { Ok((transport.open_uni().await?, ())) };
+    let (send, ()) = with_prefix(opening, socket, None, "the UDP socket's stream was not open in time").await?;
+    Ok(send)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// A send half that takes one byte and then waits without end, and notes whether it was abandoned.
+    struct OneByte(bool, Arc<AtomicBool>);
+
+    impl AsyncWrite for OneByte {
+        fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            match std::mem::replace(&mut self.0, true) {
+                false => Poll::Ready(Ok(buf.len().min(1))),
+                true => Poll::Pending,
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl SendHalf for OneByte {
+        fn abandon(&mut self) {
+            self.1.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_given_up_before_its_whole_socket_id_is_written_is_abandoned() {
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let opening = async { Ok((OneByte(false, abandoned.clone()), ())) };
+        let started = Instant::now();
+        assert!(with_prefix(opening, 7, None, "the stream").await.is_err());
+        assert_eq!(started.elapsed(), SOCKET_STREAM_SETUP_TIMEOUT);
+        assert!(abandoned.load(Ordering::Relaxed), "the stream was dropped, which finishes it");
+    }
 }
