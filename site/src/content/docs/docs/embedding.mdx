@@ -31,7 +31,7 @@ Each carrier re-exports the crate its types come from, at the version `webvpn-se
 
 - `policy()` returns the policy, for a program that reads what its policy counted.
 - `sessions()` is the number of sessions the policy admitted that have not ended, the ones still in their hello exchange included. A client still in its carrier's handshake is not counted.
-- `metrics()` returns the relay's counters, which `get(counter)` reads one by one. `render_metrics()` renders them all in the Prometheus text format. A later release may add counters, as it may add kinds of socket and UDP carriers, so a `match` over `Counter`, `SocketKind` or `UdpCarrier` has a wildcard arm.
+- `metrics()` returns the relay's counters, which `get(counter)` reads one by one. `render_metrics()` renders them all in the Prometheus text format. A later release may add counters, as it may add kinds of socket, UDP carriers and ways a client ends its session, so a `match` over `Counter`, `SocketKind`, `UdpCarrier` or `Ended` has a wildcard arm.
 - `watch_own_ipv6()` reads the relay's own global IPv6 addresses from the system now and every second after, and treats each as an own address. It works on Linux and macOS. On another system, Windows among them, it does nothing. Call it once, before the relay takes sessions.
 - `own_addresses()` returns the relay's own addresses now: the ones in its settings, then the IPv6 addresses `watch_own_ipv6()` last read.
 - `stop(grace)` [stops the relay](#stop).
@@ -324,8 +324,9 @@ A carrier of your own implements `Transport` for each client's session, and call
 - `open_ip_bi()` opens a stream for one IP tunnel. By default it opens it as `open_bi()` does, which suits a carrier whose streams carry no type.
 - `send_datagram(data)` and `recv_datagram()` carry one UDP packet outside any stream.
 - `accept_uni()` returns the one stream a client opens, for a UDP socket whose own stream did not reach it. It never resolves on a carrier whose clients open no streams.
+- `ended()` tells how the client's side ended the session, once its control stream, its datagrams or its connection ended: `Ended::Closed`, `Ended::Lost` or `Ended::Failed`, which the relay counts in `webvpn_session_ends_total`. The relay asks before it closes the session. By default it answers `Ended::Closed`.
 
-The send half of each stream implements `SendHalf`, an `AsyncWrite` with two ways to end the stream at once and drop what is unsent: `fail()` for a socket whose peer reset its connection, and `abandon()` for a socket the client closed. Both do nothing by default. Its `deliver()` resolves once the client read what was written on the stream, as far as the carrier can tell. The relay waits on it after a `Bye`, at most a second, before it calls `close`, so a carrier whose close can overtake what was written waits there. By default it resolves at once.
+The send half of each stream implements `SendHalf`, an `AsyncWrite` with two ways to end the stream at once and drop what is unsent: `fail()` for a socket whose peer reset its connection, and `abandon()` for a socket the client closed or a socket's stream the relay gave up before it wrote the socket's id, since a browser may take a stream that ends there for a broken one. Both do nothing by default. Its `deliver()` resolves once the client read what was written on the stream, as far as the carrier can tell. The relay waits on it after a `Bye`, at most a second, before it calls `close`, so a carrier whose close can overtake what was written waits there. By default it resolves at once.
 
 `carrier` is a `UdpCarrier`, and must match what the carrier's clients read:
 

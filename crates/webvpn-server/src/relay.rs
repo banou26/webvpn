@@ -268,7 +268,8 @@ impl<P: Policy> Relay<P> {
     /// Before each close the client is told the same code and reason in a `Bye` on the control stream, whenever the
     /// stream can carry it. A session closed before its hello gets a control stream with the `Bye` alone.
     ///
-    /// Nothing is returned: what ended a session is logged at debug level, and names no client.
+    /// Nothing is returned: what ended a session is logged at debug level, names no client, and is counted by reason in
+    /// the metrics ([`Ended`](crate::Ended)).
     pub async fn serve<T: Transport>(&self, transport: T, carrier: UdpCarrier) {
         let Some(setup) = self.pending() else {
             let reason = "the relay holds as many sessions in setup as it allows";
