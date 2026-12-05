@@ -13,6 +13,30 @@ use tokio::time::Instant;
 /// the client does not give.
 pub(crate) const SOCKET_STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the WebTransport carrier waits, past four of the session's round trips, for the client to give the session
+/// room for one more socket stream, which a browser does once one of the session's streams closed (Chromium 156 lets a
+/// session hold 100). A connect is then answered `NO_STREAM`, an accepted connection is dropped, and a UDP socket sends
+/// datagrams. After a page closed another socket, room came back once the relay's first drain wait (100 ms and two
+/// round trips) and about two round trips more had passed: 51 to 99 ms at a 0 ms round trip, 290 to 360 ms at 60 ms,
+/// 370 to 525 ms at 100 ms and 530 to 735 ms at 150 ms. So 250 ms alone would refuse a page that closes one socket and
+/// opens the next at 60 ms, and 500 ms alone refused all 10 such sockets at 150 ms; with the four round trips, all 10
+/// opened at 60, 100, 150 and 300 ms. At the ceiling on a fast link, 38 of 70 opens that waited had room within 500
+/// ms, 30 within 250 ms and 47 within 1 s, the rest up to 5 s later (Chromium 156, measured 2026-12-06).
+pub(crate) const STREAM_WAIT: Duration = Duration::from_millis(500);
+
+/// What a carrier's open of a socket's stream fails with when the client gave the session no room for one more
+/// stream in time.
+#[derive(Debug)]
+pub(crate) struct NoRoom;
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the client gave the session no room for one more stream in time")
+    }
+}
+
+impl std::error::Error for NoRoom {}
+
 /// The relay's side of a stream it opened for a socket.
 pub trait SendHalf: AsyncWrite + Unpin + Send + 'static {
     /// Ends the stream at once with `webvpn_proto::reset::PEER_RESET`, dropping what is unsent, for a socket whose

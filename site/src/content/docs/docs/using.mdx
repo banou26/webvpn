@@ -84,6 +84,8 @@ const session = await connect({ url, webSocketUrl, sockets: 500 })
 - The relay has a ceiling of its own: `webvpnd` holds at most [`WEBVPN_MAX_SOCKETS_PER_SESSION`](/docs/running-a-relay/#limits) sockets for one session, and a relay built on the library at most [`max_sockets_per_session`](/docs/embedding/#config), 4096 by default in both.
 - A `sockets` that is not a whole number of at least 1 makes `connect` reject with a `RangeError`, before anything goes to the network.
 
+A request refused with `NO_STREAM` was not opened: the session holds as many streams as the browser allows it, 99 sockets by default. At that limit the relay answers within about half a second and four round trips. The page makes that request, and opens the next sockets, on another session, or asks for more streams with `sockets` when it opens a session, and keeps the first session for the sockets it holds. A connect that times out while the page's other sockets are busy means the same: the page is behind on reading, and new sockets wait for room in the browser's window.
+
 ## Open a TCP connection
 
 `session.tcpConnect(target)` opens a TCP connection, and resolves once the relay has opened it. The target is an address, `{ ip, port }`, or a name, `{ name, port }`. The relay looks a name up and connects to its first IPv4 address, in the same round trip.

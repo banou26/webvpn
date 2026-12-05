@@ -267,8 +267,8 @@ A stream that carries datagrams starts with the socket id and then repeats `[u32
 
 1. After `Socket`, the relay opens one bidirectional stream for the socket. Datagrams toward the client travel on the
    relay's side, datagrams toward the relay on the client's side, each side starting with the socket id.
-2. If the relay cannot open that stream within 5 seconds, it sends each datagram as one WebTransport datagram holding
-   one `UdpPacket`.
+2. If the relay cannot open that stream, it sends each datagram as one WebTransport datagram holding one
+   `UdpPacket`. It gives the stream up within 5 seconds, and sooner when the session has no room for one more stream.
 3. Until its stream arrives the client sends WebTransport datagrams. If no stream arrived after 8 seconds, the client
    may open one unidirectional stream and write the socket id and its framed packets there.
 

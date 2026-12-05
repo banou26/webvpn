@@ -31,7 +31,7 @@ pub use wtransport;
 use crate::policy::Policy;
 use crate::relay::{Relay, CLOSE_WAIT};
 use crate::session::{Setup, UdpCarrier};
-use crate::transport::{SendHalf, Transport};
+use crate::transport::{NoRoom, SendHalf, Transport, STREAM_WAIT};
 
 /// The endpoint settings the relay's sessions are tuned for, with `identity` as the endpoint's certificate.
 ///
@@ -231,15 +231,18 @@ impl Transport for WtTransport {
     }
 
     async fn control_stream(&self) -> Result<(SendStream, RecvStream)> {
-        self.open_bi().await
+        self.opened(self.connection.open_bi().await?, |(send, _)| send).await
     }
 
-    /// Fails at once while as many streams whose opener went away wait on their header as the session may hold.
+    /// Fails with no stream when the client gives the session no room for one more within half a second and four round
+    /// trips, and at once while as many streams whose opener went away wait on their header as the session may hold.
     async fn open_bi(&self) -> Result<(SendStream, RecvStream)> {
         if self.orphans.len() >= HEADERS_WAITING {
-            anyhow::bail!("as many streams whose opener went away wait on their header as the session may hold");
+            return Err(NoRoom.into());
         }
-        self.opened(self.connection.open_bi().await?, |(send, _)| send).await
+        let wait = STREAM_WAIT + 4 * self.connection.rtt();
+        let opening = tokio::time::timeout(wait, self.connection.open_bi()).await.map_err(|_| NoRoom)??;
+        self.opened(opening, |(send, _)| send).await
     }
 
     async fn open_uni(&self) -> Result<SendStream> {
@@ -810,17 +813,34 @@ mod tests {
     /// window, so the download waits on the client with the rest, and the reset, still to read.
     const ANSWER: usize = 68 * 1024;
 
+    /// A session past its hello whose client's connection has the QUIC settings `transport`.
+    async fn open_with(
+        served: &Served,
+        transport: quinn::TransportConfig,
+    ) -> (Connection, Control<SendStream, RecvStream>) {
+        open_at(served, served.address, transport).await
+    }
+
+    /// [`open_with`], with the relay reached at `address`.
+    async fn open_at(
+        served: &Served,
+        address: SocketAddr,
+        transport: quinn::TransportConfig,
+    ) -> (Connection, Control<SendStream, RecvStream>) {
+        let mut config = client_config(&served.hash);
+        config.quic_config_mut().transport_config(Arc::new(transport));
+        let client = Endpoint::client(config).unwrap();
+        let connection = within(client.connect(format!("https://{address}/"))).await.unwrap();
+        let (send, recv) = within(connection.accept_bi()).await.unwrap();
+        (connection, greet(send, recv).await)
+    }
+
     /// A session past its hello whose client takes at most 64 KiB of a stream unread, so that a download soon waits on
     /// it.
     async fn open_narrow(served: &Served) -> (Connection, Control<SendStream, RecvStream>) {
-        let mut config = client_config(&served.hash);
         let mut transport = quinn::TransportConfig::default();
         transport.stream_receive_window(quinn::VarInt::from_u32(64 * 1024));
-        config.quic_config_mut().transport_config(Arc::new(transport));
-        let client = Endpoint::client(config).unwrap();
-        let connection = within(client.connect(format!("https://{}/", served.address))).await.unwrap();
-        let (send, recv) = within(connection.accept_bi()).await.unwrap();
-        (connection, greet(send, recv).await)
+        open_with(served, transport).await
     }
 
     /// Socket 1 of a narrow client to a destination that answers and resets on its trigger, with the client uploading
@@ -1235,9 +1255,127 @@ mod tests {
         })
         .await;
         let refused = timeout(Duration::from_millis(100), transport.open_bi()).await;
-        assert!(matches!(refused, Ok(Err(_))), "one more stream was not refused at once");
+        assert!(matches!(&refused, Ok(Err(error)) if error.is::<NoRoom>()), "one more stream was not refused at once");
         assert_eq!(transport.headers.len(), openers.len());
         assert!(openers[HEADERS_WAITING..].iter().all(|opener| !opener.is_finished()));
         within(transport.close(close::NORMAL, "")).await;
+    }
+
+    // A browser lets a session hold 100 streams at once, and gives room back once one of them closed. At that ceiling
+    // the relay answers soon, since a page then opens its next sockets on another session, but not at once, since room
+    // that comes back during the wait is taken.
+    #[tokio::test]
+    async fn at_the_client_s_stream_ceiling_a_socket_is_given_up_within_the_wait_unless_a_stream_closes_meanwhile() {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let served = served(local(), Config::default());
+        let mut transport = quinn::TransportConfig::default();
+        // the control stream and two sockets
+        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(3));
+        let (connection, mut control) = open_with(&served, transport).await;
+        let (mut held, mut peers) = (Vec::new(), Vec::new());
+        for id in 1..=2 {
+            let socket = tcp_connect(&mut control, id, remote).await;
+            held.push((socket, socket_stream(&connection, socket).await));
+            peers.push(within(listener.accept()).await.unwrap());
+        }
+        // the wait, at most a second late, and well inside the socket's deadline
+        let soon = STREAM_WAIT..(STREAM_WAIT + Duration::from_secs(1)).min(SOCKET_STREAM_SETUP_TIMEOUT / 2);
+
+        let asked = Instant::now();
+        control.send(ClientPacket::TcpConnect { id: 3, remote }).await;
+        assert_eq!(code(&control.next().await), (3, ErrorCode::NO_STREAM));
+        assert!(soon.contains(&asked.elapsed()), "the connect was answered after {:?}", asked.elapsed());
+        within(listener.accept()).await.unwrap();
+
+        let listen = ClientPacket::TcpListen { id: 4, local: loopback() };
+        let RelayPacket::Socket { id: 4, local, .. } = control.ask(listen).await else {
+            panic!("the listen was not answered with its socket");
+        };
+        let dialed = Instant::now();
+        let mut inbound = within(tokio::net::TcpStream::connect(local)).await.unwrap();
+        let _ = within(inbound.read(&mut [0; 1])).await;
+        assert!(soon.contains(&dialed.elapsed()), "the inbound connection was dropped after {:?}", dialed.elapsed());
+
+        control.send(ClientPacket::TcpConnect { id: 5, remote }).await;
+        // dialed, so the relay now waits for room, and room comes back well inside the wait but far later than a wait
+        // of a few round trips on loopback would take it
+        peers.push(within(listener.accept()).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (socket, (mut send, recv)) = held.remove(0);
+        control.send(ClientPacket::TcpReset { id: 6, socket }).await;
+        let _ = send.reset(VarInt::from_u32(0));
+        recv.stop(VarInt::from_u32(0));
+        drop(send);
+        let mut answers = [control.next().await, control.next().await];
+        answers.sort_by_key(|answer| !matches!(answer, RelayPacket::Ok { .. }));
+        let [RelayPacket::Ok { id: 6 }, RelayPacket::Socket { id: 5, socket, .. }] = answers else {
+            panic!("the reset and the connect were answered {answers:?}");
+        };
+        socket_stream(&connection, socket).await;
+    }
+
+    /// A UDP path between one client and `server` that holds each packet `half` before it passes it on, either way:
+    /// its address.
+    async fn path(server: SocketAddr, half: Duration) -> SocketAddr {
+        let near = Arc::new(tokio::net::UdpSocket::bind(loopback()).await.unwrap());
+        let far = Arc::new(tokio::net::UdpSocket::bind(loopback()).await.unwrap());
+        far.connect(server).await.unwrap();
+        let address = near.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut up, mut down, mut client) = ([0; 2048], [0; 2048], None);
+            loop {
+                let (packet, to) = tokio::select! {
+                    Ok((n, from)) = near.recv_from(&mut up) => {
+                        client = Some(from);
+                        (up[..n].to_vec(), None)
+                    }
+                    Ok(n) = far.recv(&mut down) => match client {
+                        Some(to) => (down[..n].to_vec(), Some(to)),
+                        None => continue,
+                    },
+                };
+                let (near, far) = (near.clone(), far.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(half).await;
+                    let _ = match to {
+                        Some(to) => near.send_to(&packet, to).await,
+                        None => far.send(&packet).await,
+                    };
+                });
+            }
+        });
+        address
+    }
+
+    // Room comes back a drain and two round trips after a page closed a socket, so over a long round trip it comes
+    // back after the wait a short path needs.
+    #[tokio::test]
+    async fn at_the_client_s_stream_ceiling_a_socket_dialed_as_another_closes_opens_over_a_long_round_trip() {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let served = served(local(), Config::default());
+        let through = path(served.address, Duration::from_millis(100)).await;
+        let mut transport = quinn::TransportConfig::default();
+        // the control stream and one socket
+        transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(2));
+        let (connection, mut control) = open_at(&served, through, transport).await;
+        let socket = tcp_connect(&mut control, 1, remote).await;
+        let (mut send, recv) = socket_stream(&connection, socket).await;
+
+        // as a browser's page closes a socket: it reads no more once the close is answered, and resets its side once
+        // the relay stopped it
+        control.send(ClientPacket::TcpClose { id: 2, socket }).await;
+        control.send(ClientPacket::TcpConnect { id: 3, remote }).await;
+        tokio::spawn(async move {
+            let _ = send.stopped().await;
+            let _ = send.reset(VarInt::from_u32(0));
+        });
+        assert_eq!(control.next().await, RelayPacket::Ok { id: 2 });
+        recv.stop(VarInt::from_u32(0));
+        let RelayPacket::Socket { id: 3, socket, .. } = control.next().await else {
+            panic!("the connect was not answered with its socket");
+        };
+        socket_stream(&connection, socket).await;
     }
 }
