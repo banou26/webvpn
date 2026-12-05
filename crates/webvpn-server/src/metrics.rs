@@ -114,9 +114,22 @@ pub enum Counter {
     /// `IpOpen` requests answered with any other code: `OTHER`, as for a forwarder under 1280 bytes, or a code a policy
     /// or a forwarder chose.
     IpOpenOther,
+    /// Sessions that finished the hello exchange and ended as [`Ended::Closed`](crate::Ended::Closed) says.
+    SessionsEndedClosed,
+    /// Sessions that finished the hello exchange and ended as [`Ended::Lost`](crate::Ended::Lost) says.
+    SessionsEndedLost,
+    /// Sessions that finished the hello exchange and ended as [`Ended::Failed`](crate::Ended::Failed) says.
+    SessionsEndedFailed,
+    /// Sessions that finished the hello exchange and that the relay closed: it stopped, or the client broke the
+    /// protocol.
+    SessionsEndedRelay,
+    /// Socket streams the relay gave up because the client gave the session no room for one more in time.
+    StreamsGivenUpNoRoom,
+    /// Socket streams the relay gave up because their first bytes were not written in time.
+    StreamsGivenUpLate,
 }
 
-const COUNTERS: usize = Counter::IpOpenOther as usize + 1;
+const COUNTERS: usize = Counter::StreamsGivenUpLate as usize + 1;
 
 impl Counter {
     /// What counts an `IpOpen` refused with `code`.
@@ -324,6 +337,25 @@ impl Metrics {
             "counter",
             "Sessions still open when the stop's grace passed, closed with the restarting reason.",
             &[("", get(DrainCapCloses))],
+        );
+        family(
+            "webvpn_session_ends_total",
+            "counter",
+            "Sessions admitted since start that ended, by reason: the client closed it, its connection ended with no \
+             close, the client's side closed the connection with an error, or the relay closed it.",
+            &[
+                (r#"{reason="client_closed"}"#, get(SessionsEndedClosed)),
+                (r#"{reason="lost"}"#, get(SessionsEndedLost)),
+                (r#"{reason="peer_error"}"#, get(SessionsEndedFailed)),
+                (r#"{reason="relay_closed"}"#, get(SessionsEndedRelay)),
+            ],
+        );
+        family(
+            "webvpn_stream_opens_given_up_total",
+            "counter",
+            "Socket streams the relay gave up opening since start, by stage: no room for one more stream in time, or \
+             its first bytes not written in time.",
+            &[(r#"{stage="credit"}"#, get(StreamsGivenUpNoRoom)), (r#"{stage="header"}"#, get(StreamsGivenUpLate))],
         );
         out
     }

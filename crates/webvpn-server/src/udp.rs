@@ -68,7 +68,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
     let (mut stream, upload) = match session.udp_carrier {
         UdpCarrier::Bidi => {
             session.reply(reply).await;
-            match open_udp_bi_with_prefix(&*session.transport, socket).await {
+            match open_udp_bi_with_prefix(&session, socket).await {
                 Ok((send, recv)) => (Some(send), Some(recv)),
                 Err(failure) => {
                     debug!(socket, "a UDP socket's stream did not open, so it falls back to datagrams: {failure:#}");
@@ -76,7 +76,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                 }
             }
         }
-        UdpCarrier::UniStreamRequired => match open_uni_with_prefix(&*session.transport, socket).await {
+        UdpCarrier::UniStreamRequired => match open_uni_with_prefix(&session, socket).await {
             Ok(send) => {
                 session.reply(reply).await;
                 (Some(send), None)

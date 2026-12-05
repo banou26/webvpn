@@ -159,7 +159,7 @@ pub(crate) async fn open<T: Transport, S: Session>(
             bail!("the tunnel was not attached: code {code}");
         }
     };
-    let streams = match open_ip_bi_with_prefix(&*session.transport, socket).await {
+    let streams = match open_ip_bi_with_prefix(&session, socket).await {
         Ok(streams) => streams,
         Err(failure) => {
             // the addresses go back before the client is told, as after a close

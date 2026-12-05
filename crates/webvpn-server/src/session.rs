@@ -23,7 +23,7 @@ use crate::dns::{self, MAX_LOOKUPS_PER_SESSION};
 use crate::metrics::{Counter, Metrics};
 use crate::policy::{Auth, Direction, Refusal, Session, SocketKind};
 use crate::relay::{Shared, STOPPING};
-use crate::transport::{SendHalf, Transport};
+use crate::transport::{Ended, SendHalf, Transport};
 
 /// How a session's UDP sockets reach the client, which a carrier picks once for each session it hands to
 /// [`Relay::serve`](crate::Relay::serve). It must match what the carrier's clients read. A later carrier may reach its
@@ -252,6 +252,15 @@ pub(crate) async fn run<T: Transport, S: Session>(
         closing = serving => closing,
         closing = cut(&relay) => closing,
     };
+    // asked before the relay closes the session, since a carrier could take that close for the client's
+    relay.metrics.count(match closing.0 {
+        close::NORMAL => match state.handle.transport.ended() {
+            Ended::Closed => Counter::SessionsEndedClosed,
+            Ended::Lost => Counter::SessionsEndedLost,
+            Ended::Failed => Counter::SessionsEndedFailed,
+        },
+        _ => Counter::SessionsEndedRelay,
+    });
 
     // The `Bye` goes behind the replies already queued, and the close goes out while the session's streams are still
     // open, so the client reads why before any of its sockets ends.

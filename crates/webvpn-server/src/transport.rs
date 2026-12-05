@@ -9,6 +9,10 @@ use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
+use crate::metrics::{Counter, Metrics};
+use crate::policy::Session;
+use crate::session::SessionHandle;
+
 /// Covers opening a socket's stream and writing its 4-byte socket id. Either can wait without end on stream credit
 /// the client does not give.
 pub(crate) const SOCKET_STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,6 +40,20 @@ impl std::fmt::Display for NoRoom {
 }
 
 impl std::error::Error for NoRoom {}
+
+/// How the client's side ended a session, as its carrier tells it: see [`Transport::ended`]. A later release may tell
+/// more, so a match over it has a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Ended {
+    /// The client closed the session, or its connection with no error.
+    Closed,
+    /// The connection was lost with no close: it timed out or was reset.
+    Lost,
+    /// The client's side closed the connection with an error, as a browser does when it takes what the relay sent for
+    /// a breach of its protocol.
+    Failed,
+}
 
 /// The relay's side of a stream it opened for a socket.
 pub trait SendHalf: AsyncWrite + Unpin + Send + 'static {
@@ -120,6 +138,13 @@ pub trait Transport: Send + Sync + 'static {
     /// The stream a client opens for a UDP socket whose own stream did not reach it. Never resolves on a carrier
     /// whose clients open no streams.
     fn accept_uni(&self) -> impl Future<Output = Result<Self::Recv>> + Send;
+
+    /// How the client's side ended the session, which the relay asks once the client's control stream, its datagrams
+    /// or its connection ended, before it closes the session, and counts in the relay's metrics. The default, for a
+    /// carrier that cannot tell, is [`Ended::Closed`].
+    fn ended(&self) -> Ended {
+        Ended::Closed
+    }
 }
 
 fn stream_setup_deadline(session_setup: Option<Instant>) -> Instant {
@@ -131,18 +156,27 @@ fn stream_setup_deadline(session_setup: Option<Instant>) -> Instant {
 /// stream left before its whole id is written, at the deadline or when this future is dropped, as when its socket's
 /// task is aborted, is abandoned rather than finished, since a browser may take a stream that ends there for a broken
 /// one: Firefox 157 closed the whole connection on a stream that ended right after its WebTransport header, and kept it
-/// when such a stream was reset (measured 2026-12-06).
+/// when such a stream was reset (measured 2026-12-06). A stream given up is counted by its stage: [`NoRoom`] from the
+/// carrier, or the deadline.
 pub(crate) async fn with_prefix<S: SendHalf, R>(
+    metrics: &Metrics,
     opening: impl Future<Output = Result<(S, R)>>,
     socket: u32,
     session_setup: Option<Instant>,
     what: &'static str,
 ) -> Result<(S, R)> {
     let deadline = stream_setup_deadline(session_setup);
-    let (mut send, recv) = tokio::time::timeout_at(deadline, opening).await.context(what)??;
+    let opened = tokio::time::timeout_at(deadline, opening).await.inspect_err(|_| {
+        metrics.count(Counter::StreamsGivenUpLate);
+    });
+    let (mut send, recv) = opened.context(what)?.inspect_err(|failure| {
+        if failure.is::<NoRoom>() {
+            metrics.count(Counter::StreamsGivenUpNoRoom);
+        }
+    })?;
     let unwritten = Unwritten(&mut send);
     let written = tokio::time::timeout_at(deadline, unwritten.0.write_all(&socket.to_be_bytes())).await;
-    written.context(what)??;
+    written.inspect_err(|_| metrics.count(Counter::StreamsGivenUpLate)).context(what)??;
     std::mem::forget(unwritten);
     Ok((send, recv))
 }
@@ -156,25 +190,38 @@ impl<S: SendHalf> Drop for Unwritten<'_, S> {
     }
 }
 
-pub(crate) async fn open_bi_with_prefix<T: Transport>(
-    transport: &T,
+pub(crate) async fn open_bi_with_prefix<T: Transport, S: Session>(
+    session: &SessionHandle<T, S>,
     socket: u32,
     deadline: Option<Instant>,
 ) -> Result<(T::Send, T::Recv)> {
-    with_prefix(transport.open_bi(), socket, deadline, "the socket's stream was not open in time").await
+    let what = "the socket's stream was not open in time";
+    with_prefix(&session.relay.metrics, session.transport.open_bi(), socket, deadline, what).await
 }
 
-pub(crate) async fn open_udp_bi_with_prefix<T: Transport>(transport: &T, socket: u32) -> Result<(T::Send, T::Recv)> {
-    with_prefix(transport.open_udp_bi(), socket, None, "the UDP socket's stream was not open in time").await
+pub(crate) async fn open_udp_bi_with_prefix<T: Transport, S: Session>(
+    session: &SessionHandle<T, S>,
+    socket: u32,
+) -> Result<(T::Send, T::Recv)> {
+    let what = "the UDP socket's stream was not open in time";
+    with_prefix(&session.relay.metrics, session.transport.open_udp_bi(), socket, None, what).await
 }
 
-pub(crate) async fn open_ip_bi_with_prefix<T: Transport>(transport: &T, socket: u32) -> Result<(T::Send, T::Recv)> {
-    with_prefix(transport.open_ip_bi(), socket, None, "the tunnel's stream was not open in time").await
+pub(crate) async fn open_ip_bi_with_prefix<T: Transport, S: Session>(
+    session: &SessionHandle<T, S>,
+    socket: u32,
+) -> Result<(T::Send, T::Recv)> {
+    let what = "the tunnel's stream was not open in time";
+    with_prefix(&session.relay.metrics, session.transport.open_ip_bi(), socket, None, what).await
 }
 
-pub(crate) async fn open_uni_with_prefix<T: Transport>(transport: &T, socket: u32) -> Result<T::Send> {
-    let opening = async { Ok((transport.open_uni().await?, ())) };
-    let (send, ()) = with_prefix(opening, socket, None, "the UDP socket's stream was not open in time").await?;
+pub(crate) async fn open_uni_with_prefix<T: Transport, S: Session>(
+    session: &SessionHandle<T, S>,
+    socket: u32,
+) -> Result<T::Send> {
+    let opening = async { Ok((session.transport.open_uni().await?, ())) };
+    let what = "the UDP socket's stream was not open in time";
+    let (send, ()) = with_prefix(&session.relay.metrics, opening, socket, None, what).await?;
     Ok(send)
 }
 
@@ -217,9 +264,11 @@ mod tests {
     async fn a_stream_given_up_before_its_whole_socket_id_is_written_is_abandoned() {
         let abandoned = Arc::new(AtomicBool::new(false));
         let opening = async { Ok((OneByte(false, abandoned.clone()), ())) };
-        let started = Instant::now();
-        assert!(with_prefix(opening, 7, None, "the stream").await.is_err());
+        let (metrics, started) = (Metrics::default(), Instant::now());
+        assert!(with_prefix(&metrics, opening, 7, None, "the stream").await.is_err());
         assert_eq!(started.elapsed(), SOCKET_STREAM_SETUP_TIMEOUT);
         assert!(abandoned.load(Ordering::Relaxed), "the stream was dropped, which finishes it");
+        let given_up = [Counter::StreamsGivenUpNoRoom, Counter::StreamsGivenUpLate].map(|stage| metrics.get(stage));
+        assert_eq!(given_up, [0, 1]);
     }
 }

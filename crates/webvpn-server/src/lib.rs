@@ -40,5 +40,5 @@ pub use policy::{
 };
 pub use relay::{Config, Relay};
 pub use session::UdpCarrier;
-pub use transport::{SendHalf, Transport};
+pub use transport::{Ended, SendHalf, Transport};
 pub use tunnel::{Forwarder, TunnelEnd, FORWARDER_CHANNEL};

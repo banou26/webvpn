@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -35,7 +35,7 @@ use tracing::{debug, warn};
 use webvpn_proto::mux::{self, kind, stream_type, CONTROL_STREAM};
 
 use crate::metrics::{Counter, Metrics};
-use crate::transport::{SendHalf, Transport};
+use crate::transport::{Ended, SendHalf, Transport};
 
 /// The most a DATA frame toward the client carries, and the share of the bulk lane a socket's stream may hold, in
 /// bytes: it queues a frame only while it has fewer payload bytes than this in the lane, and the writer releases the
@@ -550,6 +550,8 @@ struct Inner {
     cancel: CancellationToken,
     /// Cancelled once the writer task ended.
     written: CancellationToken,
+    /// Set once the client sent its WebSocket close.
+    closed_by_client: Arc<AtomicBool>,
     // A session can end without `close`; the guard then stops the tasks, which would otherwise hold the connection.
     _cancel_guard: DropGuard,
 }
@@ -712,6 +714,15 @@ impl Transport for WsTransport {
     async fn accept_uni(&self) -> Result<Self::Recv> {
         std::future::pending().await
     }
+
+    /// A WebSocket close from the client is [`Ended::Closed`], and a connection that ended without one is
+    /// [`Ended::Lost`].
+    fn ended(&self) -> Ended {
+        match self.inner.closed_by_client.load(Ordering::Acquire) {
+            true => Ended::Closed,
+            false => Ended::Lost,
+        }
+    }
 }
 
 /// Runs the mux on an upgraded WebSocket. The session ends when the client closes the WebSocket, on
@@ -746,6 +757,7 @@ where
     let terminals = Arc::new(Terminals::default());
     let cancel = CancellationToken::new();
     let written = CancellationToken::new();
+    let closed_by_client = Arc::new(AtomicBool::new(false));
 
     let writer = tokio::spawn(writer_task(
         ws_sink,
@@ -767,6 +779,7 @@ where
         datagram_in_tx,
         metrics,
         cancel.clone(),
+        closed_by_client.clone(),
     ));
 
     let transport = WsTransport {
@@ -781,6 +794,7 @@ where
             datagram_in: AsyncMutex::new(datagram_in_rx),
             close_tx,
             written,
+            closed_by_client,
             _cancel_guard: cancel.clone().drop_guard(),
             cancel: cancel.clone(),
         }),
@@ -823,6 +837,7 @@ async fn reader_task<S>(
     datagram_in_tx: mpsc::Sender<InboundChunk>,
     metrics: Arc<Metrics>,
     cancel: CancellationToken,
+    closed_by_client: Arc<AtomicBool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -834,7 +849,10 @@ async fn reader_task<S>(
         let Some(msg) = msg else { break };
         let data: Bytes = match msg {
             Ok(Message::Binary(data)) => data,
-            Ok(Message::Close(_)) => break,
+            Ok(Message::Close(_)) => {
+                closed_by_client.store(true, Ordering::Release);
+                break;
+            }
             Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_) | Message::Frame(_)) => continue,
             Err(e) => {
                 debug!("WS read error: {e}");

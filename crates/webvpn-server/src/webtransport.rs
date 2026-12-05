@@ -31,7 +31,7 @@ pub use wtransport;
 use crate::policy::Policy;
 use crate::relay::{Relay, CLOSE_WAIT};
 use crate::session::{Setup, UdpCarrier};
-use crate::transport::{NoRoom, SendHalf, Transport, STREAM_WAIT};
+use crate::transport::{Ended, NoRoom, SendHalf, Transport, STREAM_WAIT};
 
 /// The endpoint settings the relay's sessions are tuned for, with `identity` as the endpoint's certificate.
 ///
@@ -261,6 +261,27 @@ impl Transport for WtTransport {
     async fn accept_uni(&self) -> Result<RecvStream> {
         Ok(self.connection.accept_uni().await?)
     }
+
+    /// Reads the QUIC connection's close. A close with no error, as a browser's close of its session, is
+    /// [`Ended::Closed`], and so is a connection still open, whose client ended only its streams. A close with an error
+    /// is [`Ended::Failed`], and its code and reason are logged at debug level. Any other end, a timeout or a reset, is
+    /// [`Ended::Lost`].
+    fn ended(&self) -> Ended {
+        use quinn::ConnectionError::{ApplicationClosed, ConnectionClosed, LocallyClosed};
+        let (code, reason) = match self.connection.quic_connection().close_reason() {
+            // wtransport closes the connection itself once the client closed its session
+            None | Some(LocallyClosed) => return Ended::Closed,
+            Some(ApplicationClosed(close)) => (close.error_code.into_inner(), close.reason),
+            Some(ConnectionClosed(close)) => (u64::from(close.error_code), close.reason),
+            Some(_) => return Ended::Lost,
+        };
+        // H3_NO_ERROR, or QUIC's NO_ERROR
+        if matches!(code, 0 | 0x100) {
+            return Ended::Closed;
+        }
+        debug!(code, reason = %String::from_utf8_lossy(&reason), "a client closed its connection with an error");
+        Ended::Failed
+    }
 }
 
 /// Serves `relay`'s sessions on `endpoint` until the relay stops, each connection in a task of its own.
@@ -335,7 +356,7 @@ mod tests {
     use wtransport::ClientConfig;
 
     use super::*;
-    use crate::metrics::Counter;
+    use crate::metrics::{Counter, Metrics};
     use crate::policy::Basic;
     use crate::relay::{Config, STOPPING};
     use crate::tcp::tests::{answer, answers_then_resets, code};
@@ -1115,8 +1136,8 @@ mod tests {
         let listener = TcpListener::bind(loopback()).await.unwrap();
         control.send(ClientPacket::TcpConnect { id: 2, remote: listener.local_addr().unwrap() }).await;
         let _peer = within(listener.accept()).await.unwrap();
-        let given_up = SOCKET_STREAM_SETUP_TIMEOUT + Duration::from_secs(1);
-        if let Ok(arrived) = timeout(given_up, raw.connection.accept_bi()).await {
+        let past_deadline = SOCKET_STREAM_SETUP_TIMEOUT + Duration::from_secs(1);
+        if let Ok(arrived) = timeout(past_deadline, raw.connection.accept_bi()).await {
             let (read, reset) = until_end(&mut arrived.unwrap().1).await;
             assert!(!read.is_empty() || reset.is_some(), "a stream ended before its header");
             panic!("a stream reached a client whose connection had no room: {read:?}, reset {reset:?}");
@@ -1124,6 +1145,7 @@ mod tests {
 
         let reading = tokio::spawn(async move { download.read_exact(&mut vec![0; DOWNLOAD]).await });
         assert_eq!(code(&control.next().await), (2, ErrorCode::NO_STREAM));
+        assert_eq!(given_up(&served.relay), [0, 1]);
         let (_, mut abandoned) = within(raw.connection.accept_bi()).await.unwrap();
         let (header, reset) = until_end(&mut abandoned).await;
         assert_eq!(reset, Some(0x52e4_a40f_a8db), "the stream is reset with CLOSED once its header went out");
@@ -1220,7 +1242,8 @@ mod tests {
         let (_, mut stream) = raw.accept().await;
         fill(&mut busy.0).await;
 
-        let writing = with_prefix(async { Ok(opened) }, 7, None, "the stream");
+        let metrics = Metrics::default();
+        let writing = with_prefix(&metrics, async { Ok(opened) }, 7, None, "the stream");
         assert!(timeout(Duration::from_millis(100), writing).await.is_err(), "the id was written on a full connection");
         let (id, reset) = until_end(&mut stream).await;
         assert_eq!(reset, Some(0x52e4_a40f_a8db), "the stream carried {id:?} and was not reset with CLOSED");
@@ -1296,6 +1319,7 @@ mod tests {
         let mut inbound = within(tokio::net::TcpStream::connect(local)).await.unwrap();
         let _ = within(inbound.read(&mut [0; 1])).await;
         assert!(soon.contains(&dialed.elapsed()), "the inbound connection was dropped after {:?}", dialed.elapsed());
+        assert_eq!(given_up(&served.relay), [2, 0]);
 
         control.send(ClientPacket::TcpConnect { id: 5, remote }).await;
         // dialed, so the relay now waits for room, and room comes back well inside the wait but far later than a wait
@@ -1315,13 +1339,14 @@ mod tests {
         socket_stream(&connection, socket).await;
     }
 
-    /// A UDP path between one client and `server` that holds each packet `half` before it passes it on, either way:
-    /// its address.
-    async fn path(server: SocketAddr, half: Duration) -> SocketAddr {
+    /// A UDP path between one client and `server` that holds each packet `half` before it passes it on, either way,
+    /// and passes none once its flag is set: its address, and the flag.
+    async fn path(server: SocketAddr, half: Duration) -> (SocketAddr, Arc<AtomicBool>) {
         let near = Arc::new(tokio::net::UdpSocket::bind(loopback()).await.unwrap());
         let far = Arc::new(tokio::net::UdpSocket::bind(loopback()).await.unwrap());
         far.connect(server).await.unwrap();
-        let address = near.local_addr().unwrap();
+        let (address, cut) = (near.local_addr().unwrap(), Arc::new(AtomicBool::new(false)));
+        let flag = cut.clone();
         tokio::spawn(async move {
             let (mut up, mut down, mut client) = ([0; 2048], [0; 2048], None);
             loop {
@@ -1335,17 +1360,19 @@ mod tests {
                         None => continue,
                     },
                 };
-                let (near, far) = (near.clone(), far.clone());
+                let (near, far, flag) = (near.clone(), far.clone(), flag.clone());
                 tokio::spawn(async move {
                     tokio::time::sleep(half).await;
-                    let _ = match to {
-                        Some(to) => near.send_to(&packet, to).await,
-                        None => far.send(&packet).await,
-                    };
+                    if !flag.load(Ordering::Relaxed) {
+                        let _ = match to {
+                            Some(to) => near.send_to(&packet, to).await,
+                            None => far.send(&packet).await,
+                        };
+                    }
                 });
             }
         });
-        address
+        (address, cut)
     }
 
     // Room comes back a drain and two round trips after a page closed a socket, so over a long round trip it comes
@@ -1355,7 +1382,7 @@ mod tests {
         let listener = TcpListener::bind(loopback()).await.unwrap();
         let remote = listener.local_addr().unwrap();
         let served = served(local(), Config::default());
-        let through = path(served.address, Duration::from_millis(100)).await;
+        let (through, _cut) = path(served.address, Duration::from_millis(100)).await;
         let mut transport = quinn::TransportConfig::default();
         // the control stream and one socket
         transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(2));
@@ -1377,5 +1404,83 @@ mod tests {
             panic!("the connect was not answered with its socket");
         };
         socket_stream(&connection, socket).await;
+    }
+
+    /// The value of the series `name` on the relay's metrics page.
+    fn series(relay: &Relay<Basic>, name: &str) -> u64 {
+        let page = relay.render_metrics();
+        let value = page.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok());
+        value.unwrap_or_else(|| panic!("{name} is not in\n{page}"))
+    }
+
+    /// The socket streams the relay gave up, as its metrics page counts them: for no room, then for their first bytes.
+    fn given_up(relay: &Relay<Basic>) -> [u64; 2] {
+        let name = |stage| format!(r#"webvpn_stream_opens_given_up_total{{stage="{stage}"}}"#);
+        ["credit", "header"].map(|stage| series(relay, &name(stage)))
+    }
+
+    #[tokio::test]
+    async fn the_metrics_page_counts_each_session_end_by_reason_and_shows_nothing_the_client_said() {
+        let served = served(local(), Config::default());
+        let ends = |relay: &Relay<Basic>| {
+            let reasons = ["client_closed", "lost", "peer_error", "relay_closed"];
+            reasons.map(|reason| series(relay, &format!(r#"webvpn_session_ends_total{{reason="{reason}"}}"#)))
+        };
+        let counted = |expected: [u64; 4]| {
+            let relay = served.relay.clone();
+            async move {
+                let waited = timeout(WAIT, async {
+                    while ends(&relay) != expected {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                });
+                assert!(waited.await.is_ok(), "the ends counted are {:?}, not {expected:?}", ends(&relay));
+            }
+        };
+
+        // a session the relay counts: past its hello
+        let admitted = |(connection, mut control): (Connection, Control<SendStream, RecvStream>)| async move {
+            assert_eq!(control.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
+            (connection, control)
+        };
+
+        let (closing, _control) = admitted(served.open().await).await;
+        closing.close(VarInt::from_u32(0), b"");
+        counted([1, 0, 0, 0]).await;
+
+        // H3_NO_ERROR, as Firefox closes its connection
+        let (closing, _control) = admitted(served.open().await).await;
+        closing.close(VarInt::from_u32(0x100), b"");
+        counted([2, 0, 0, 0]).await;
+
+        // the CONNECT stream finished, as a browser ends its session, on which wtransport closes the connection itself
+        let mut ending = raw(served.address, &served.hash, quinn::TransportConfig::default()).await;
+        let mut control = ending.control().await;
+        assert_eq!(control.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
+        ending.connect.finish().unwrap();
+        counted([3, 0, 0, 0]).await;
+
+        // H3_FRAME_UNEXPECTED, as Chromium closes a connection on a stream that ends before its header
+        let (failing, _control) = admitted(served.open().await).await;
+        failing.close(VarInt::from_u32(0x105), b"the client's own words");
+        counted([3, 0, 1, 0]).await;
+        assert!(!served.relay.render_metrics().contains("the client's own words"));
+
+        let (through, cut) = path(served.address, Duration::ZERO).await;
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(quinn::VarInt::from_u32(1000).into()));
+        transport.keep_alive_interval(Some(Duration::from_millis(100)));
+        let _lost = admitted(open_at(&served, through, transport).await).await;
+        cut.store(true, Ordering::Relaxed);
+        counted([3, 1, 1, 0]).await;
+
+        let (_refused, mut control) = admitted(served.open().await).await;
+        control.send(ClientPacket::Hello(Hello::new(0, "client under test"))).await;
+        counted([3, 1, 1, 1]).await;
+
+        let _open = admitted(served.open().await).await;
+        within(served.relay.stop(Duration::from_millis(100))).await;
+        counted([3, 1, 1, 2]).await;
+        assert_eq!(series(&served.relay, "webvpn_handshakes_total"), 7);
     }
 }

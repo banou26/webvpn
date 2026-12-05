@@ -1020,6 +1020,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_ends_as_closed_after_the_client_s_websocket_close_and_as_lost_without_one() {
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let counted = |expected: [u64; 2]| {
+            let relay = relay.clone();
+            within(async move {
+                let ends = [Counter::SessionsEndedClosed, Counter::SessionsEndedLost];
+                while ends.map(|end| relay.metrics().get(end)) != expected {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+        };
+        for (closes, expected) in [(true, [1, 0]), (false, [1, 1])] {
+            let mut client = connect(address).await;
+            client.hello().await;
+            client.send(ClientPacket::AuthClear { id: 1 }).await;
+            assert_eq!(client.next().await, Received::Control(RelayPacket::Ok { id: 1 }));
+            if closes {
+                within(client.ws.close(None)).await.unwrap();
+            }
+            drop(client);
+            counted(expected).await;
+        }
+    }
+
+    #[tokio::test]
     async fn serve_ends_with_the_stop_and_a_connection_waiting_for_it_then_is_dropped() {
         let relay = relay(Config::default());
         let (_, serving) = start(&relay, Options::default()).await;

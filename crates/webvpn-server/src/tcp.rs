@@ -106,7 +106,7 @@ pub(crate) async fn connect<T: Transport, S: Session>(
             bail!("the socket did not connect: code {code}");
         }
     };
-    let streams = match open_bi_with_prefix(&*session.transport, socket, Some(setup_deadline)).await {
+    let streams = match open_bi_with_prefix(&session, socket, Some(setup_deadline)).await {
         Ok(streams) => streams,
         Err(failure) => {
             drop(connection);
@@ -128,7 +128,7 @@ pub(crate) async fn accepted<T: Transport, S: Session>(
     connection: TcpStream,
     requests: mpsc::Receiver<ClientPacket>,
 ) -> Result<()> {
-    let streams = open_bi_with_prefix(&*session.transport, socket, None).await?;
+    let streams = open_bi_with_prefix(&session, socket, None).await?;
     run(&session, socket, Origin::Listener(listener), requests, connection, streams).await
 }
 
