@@ -137,9 +137,13 @@ pub enum Counter {
     WsPoolResets,
     /// Streams a client opened that the protocol has no use for, which the relay stopped at once.
     ClientStreamsStopped,
+    /// Sessions the relay closed with `SESSION_LIMIT` because they stayed over their share of
+    /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) for about 3 seconds while it was short
+    /// of it. They count in [`SessionsEndedRelay`](Counter::SessionsEndedRelay) too.
+    HeldUploadCloses,
 }
 
-const COUNTERS: usize = Counter::ClientStreamsStopped as usize + 1;
+const COUNTERS: usize = Counter::HeldUploadCloses as usize + 1;
 
 impl Counter {
     /// What counts an `IpOpen` refused with `code`.
@@ -454,6 +458,13 @@ impl Metrics {
                 (r#"{carrier="webtransport"}"#, get(HeldUploadResets)),
                 (r#"{carrier="websocket"}"#, get(WsHeldUploadResets)),
             ],
+        );
+        family(
+            "webvpn_held_upload_closed_sessions_total",
+            "counter",
+            "Sessions closed since start because they stayed over their share of the budget for held upload for about \
+             3 seconds while the relay was short of it.",
+            &[("", get(HeldUploadCloses))],
         );
         family(
             "webvpn_ws_pool_resets_total",

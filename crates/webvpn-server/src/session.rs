@@ -265,7 +265,10 @@ pub(crate) async fn run<T: Transport, S: Session>(
     let closing = tokio::select! {
         closing = serving => closing,
         closing = cut(&relay) => closing,
-        () = held_over.cancelled() => Closing::HELD_OVER,
+        () = held_over.cancelled() => {
+            relay.metrics.count(Counter::HeldUploadCloses);
+            Closing::HELD_OVER
+        }
     };
     // asked before the relay closes the session, since a carrier could take that close for the client's
     relay.metrics.count(match closing.0 {

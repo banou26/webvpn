@@ -2235,6 +2235,8 @@ mod tests {
         assert!(!draining_writers[2].stopped.load(Ordering::Relaxed), "the session that drained lost its last socket");
         assert_eq!(metrics.get(Counter::HeldUploadResets), 2);
         assert_eq!(metrics.get(Counter::SessionsEndedRelay), 1);
+        assert_eq!(metrics.get(Counter::HeldUploadCloses), 1);
+        assert!(served.relay.render_metrics().lines().any(|line| line == "webvpn_held_upload_closed_sessions_total 1"));
     }
 
     // A lowered window takes effect only as the relay reads, so the session keeps what it granted reserved, and what it

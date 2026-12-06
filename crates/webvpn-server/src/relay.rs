@@ -870,6 +870,7 @@ mod tests {
             "webvpn_held_upload_sessions 0",
             r#"webvpn_held_upload_resets_total{carrier="webtransport"} 0"#,
             r#"webvpn_held_upload_resets_total{carrier="websocket"} 0"#,
+            "webvpn_held_upload_closed_sessions_total 0",
             "webvpn_ws_pool_resets_total 0",
             "webvpn_client_streams_stopped_total 0",
         ] {
