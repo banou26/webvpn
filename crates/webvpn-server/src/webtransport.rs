@@ -48,10 +48,9 @@ pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identit
     let mut transport = QuicTransportConfig::default();
     transport
         .congestion_controller_factory(Arc::new(BbrConfig::default()))
-        // the windows keep one stream full at about 500 ms of round trip and 300 Mbps
-        .stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024))
-        .receive_window(quinn::VarInt::from_u32(256 * 1024 * 1024))
-        .send_window(256 * 1024 * 1024)
+        .stream_receive_window(quinn::VarInt::from_u32(STREAM_WINDOW))
+        .receive_window(quinn::VarInt::from_u32(CONNECTION_WINDOW))
+        .send_window(u64::from(CONNECTION_WINDOW))
         .max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024))
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(1024))
         .datagram_send_buffer_size(8 * 1024 * 1024)
@@ -65,6 +64,19 @@ pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identit
         .keep_alive_interval(Some(Duration::from_secs(5)));
     bind.with_custom_transport(identity, transport).build()
 }
+
+/// How much of one stream a client may send before the relay read it. A page loses nothing to it: Chromium 156 has at
+/// most about 2.84 MB of upload in flight on a connection, and moved as much in each round trip of 500 ms with this
+/// window as with 16 MiB (measured 2026-12-06). A native client moves at most this much a round trip on one stream:
+/// 559, 168 and 67 Mbit/s at 60, 200 and 500 ms.
+const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+
+/// How much a client may send across its connection before the relay read it, so the most the relay holds of one
+/// session's upload, and the most it buffers of a download its client has not acknowledged. A socket whose destination
+/// stopped reading keeps a stream window of it, and quinn grants more only once an eighth of the window is free again,
+/// so the session's other uploads keep their speed with 14 such sockets and stop with 15, as they did with windows of
+/// 16 and 256 MiB (Chromium 156, measured 2026-12-06).
+const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 
 /// The receive buffer the relay asks for its WebTransport socket. The packets of every session's client wait there
 /// until the endpoint reads them, and with IP tunnels they come in bursts, since a page's stack acknowledges each chunk
@@ -357,7 +369,7 @@ mod tests {
 
     use super::*;
     use crate::metrics::{Counter, Metrics};
-    use crate::policy::Basic;
+    use crate::policy::{Basic, BasicSession, Direction, Proto, Refusal, Session, Slot, SocketKind};
     use crate::relay::{Config, STOPPING};
     use crate::tcp::tests::{answer, answers_then_resets, code};
     use crate::tcp::{DRAIN_QUIET, PEER_RESET_CLOSE_LIMIT, PEER_RESET_DISCARD_BYTES};
@@ -390,15 +402,15 @@ mod tests {
     }
 
     /// A relay serving WebTransport on loopback.
-    struct Served {
-        relay: Relay<Basic>,
+    struct Served<P: Policy = Basic> {
+        relay: Relay<P>,
         endpoint: Arc<Endpoint<Server>>,
         address: SocketAddr,
         hash: Sha256Digest,
         serving: JoinHandle<()>,
     }
 
-    fn served(policy: Basic, config: Config) -> Served {
+    fn served<P: Policy>(policy: P, config: Config) -> Served<P> {
         let (identity, hash) = identity();
         let bind = ServerConfig::builder().with_bind_address(loopback());
         let endpoint = Arc::new(Endpoint::server(server_config(bind, identity)).unwrap());
@@ -408,7 +420,7 @@ mod tests {
         Served { relay, endpoint, address, hash, serving }
     }
 
-    impl Served {
+    impl<P: Policy> Served<P> {
         async fn connect(&self) -> Result<Connection, ConnectingError> {
             let client = Endpoint::client(client_config(&self.hash)).unwrap();
             within(client.connect(format!("https://{}/", self.address))).await
@@ -836,7 +848,7 @@ mod tests {
 
     /// A session past its hello whose client's connection has the QUIC settings `transport`.
     async fn open_with(
-        served: &Served,
+        served: &Served<impl Policy>,
         transport: quinn::TransportConfig,
     ) -> (Connection, Control<SendStream, RecvStream>) {
         open_at(served, served.address, transport).await
@@ -844,7 +856,7 @@ mod tests {
 
     /// [`open_with`], with the relay reached at `address`.
     async fn open_at(
-        served: &Served,
+        served: &Served<impl Policy>,
         address: SocketAddr,
         transport: quinn::TransportConfig,
     ) -> (Connection, Control<SendStream, RecvStream>) {
@@ -865,8 +877,8 @@ mod tests {
     }
 
     /// Socket 1 of a narrow client to a destination that answers and resets on its trigger, with the client uploading
-    /// 64 KiB at a time, up to 64 MiB, and reading nothing. The destination resets once most of the 16 MiB the relay
-    /// holds of a stream unread waits on it.
+    /// 64 KiB at a time, up to 64 MiB, and reading nothing. The destination resets once most of the stream window the
+    /// relay holds unread waits on it.
     struct ResetUnderUpload {
         /// The session, held open.
         _session: (Connection, Control<SendStream, RecvStream>),
@@ -898,7 +910,7 @@ mod tests {
             None
         });
         within(async {
-            while wrote.load(Ordering::SeqCst) < 15 << 20 {
+            while wrote.load(Ordering::SeqCst) < STREAM_WINDOW as usize * 3 / 4 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
@@ -918,7 +930,8 @@ mod tests {
         let failed = failed.expect("the relay took 64 MiB after the destination's reset");
         assert!(failed - reset < limit, "the upload failed {:?} after the reset", failed - reset);
         let taken = wrote.load(Ordering::SeqCst);
-        assert!(taken < (16 << 20) + PEER_RESET_DISCARD_BYTES + (4 << 20), "the client wrote {taken} bytes");
+        let most = STREAM_WINDOW as usize + PEER_RESET_DISCARD_BYTES + (4 << 20);
+        assert!(taken < most, "the client wrote {taken} bytes");
         assert_eq!(reset_code(&mut recv).await, 0x52e4_a40f_a8dc);
     }
 
@@ -926,7 +939,8 @@ mod tests {
     async fn a_destination_reset_under_an_upload_gives_its_answer_to_a_client_that_reads_within_the_wait() {
         let served = served(local(), Config::default());
         let ResetUnderUpload { _session, mut recv, .. } = reset_under_upload(&served).await;
-        // the relay holds the upload as soon as it read its limit of the 16 MiB waiting, and the client reads after
+        // the relay holds the upload as soon as it read its limit of the stream window waiting, and the client reads
+        // after
         tokio::time::sleep(Duration::from_millis(100)).await;
         let mut received = Vec::new();
         let code = within(async {
@@ -954,9 +968,9 @@ mod tests {
             "max_concurrent_bidi_streams: 1024,",
             "max_concurrent_uni_streams: 1024,",
             "max_idle_timeout: Some(30000),",
-            "stream_receive_window: 16777216,",
-            " receive_window: 268435456,",
-            "send_window: 268435456,",
+            "stream_receive_window: 4194304,",
+            " receive_window: 67108864,",
+            "send_window: 67108864,",
             "initial_mtu: 1200,",
             "upper_bound: 1452,",
             "keep_alive_interval: Some(5s),",
@@ -1482,5 +1496,116 @@ mod tests {
         within(served.relay.stop(Duration::from_millis(100))).await;
         counted([3, 1, 1, 2]).await;
         assert_eq!(series(&served.relay, "webvpn_handshakes_total"), 7);
+    }
+
+    /// `Basic` reaching loopback, whose sessions hold every chunk of upload a socket read, as a destination that
+    /// stopped reading holds the relay's write: a socket's stream keeps all its client sends after that chunk.
+    struct HoldingUploads;
+
+    struct Holding(BasicSession);
+
+    impl Policy for HoldingUploads {
+        type Session = Holding;
+
+        fn admit(&self, peer: IpAddr) -> Result<Holding, Refusal> {
+            local().admit(peer).map(Holding)
+        }
+    }
+
+    impl Session for Holding {
+        type Permit = Slot;
+
+        fn open_socket(&self, kind: SocketKind) -> Result<Slot, Refusal> {
+            self.0.open_socket(kind)
+        }
+
+        fn check_egress(&self, proto: Proto, target: SocketAddr) -> Result<(), Refusal> {
+            self.0.check_egress(proto, target)
+        }
+
+        fn check_bind(&self, proto: Proto, local: SocketAddr) -> Result<(), Refusal> {
+            self.0.check_bind(proto, local)
+        }
+
+        fn relayed(&self, direction: Direction, _bytes: usize) -> impl Future<Output = ()> + Send {
+            let held = direction == Direction::Up;
+            async move {
+                if held {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
+    /// What a TCP socket's pump reads of its stream at once: the most a socket takes of an upload its session holds.
+    const PUMP_READ: usize = 64 * 1024;
+
+    /// A listener that takes every connection and holds it: its address.
+    async fn holds_connections() -> SocketAddr {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((peer, _)) = listener.accept().await {
+                held.push(peer);
+            }
+        });
+        address
+    }
+
+    /// QUIC settings of a client that buffers far more than the relay grants, so that a write waits only on the relay's
+    /// credit and what it took is what the relay let it send.
+    fn greedy() -> quinn::TransportConfig {
+        let mut transport = quinn::TransportConfig::default();
+        transport.send_window(1 << 30);
+        transport
+    }
+
+    /// Writes 64 KiB at a time on each stream, all at once, until none of its writes is taken for half a second, and
+    /// gives each stream back with what it took.
+    async fn written_until_held(streams: Vec<SendStream>) -> Vec<(SendStream, usize)> {
+        let writes: Vec<_> = streams
+            .into_iter()
+            .map(|mut send| {
+                tokio::spawn(async move {
+                    let (chunk, mut wrote) = (vec![0; 64 * 1024], 0);
+                    while let Ok(Ok(n)) = timeout(Duration::from_millis(500), send.write(&chunk)).await {
+                        wrote += n;
+                    }
+                    (send, wrote)
+                })
+            })
+            .collect();
+        let mut written = Vec::new();
+        for write in writes {
+            written.push(timeout(Duration::from_secs(60), write).await.expect("the writes were held in time").unwrap());
+        }
+        written
+    }
+
+    // The client's own flow control says what the relay holds: a client may send a stream window on a stream and a
+    // connection window in all past what the relay read, which is one pump read on each socket here.
+    #[tokio::test]
+    async fn uploads_held_toward_destinations_that_never_read_take_a_stream_window_each_and_a_connection_window_in_all() {
+        const SOCKETS: usize = 32;
+        let (stream, connection) = (STREAM_WINDOW as usize, CONNECTION_WINDOW as usize);
+        let destination = holds_connections().await;
+        let served = served(HoldingUploads, Config::default());
+        let (client, mut control) = open_with(&served, greedy()).await;
+        let mut streams = Vec::new();
+        for id in 0..SOCKETS as u32 {
+            let socket = tcp_connect(&mut control, id, destination).await;
+            streams.push(socket_stream(&client, socket).await.0);
+        }
+
+        let rest = streams.split_off(1);
+        let (_first, first) = written_until_held(streams).await.pop().unwrap();
+        assert!((stream - PUMP_READ..=stream + PUMP_READ).contains(&first), "one stream took {first} bytes");
+        let rest: Vec<_> = written_until_held(rest).await.into_iter().map(|(_, wrote)| wrote).collect();
+        let most = rest.iter().copied().max().unwrap();
+        assert!(most <= stream + PUMP_READ, "a stream took {most} bytes");
+        let all = first + rest.iter().sum::<usize>();
+        let window = connection - PUMP_READ..=connection + SOCKETS * PUMP_READ;
+        assert!(window.contains(&all), "{SOCKETS} streams took {all} bytes: {first} then {rest:?}");
     }
 }
