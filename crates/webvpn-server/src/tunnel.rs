@@ -11,6 +11,7 @@ use tokio::time::{timeout, Instant};
 use webvpn_proto::{ip, ClientPacket, ErrorCode, RelayPacket};
 
 use crate::flow::{Flows, MAX_FLOWS};
+use crate::held::Watched;
 use crate::metrics::Counter;
 use crate::packet;
 use crate::policy::{Direction, Proto, Refusal, Session};
@@ -160,7 +161,7 @@ pub(crate) async fn open<T: Transport, S: Session>(
         }
     };
     let streams = match open_ip_bi_with_prefix(&session, socket).await {
-        Ok(streams) => streams,
+        Ok((send, recv)) => (send, session.uploads.watch(recv)),
         Err(failure) => {
             // the addresses go back before the client is told, as after a close
             drop(end);
@@ -219,7 +220,7 @@ async fn run<T: Transport, S: Session>(
     mtu: usize,
     (mut requests, mut ending): (mpsc::Receiver<ClientPacket>, mpsc::Receiver<ErrorCode>),
     mut end: TunnelEnd,
-    (mut send, mut recv): (T::Send, T::Recv),
+    (mut send, mut recv): (T::Send, Watched<T::Recv>),
 ) {
     let metrics = &session.relay.metrics;
     let (ipv4, ipv6) = (end.ipv4, end.ipv6);

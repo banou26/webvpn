@@ -386,11 +386,13 @@ mod tests {
     use std::future::Future;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::OnceLock;
 
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::{timeout, Instant};
+    use tokio_util::task::AbortOnDropHandle;
     use webvpn_proto::{close, ClientPacket, ErrorCode, Hello, RelayPacket, UdpPacket};
     use wtransport::error::{ConnectingError, ConnectionError, StreamReadError, StreamWriteError};
     use wtransport::proto::frame::Frame;
@@ -403,6 +405,7 @@ mod tests {
     use wtransport::ClientConfig;
 
     use super::*;
+    use crate::held::PERIOD;
     use crate::metrics::{Counter, Metrics};
     use crate::policy::{Basic, BasicSession, Direction, Proto, Refusal, Session, Slot, SocketKind};
     use crate::relay::{Config, STOPPING};
@@ -1744,6 +1747,112 @@ mod tests {
             assert_eq!(reset_code(&mut recv).await, 0x52e4_a40f_a8db);
         }
         assert_eq!(control.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
+    }
+
+    /// `Basic` reaching loopback, whose sessions pace each chunk of upload a socket reads to one each 50 ms, as a pace
+    /// far behind a client does, and note when they first did.
+    struct Pacing(Arc<OnceLock<Instant>>);
+
+    struct Paced(BasicSession, Arc<OnceLock<Instant>>);
+
+    impl Policy for Pacing {
+        type Session = Paced;
+
+        fn admit(&self, peer: IpAddr) -> Result<Paced, Refusal> {
+            local().admit(peer).map(|session| Paced(session, self.0.clone()))
+        }
+    }
+
+    impl Session for Paced {
+        type Permit = Slot;
+
+        fn open_socket(&self, kind: SocketKind) -> Result<Slot, Refusal> {
+            self.0.open_socket(kind)
+        }
+
+        fn check_egress(&self, proto: Proto, target: SocketAddr) -> Result<(), Refusal> {
+            self.0.check_egress(proto, target)
+        }
+
+        fn check_bind(&self, proto: Proto, local: SocketAddr) -> Result<(), Refusal> {
+            self.0.check_bind(proto, local)
+        }
+
+        fn relayed(&self, direction: Direction, _bytes: usize) -> impl Future<Output = ()> + Send {
+            let paced = direction == Direction::Up;
+            if paced {
+                self.1.get_or_init(Instant::now);
+            }
+            async move {
+                if paced {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    /// A listener that reads every connection it takes to its end: its address.
+    async fn reads_connections() -> SocketAddr {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                tokio::spawn(async move { while let Ok(1..) = peer.read(&mut [0; 64 * 1024]).await {} });
+            }
+        });
+        address
+    }
+
+    // A socket whose upload the policy paces far behind its client holds what its stream window lets the client send,
+    // and counts as much within two periods of its first paced chunk, while a socket whose client sends slower than the
+    // pace counts nothing.
+    #[tokio::test]
+    async fn a_paced_upload_counts_a_stream_window_within_two_periods_and_a_slower_client_s_upload_nothing() {
+        let first = Arc::new(OnceLock::new());
+        let served = served(Pacing(first.clone()), Config::default());
+        let held = || served.relay.metrics().held_upload_bytes();
+        let sink = reads_connections().await;
+        let (bulk, mut control) = open_with(&served, greedy()).await;
+        let socket = tcp_connect(&mut control, 0, sink).await;
+        let (mut upload, _download) = socket_stream(&bulk, socket).await;
+        let _uploading = AbortOnDropHandle::new(tokio::spawn(async move {
+            let chunk = vec![0; 64 * 1024];
+            while upload.write_all(&chunk).await.is_ok() {}
+        }));
+        let paced = within(async {
+            loop {
+                match first.get() {
+                    Some(paced) => return *paced,
+                    None => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+        })
+        .await;
+        let window = u64::from(STREAM_WINDOW);
+        within(async {
+            while held() < window {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let took = paced.elapsed();
+        // the second period's end, plus what a busy machine delays a timer by
+        assert!(took <= 2 * PERIOD + Duration::from_millis(250), "the paced stream counted after {took:?}");
+        assert_eq!(held(), window);
+
+        let (slow, mut control) = served.open().await;
+        let socket = tcp_connect(&mut control, 0, sink).await;
+        let (mut trickle, _download) = socket_stream(&slow, socket).await;
+        let _trickling = AbortOnDropHandle::new(tokio::spawn(async move {
+            while trickle.write_all(&[0; 1024]).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }));
+        let watched = Instant::now();
+        while watched.elapsed() < 3 * PERIOD {
+            assert_eq!(held(), window, "what the sessions hold, {:?} into the slow upload", watched.elapsed());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Binds a UDP socket and sends `packets` datagrams of 1000 bytes on it, which a policy that holds uploads keeps

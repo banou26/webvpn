@@ -20,7 +20,7 @@ use tracing::{debug, warn};
 use webvpn_proto::{close, ClientPacket, DecodeError, ErrorCode, Hello, RelayPacket, UdpPacket, MAX_RELAY_FRAME_BYTES};
 
 use crate::dns::{self, MAX_LOOKUPS_PER_SESSION};
-use crate::held::{self, Uploads};
+use crate::held::{self, Uploads, Watched};
 use crate::metrics::{Counter, Metrics};
 use crate::policy::{Auth, Direction, Refusal, Session, SocketKind};
 use crate::relay::{Shared, STOPPING};
@@ -153,9 +153,9 @@ pub(crate) async fn run<T: Transport, S: Session>(
     setup: Setup,
 ) -> Result<()> {
     let hello = Hello::new(relay.features(auth), relay.config.agent.clone());
-    let mut control = None;
+    let (uploads, mut control) = (Uploads::default(), None);
     let greeted = tokio::select! {
-        greeted = tokio::time::timeout_at(setup.deadline, greet(&*transport, &mut control, hello)) => {
+        greeted = tokio::time::timeout_at(setup.deadline, greet(&*transport, &uploads, &mut control, hello)) => {
             greeted.unwrap_or(Err(Closing::SETUP_FAILED))
         }
         closing = cut(&relay) => Err(closing),
@@ -201,7 +201,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
             upload_budget: Arc::new(Semaphore::new(UDP_UPLOAD_QUEUED_BYTES_BUDGET)),
             lookup_slots,
             places: sockets.places.clone(),
-            uploads: Uploads::default(),
+            uploads,
         }),
         sockets,
         auth,
@@ -377,11 +377,12 @@ impl Closing {
 /// way).
 async fn greet<T: Transport>(
     transport: &T,
-    control: &mut Option<(T::Send, ControlReader<T::Recv>)>,
+    uploads: &Uploads,
+    control: &mut Option<ControlStream<T>>,
     hello: Hello,
 ) -> Result<(), Closing> {
     let (send, recv) = transport.control_stream().await.map_err(|_| Closing::SETUP_FAILED)?;
-    let (send, reader) = control.insert((send, ControlReader { recv, buf: Vec::new() }));
+    let (send, reader) = control.insert((send, ControlReader { recv: uploads.watch_control(recv), buf: Vec::new() }));
     write(send, &RelayPacket::Hello(hello)).await.map_err(|_| Closing::SETUP_FAILED)?;
     match reader.next().await {
         Ok(Some(ClientPacket::Hello(hello))) if hello.compatible() => Ok(()),
@@ -398,6 +399,9 @@ async fn write(send: &mut (impl AsyncWrite + Unpin), packet: &RelayPacket) -> st
     send.write_all(&frame).await?;
     send.flush().await
 }
+
+/// The control stream as the session holds it: the relay's side, and the reader of the client's.
+type ControlStream<T> = (<T as Transport>::Send, ControlReader<Watched<<T as Transport>::Recv>>);
 
 /// Reads the client's frames off the control stream.
 struct ControlReader<R> {

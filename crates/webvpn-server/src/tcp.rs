@@ -163,7 +163,7 @@ async fn run<T, S, W, R>(
     origin: Origin,
     mut requests: mpsc::Receiver<ClientPacket>,
     connection: TcpStream,
-    (mut download, mut upload): (W, R),
+    (mut download, upload): (W, R),
 ) -> Result<()>
 where
     T: Transport,
@@ -171,6 +171,7 @@ where
     W: SendHalf,
     R: AsyncRead + Unpin + Send + 'static,
 {
+    let mut upload = session.uploads.watch(upload);
     let metrics = &session.relay.metrics;
     // a peer reset after the connect fails getpeername (ENOTCONN), and a connect is still owed its reply
     let (local, peer) = match connection.local_addr().and_then(|local| Ok((local, connection.peer_addr()?))) {
