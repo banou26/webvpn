@@ -341,9 +341,16 @@ impl Window {
         self.now + self.owed
     }
 
-    /// What counts toward the budget: what is reserved above the small window, which stays outside it.
+    /// What counts toward the budget: what is reserved above one stream window. The session's first stream window, the
+    /// small one it starts with and the rest it is granted once it uploads, stays outside the budget.
     fn counted(&self) -> u64 {
-        self.reserved() - self.sizes.small
+        self.reserved().saturating_sub(self.sizes.stream)
+    }
+
+    /// What a raise of `more` adds to [`counted`](Self::counted): nothing while the reservation stays at or under one
+    /// stream window.
+    fn costs(&self, more: u64) -> u64 {
+        (self.reserved() + more).saturating_sub(self.sizes.stream) - self.counted()
     }
 
     /// Pays back what the window owes with what the relay read since, as quinn does first with what it credits.
@@ -406,19 +413,19 @@ fn short(metrics: &Metrics, budget: u64) -> bool {
 ///
 /// Over a carrier with [`Transport::upload_windows`], the session holds its small window until its uploads need more:
 /// at once when its sockets' streams read a quarter of the small window within a period, and at each look for the
-/// streams that turned backlogged. A raise takes the difference from the budget, and waits while it does not fit.
-/// The count is what the session reserved above its small window. When its uploads needed less for [`LOWER_AFTER`]
-/// looks, the window is lowered, which gives the budget back as the relay reads. While a lowered window still owes its
-/// client, each eighth of a stream window the relay reads wakes the watch, so that an upload that resumes is raised
-/// back as it goes.
+/// streams that turned backlogged. The count is what the session reserved above one stream window, and a raise takes
+/// from the budget what it adds to the count: nothing up to one stream window, so that raise never waits. A raise
+/// that does not fit waits. When its uploads needed less for [`LOWER_AFTER`] looks, the window is lowered, which gives
+/// the budget back as the relay reads. While a lowered window still owes its client, each eighth of a stream window the
+/// relay reads wakes the watch, so that an upload that resumes is raised back as it goes.
 ///
 /// While the relay is short of its budget, a session over its share, the budget divided by the sessions that count
 /// anything or wait for room, loses sockets and window, and a session at or under its share loses nothing. Over a
 /// carrier with windows, it resets the sockets backlogged the longest, one for each stream window it is over, lowers
-/// its window toward its share, and is closed after [`OVER_PERIODS`] periods still over it with more than one stream
-/// window reserved; a session that waits takes what fits of its own share. Over another carrier, it resets the stream
-/// that holds the most until it is at or under its share, or, where the carrier cannot tell, one socket backlogged the
-/// longest at each look.
+/// its window toward one stream window and its share, and is closed after [`OVER_PERIODS`] periods still over it with
+/// more than one stream window reserved; a session that waits takes what fits of one stream window and its share. Over
+/// another carrier, it resets the stream that holds the most until it is at or under its share, or, where the carrier
+/// cannot tell, one socket backlogged the longest at each look.
 ///
 /// It runs in a task of its own: the session's loop waits on its client to read the control stream before it reads
 /// the next request, so a client that reads nothing there would hold the loop, and with it anything done there.
@@ -502,7 +509,7 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
         }
         holding.set(window.counted() + queued);
         let short_by = wanted.saturating_sub(window.reserved());
-        let waits = short_by > 0 && !holding.raise(short_by, budget);
+        let waits = short_by > 0 && !holding.raise(window.costs(short_by), budget);
         if short_by > 0 && !waits {
             window.raise(short_by, transport);
         }
@@ -511,8 +518,8 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
         // relay's
         let pressed = ticked && short(metrics, budget);
         if pressed && waits {
-            let fits = wanted.min(window.sizes.small + share()).saturating_sub(window.reserved());
-            if fits > 0 && holding.raise(fits, budget) {
+            let fits = wanted.min(window.sizes.stream + share()).saturating_sub(window.reserved());
+            if fits > 0 && holding.raise(window.costs(fits), budget) {
                 window.raise(fits, transport);
             }
         }
@@ -526,7 +533,7 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
                 kept -= 1;
             }
             backlogged = kept;
-            window.lower(window.wanted(kept, uploading).min(window.sizes.small + share), transport, reads);
+            window.lower(window.wanted(kept, uploading).min(window.sizes.stream + share), transport, reads);
             // one upload reserves a stream window, which a client that uploads nothing more never gives back: a session
             // that reserved no more than that is lowered, never closed, so that it keeps its downloads
             over = if window.reserved() > window.sizes.stream { over + periods } else { 0 };
@@ -723,7 +730,8 @@ mod tests {
 
     // A read that quinn credited before a lowering, and that the relay counts after it, paid what was owed before the
     // lowering, not the debt the lowering left: the session keeps all of that reserved. Here the read takes its bytes
-    // while the window is a stream window, and is counted once the window was lowered.
+    // while the window is a stream window, and is counted once the window was lowered. A stream nothing reads then
+    // wants 9.1 MiB, and its raise grants what the session reserved short of that.
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn a_read_counted_after_a_lowering_it_began_before_pays_nothing_of_its_debt() {
         const CHUNK: usize = 64 * 1024;
@@ -756,14 +764,18 @@ mod tests {
         release.send(()).unwrap();
         let looked = looks();
         assert!(until(&|| looks() >= looked + 2).await, "the watch took no look");
-        let counted = session.relay.metrics.held_upload_bytes();
-        assert_eq!(counted, 3 * MIB, "what the session reserved past its small window");
+        let (_client, unread) = tokio::io::duplex(CHUNK);
+        let _unread = session.uploads.watch(unread);
+        assert!(until(&|| window() > MIB).await, "the stream nothing reads was not raised for");
+        let granted = (8 * 2 * 4 * MIB).div_ceil(7);
+        assert_eq!(window(), MIB + granted - 4 * MIB, "the raise from what the session reserved, a stream window");
     }
 
-    // A session over its share while the relay is short of its budget is lowered, and one that reserved no more than a
-    // stream window, as one upload leaves it, is never closed for it, however long the relay stays short.
+    // A session's first stream window is outside the budget: one that reserved no more than that, as one upload leaves
+    // it, counts nothing and shares none of the budget, so it is never over its share or closed for it, however long
+    // the relay stays short. Its window is lowered once its upload stopped.
     #[tokio::test(start_paused = true)]
-    async fn a_session_over_its_share_with_a_stream_window_reserved_is_lowered_and_never_closed() {
+    async fn a_session_with_a_stream_window_reserved_counts_nothing_and_is_never_closed() {
         let session = session_with_a_socket(Config { max_held_upload_bytes: 4 * MIB, ..Config::default() });
         let window = || session.transport.0.load(Ordering::Relaxed);
         let (mut send, _reading) = reading(&session);
@@ -771,12 +783,12 @@ mod tests {
         send.all(2 * MIB).await;
         assert!(at_once(|| window() == 4 * MIB).await, "the upload was granted a stream window");
 
-        // another session waits for room: the relay is short of its budget, and the share is 2 MiB
+        // another session waits for room: the relay is short of its budget
         let metrics = &session.relay.metrics;
         metrics.hold((0, false), (0, true), None);
         tokio::time::sleep(2 * OVER_PERIODS * PERIOD).await;
         assert!(!session.uploads.over.is_cancelled(), "the session was closed");
-        assert_eq!((window(), metrics.held_upload_bytes()), (MIB, 3 * MIB));
+        assert_eq!((window(), metrics.held_upload_bytes(), metrics.held_upload_sharing()), (MIB, 0, 1));
         metrics.hold((0, true), (0, false), None);
     }
 
@@ -786,7 +798,7 @@ mod tests {
     // relay cannot take it back.
     #[tokio::test(start_paused = true)]
     async fn a_session_over_its_share_is_closed_after_3_seconds_however_late_its_looks_come() {
-        let session = session_with_a_socket(Config { max_held_upload_bytes: 12 * MIB, ..Config::default() });
+        let session = session_with_a_socket(Config { max_held_upload_bytes: 8 * MIB, ..Config::default() });
         let window = || session.transport.0.load(Ordering::Relaxed);
         // a stream that nothing reads, backlogged from the second look on
         let (_client, stream) = tokio::io::duplex(64 * 1024);
@@ -795,9 +807,9 @@ mod tests {
         let granted = (8 * 2 * 4 * MIB).div_ceil(7);
         tokio::time::sleep(3 * PERIOD).await;
         let metrics = &session.relay.metrics;
-        assert_eq!((window(), metrics.held_upload_bytes()), (granted, granted - MIB));
+        assert_eq!((window(), metrics.held_upload_bytes()), (granted, granted - 4 * MIB));
 
-        // another session waits for room: the relay is short of its budget, and the share is 6 MiB
+        // another session waits for room: the relay is short of its budget, and the share is 4 MiB
         metrics.hold((0, false), (0, true), None);
         let short = Instant::now();
         while !session.uploads.over.is_cancelled() {
@@ -810,7 +822,68 @@ mod tests {
         let latest = OVER_PERIODS * PERIOD + PERIOD + Duration::from_millis(100);
         assert!((soonest..=latest).contains(&took), "the session was closed {took:?} after the relay was short");
         assert!(held.shed().is_cancelled(), "the backlogged stream's socket was not reset");
-        assert_eq!((window(), metrics.held_upload_bytes()), (MIB, granted - MIB));
+        assert_eq!((window(), metrics.held_upload_bytes()), (MIB, granted - 4 * MIB));
+        metrics.hold((0, true), (0, false), None);
+    }
+
+    // Up to one stream window a raise takes nothing from the budget, so it never waits, also while the relay counts
+    // more than its budget, as WebSocket sessions can make it: an upload that starts is granted its stream window at
+    // once. A raise past that, for a stream nothing reads, waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_raise_to_one_stream_window_never_waits_also_while_the_relay_counts_more_than_its_budget() {
+        let session = session_with_a_socket(Config { max_held_upload_bytes: 4 * MIB, ..Config::default() });
+        let window = || session.transport.0.load(Ordering::Relaxed);
+        let metrics = &session.relay.metrics;
+        metrics.hold((0, false), (5 * MIB, false), None);
+        let (mut send, _reading) = reading(&session);
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        send.all(MIB / 2).await;
+        assert!(at_once(|| window() == 4 * MIB).await, "the upload was not granted a stream window at once");
+        assert_eq!((metrics.held_upload_bytes(), metrics.held_upload_waiting()), (5 * MIB, 0));
+
+        let (_client, stream) = tokio::io::duplex(64 * 1024);
+        let _held = session.uploads.watch(stream);
+        tokio::time::sleep(3 * PERIOD).await;
+        assert_eq!((window(), metrics.held_upload_bytes(), metrics.held_upload_waiting()), (4 * MIB, 5 * MIB, 1));
+        metrics.hold((5 * MIB, false), (0, false), None);
+    }
+
+    // What a session counts is what it reserved, its window and what a lowering left it owing its client, above one
+    // stream window: a window lowered to the small one takes nothing back while the client may still send what it was
+    // granted. Here 13 streams nothing read had the window grown to 64 MiB before their client reset them. An upload
+    // that resumes takes no raise, since what the session reserved covers it, and while the relay is short of its
+    // budget the session is over its share and is closed.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_owes_its_client_a_large_window_counts_it_and_is_closed_over_its_share() {
+        let session = session_with_a_socket(Config { max_held_upload_bytes: 64 * MIB, ..Config::default() });
+        let window = || session.transport.0.load(Ordering::Relaxed);
+        let metrics = &session.relay.metrics;
+        let streams = (0..13).map(|_| tokio::io::duplex(64 * 1024));
+        let held: Vec<_> = streams.map(|(client, stream)| (client, session.uploads.watch(stream))).collect();
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        tokio::time::sleep(3 * PERIOD).await;
+        assert_eq!((window(), metrics.held_upload_bytes()), (64 * MIB, 60 * MIB));
+
+        // their sockets' tasks end and drop their streams
+        drop(held);
+        tokio::time::sleep((LOWER_AFTER + 1) * PERIOD).await;
+        assert_eq!((window(), metrics.held_upload_bytes()), (MIB, 60 * MIB), "the window owes its client 63 MiB");
+        let (mut send, _reading) = reading(&session);
+        send.all(MIB / 2).await;
+        tokio::time::sleep(2 * PERIOD).await;
+        assert_eq!((window(), metrics.held_upload_bytes()), (MIB, 60 * MIB - MIB / 2), "what the read paid back");
+
+        // another session waits for room: the relay is short of its budget, and the share is 32 MiB
+        metrics.hold((0, false), (0, true), None);
+        let short = Instant::now();
+        while !session.uploads.over.is_cancelled() {
+            assert!(short.elapsed() < 2 * OVER_PERIODS * PERIOD, "the session was not closed");
+            tokio::time::advance(PERIOD).await;
+            at_once(|| false).await;
+        }
+        let took = short.elapsed();
+        let (soonest, latest) = ((OVER_PERIODS - 1) * PERIOD, (OVER_PERIODS + 1) * PERIOD);
+        assert!((soonest..=latest).contains(&took), "the session was closed {took:?} after the relay was short");
         metrics.hold((0, true), (0, false), None);
     }
 }

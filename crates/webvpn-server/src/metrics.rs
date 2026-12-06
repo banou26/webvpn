@@ -202,8 +202,8 @@ impl Metrics {
 
     /// The client upload, in bytes, the relay's sessions count toward
     /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes): for each WebTransport session the
-    /// window it was granted above the small one every session keeps, for each WebSocket session what it holds, and
-    /// for both the UDP packets it holds queued.
+    /// window it reserved above its first stream window, 4 MiB, for each WebSocket session what it holds, and for both
+    /// the UDP packets it holds queued.
     pub fn held_upload_bytes(&self) -> u64 {
         self.held.load(Ordering::Relaxed)
     }
