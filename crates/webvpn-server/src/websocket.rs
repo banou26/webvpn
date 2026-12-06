@@ -1080,9 +1080,10 @@ mod tests {
 
         let (mut windows, sockets) = tcp_connect_all(&mut client, 2..2 + held as u32, holding).await;
         assert!(windows.values().all(|window| *window == STREAM_WINDOW as u64));
-        // what the windows let it send, until no CREDIT or RESET came for 200 ms
+        // What the windows let it send, then a request: a RESET goes out ahead of the control stream, so the answer
+        // comes behind the RESET of every stream that what was sent before it overflowed. Again while a CREDIT came.
         let mut shed = Vec::new();
-        loop {
+        for asked in 2000.. {
             for (&stream, left) in windows.iter_mut() {
                 while *left >= least {
                     let n = (*left as usize).min(FRAME);
@@ -1090,14 +1091,33 @@ mod tests {
                     *left -= n as u64;
                 }
             }
-            match timeout(Duration::from_millis(200), client.raw()).await {
-                Ok((kind::CREDIT, stream, amount)) => *windows.get_mut(&stream).unwrap() += credit(&amount),
-                Ok((kind::RESET, stream, _)) => {
-                    assert!(windows.remove(&stream).is_some(), "the relay reset stream {stream}");
-                    shed.push(stream);
+            client.send(ClientPacket::AuthClear { id: asked }).await;
+            let mut credited = false;
+            loop {
+                match within(client.raw()).await {
+                    (kind::CREDIT, stream, amount) => {
+                        *windows.get_mut(&stream).unwrap() += credit(&amount);
+                        credited = true;
+                    }
+                    (kind::RESET, stream, _) => {
+                        assert!(windows.remove(&stream).is_some(), "the relay reset stream {stream}");
+                        shed.push(stream);
+                    }
+                    (kind::DATA, CONTROL_STREAM, bytes) => {
+                        client.control.extend_from_slice(&bytes);
+                        let answered = RelayPacket::decode(&client.control).unwrap();
+                        if let Some((answer, taken)) = answered {
+                            client.control.drain(..taken);
+                            if answer == (RelayPacket::Ok { id: asked }) {
+                                break;
+                            }
+                        }
+                    }
+                    other => panic!("expected a CREDIT, a RESET or an answer, got {other:?}"),
                 }
-                Ok(other) => panic!("expected a CREDIT or a RESET, got {other:?}"),
-                Err(_) => break,
+            }
+            if !credited {
+                break;
             }
         }
         // Each socket left holds its whole window at the relay, and they fit in the pool.
