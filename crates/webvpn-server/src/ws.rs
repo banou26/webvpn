@@ -797,7 +797,8 @@ impl Transport for WsTransport {
     async fn recv_datagram(&self) -> Result<Vec<u8>> {
         let mut rx = self.inner.datagram_in.lock().await;
         match rx.recv().await {
-            Some((data, _pool)) => Ok(data.to_vec()),
+            // Its own buffer becomes the vector, with no copy.
+            Some((data, _pool)) => Ok(Vec::from(data)),
             None => Err(anyhow::anyhow!("the WebSocket session is closed")),
         }
     }
@@ -973,10 +974,12 @@ async fn reader_task<S>(
                 break;
             }
         };
+        // What is queued is copied out of the message, which is a slice of the connection's receive buffer: a slice
+        // would keep that whole buffer alive, 64 KiB or more, while the bounds count only the chunk. 1024 chunks of 1
+        // byte, each with a long frame the relay drops behind it, held 95 MB as slices and 115 KB copied.
         let Some((frame_kind, id, payload)) = mux::decode(&data) else {
             continue;
         };
-        let payload = data.slice_ref(payload);
 
         match frame_kind {
             kind::DATA => {
@@ -1001,7 +1004,7 @@ async fn reader_task<S>(
                         None => continue,
                     },
                 };
-                entry.push(payload, pool);
+                entry.push(Bytes::copy_from_slice(payload), pool);
             }
             kind::FIN => {
                 // A half close: the download keeps flowing, and what the stream holds is still read.
@@ -1022,7 +1025,7 @@ async fn reader_task<S>(
                 }
             }
             kind::CREDIT if id != CONTROL_STREAM => {
-                let Ok(amount) = <[u8; 4]>::try_from(&payload[..]) else {
+                let Ok(amount) = <[u8; 4]>::try_from(payload) else {
                     continue;
                 };
                 let state = send_states.lock().unwrap().get(&id).cloned();
@@ -1038,7 +1041,7 @@ async fn reader_task<S>(
                     metrics.count(Counter::WsUdpIngressDroppedFull);
                     continue;
                 };
-                match datagram_in_tx.try_send((payload, charge)) {
+                match datagram_in_tx.try_send((Bytes::copy_from_slice(payload), charge)) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => metrics.count(Counter::WsUdpIngressDroppedFull),
                     Err(mpsc::error::TrySendError::Closed(_)) => metrics.count(Counter::WsUdpIngressDroppedClosed),
@@ -1989,6 +1992,35 @@ mod tests {
         assert_eq!(largest_holder(&inbound, 8), 8);
         insert(10, MIN_CHUNK_CHARGE + 1);
         assert_eq!(largest_holder(&inbound, 8), 10);
+    }
+
+    #[tokio::test]
+    async fn what_a_session_queues_of_a_message_has_a_buffer_of_its_own() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (transport, mut client) = ws_pair().await;
+            let (_control_send, _control_recv) = transport.control_stream().await.unwrap();
+            let (_tcp_send, _tcp_recv) = transport.open_bi().await.unwrap();
+            let (_ip_send, _ip_recv) = transport.open_ip_bi().await.unwrap();
+            let tcp = next_open(&mut client).await;
+            let ip = next_open(&mut client).await;
+
+            for id in [tcp, ip, CONTROL_STREAM] {
+                send_frame(&mut client, kind::DATA, id, b"queued").await;
+            }
+            send_frame(&mut client, kind::DATAGRAM, 0, b"queued").await;
+            let (datagram, _pool) = transport.inner.datagram_in.lock().await.recv().await.unwrap();
+            assert_eq!(&datagram[..], b"queued");
+            assert!(datagram.is_unique(), "the datagram shares the message's buffer");
+            // The reader handles frames in order, so the streams' chunks are queued too.
+            let inbound = transport.inner.inbound.lock().unwrap();
+            for id in [tcp, ip, CONTROL_STREAM] {
+                let state = inbound[&id].state.lock().unwrap();
+                assert_eq!(&state.chunks[0].data[..], b"queued");
+                assert!(state.chunks[0].data.is_unique(), "stream {id}'s chunk shares the message's buffer");
+            }
+        })
+        .await
+        .expect("the frames were never queued");
     }
 
     #[tokio::test]
