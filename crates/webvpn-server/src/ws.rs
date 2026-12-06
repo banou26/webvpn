@@ -8,9 +8,10 @@
 //! bytes, see [`MAX_DATA_PAYLOAD`]), the lane filling and [`MuxSend`] pending. On a TCP socket's stream, the relay's
 //! CREDIT holds back what the client sends: the stream's OPEN gives the client a window, and the relay credits each
 //! frame once it has read it. What the client sends is held within byte bounds per stream and per session, and going
-//! over resets one backlogged stream rather than stalling the session.
+//! over resets the streams that hold the most rather than stalling the session.
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -72,25 +73,22 @@ const FRAME_HEADER_BYTES: usize = 5;
 /// hold. A larger frame or message ends the connection.
 pub(crate) const MAX_WS_MESSAGE_BYTES: usize = FRAME_HEADER_BYTES + UPLOAD_WINDOW as usize;
 /// Every queued inbound chunk is charged at least this many bytes, so the cost of each item stays bounded. The item
-/// caps derive from it so the byte bound refuses before a channel reports full: many tiny frames cannot force a false
-/// stream reset.
+/// caps derive from it so the byte bound refuses first: many tiny frames cannot force a false stream reset.
 const MIN_CHUNK_CHARGE: usize = 512;
 const INBOUND_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const INBOUND_STREAM_CAP: usize = INBOUND_STREAM_BYTES / MIN_CHUNK_CHARGE;
-/// The ceiling across the inbound buffers of a session's socket streams. When it refuses, the stream with the largest
-/// backlog is reset, not the one the chunk arrived for (that would cascade resets across healthy streams), and the
-/// arriving chunk is taken over the ceiling, since dropping it would break a reliable stream.
-const SESSION_INBOUND_BYTES: usize = 64 * 1024 * 1024;
-/// The least backlog a stream holds to be reset for the session's ceiling. Below it the ceiling is held by chunks of
-/// streams already gone and not yet read, and a reset would free nothing.
-const SESSION_VICTIM_FLOOR_BYTES: usize = INBOUND_STREAM_BYTES / 2;
+/// The most a session holds, in bytes counted, of what the client sent on its socket and tunnel streams and the session
+/// has not read. A chunk that does not fit resets the stream that holds the most, which frees what that stream held,
+/// until the chunk fits or its own stream was reset: its own stream goes first when it holds as much as the most, and
+/// of the others that hold as much, the oldest. Nothing is taken past it, so a stream that holds little is reset too
+/// when it holds the most.
+pub(crate) const SESSION_INBOUND_BYTES: usize = 64 * 1024 * 1024;
 /// The window a TCP stream's OPEN gives the client toward the relay, in bytes: the window a stream has toward the
-/// client too, so an upload has the ceiling a download has. It stays under the victim floor, so a client that keeps to
-/// it is never reset by the stream bound, the session ceiling's victim rule or the item cap.
+/// client too, so an upload has the ceiling a download has. A client that keeps to it is never reset by the stream
+/// bound or the item cap, and by the session's pool only when its stream holds the most of a session at the pool.
 const UPLOAD_WINDOW: u32 = 1_048_576;
-// Every chunk counts at least MIN_CHUNK_CHARGE, so this also keeps the window under INBOUND_STREAM_BYTES and
-// INBOUND_STREAM_CAP chunks.
-const _: () = assert!((UPLOAD_WINDOW as usize) < SESSION_VICTIM_FLOOR_BYTES);
+// Every chunk counts at least MIN_CHUNK_CHARGE, so this also keeps the window under INBOUND_STREAM_CAP chunks.
+const _: () = assert!((UPLOAD_WINDOW as usize) < INBOUND_STREAM_BYTES);
 // The relay credits a chunk's stream charge, so the charge's floor is the wire's count of a short frame.
 const _: () = assert!(MIN_CHUNK_CHARGE == mux::MIN_DATA_COUNT as usize);
 const _: () = assert!(UPLOAD_WINDOW >= mux::MIN_DATA_COUNT);
@@ -126,11 +124,19 @@ fn frame_stream_id(frame: &[u8]) -> u32 {
 struct ByteBudget {
     used: AtomicUsize,
     cap: usize,
+    /// The most `used` reached.
+    #[cfg(test)]
+    peak: AtomicUsize,
 }
 
 impl ByteBudget {
     fn new(cap: usize) -> Arc<Self> {
-        Arc::new(Self { used: AtomicUsize::new(0), cap })
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            cap,
+            #[cfg(test)]
+            peak: AtomicUsize::new(0),
+        })
     }
 
     fn try_charge(budget: &Arc<Self>, len: usize) -> Option<ByteReservation> {
@@ -139,18 +145,14 @@ impl ByteBudget {
         loop {
             let next = used.checked_add(amount).filter(|next| *next <= budget.cap)?;
             match budget.used.compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return Some(ByteReservation { budget: budget.clone(), amount }),
+                Ok(_) => {
+                    #[cfg(test)]
+                    budget.peak.fetch_max(next, Ordering::Relaxed);
+                    return Some(ByteReservation { budget: budget.clone(), amount });
+                }
                 Err(actual) => used = actual,
             }
         }
-    }
-
-    /// Charges past the cap. Only for a chunk that must not be refused: a reliable stream cannot lose bytes without a
-    /// reset.
-    fn charge(budget: &Arc<Self>, len: usize) -> ByteReservation {
-        let amount = len.max(MIN_CHUNK_CHARGE);
-        budget.used.fetch_add(amount, Ordering::Relaxed);
-        ByteReservation { budget: budget.clone(), amount }
     }
 }
 
@@ -165,22 +167,102 @@ impl Drop for ByteReservation {
     }
 }
 
-/// The reservations stay held through partial reads (`MuxRecv::leftover`) until the whole chunk is read.
 struct InboundChunk {
     data: Bytes,
-    charges: [Option<ByteReservation>; 2],
+    /// What it counts against its stream's bounds and window: its length, or MIN_CHUNK_CHARGE when shorter.
+    counted: usize,
+    /// Its place in the session's pool, given back when the chunk goes.
+    _pool: Option<ByteReservation>,
 }
 
-impl InboundChunk {
-    fn empty() -> Self {
-        Self { data: Bytes::new(), charges: [None, None] }
+/// What the client sent on one stream and the session has not read. The reader task adds chunks at the back and the
+/// stream's [`MuxRecv`] reads the front one in place, so a chunk keeps its count in the stream's bounds and in the
+/// session's pool until it is read whole. A reset of the relay's empties it, which frees what it held at once.
+struct Inbound {
+    state: Mutex<InboundState>,
+    max_bytes: usize,
+    max_chunks: usize,
+}
+
+#[derive(Default)]
+struct InboundState {
+    chunks: VecDeque<InboundChunk>,
+    /// What the chunks count.
+    held: usize,
+    /// No chunk is taken any more: the client finished or reset the stream, the relay reset it, its reader went, or
+    /// the session ended.
+    ended: bool,
+    waker: Option<Waker>,
+}
+
+impl InboundState {
+    /// Drops the front chunk, read whole, and returns what it counted.
+    fn pop_front(&mut self) -> usize {
+        let chunk = self.chunks.pop_front().expect("a chunk was read");
+        self.held -= chunk.counted;
+        // A queue keeps its room as it empties, so the room of a burst would stay with the stream, outside its bounds.
+        if self.chunks.capacity() > 64 && self.chunks.len() < self.chunks.capacity() / 4 {
+            self.chunks.shrink_to(self.chunks.capacity() / 2);
+        }
+        chunk.counted
     }
 }
 
-#[derive(Clone)]
-struct InboundEntry {
-    tx: mpsc::Sender<InboundChunk>,
-    budget: Arc<ByteBudget>,
+impl Inbound {
+    fn new(max_bytes: usize, max_chunks: usize) -> Arc<Self> {
+        Arc::new(Self { state: Mutex::default(), max_bytes, max_chunks })
+    }
+
+    fn held(&self) -> usize {
+        self.state.lock().unwrap().held
+    }
+
+    fn is_open(&self) -> bool {
+        !self.state.lock().unwrap().ended
+    }
+
+    /// Whether a chunk of `len` bytes fits under the stream's own bounds.
+    fn fits(&self, len: usize) -> bool {
+        let state = self.state.lock().unwrap();
+        state.chunks.len() < self.max_chunks && state.held + len.max(MIN_CHUNK_CHARGE) <= self.max_bytes
+    }
+
+    /// Queues a chunk, unless the stream ended.
+    fn push(&self, data: Bytes, pool: Option<ByteReservation>) {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            if state.ended {
+                return;
+            }
+            let counted = data.len().max(MIN_CHUNK_CHARGE);
+            state.held += counted;
+            state.chunks.push_back(InboundChunk { data, counted, _pool: pool });
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Takes no chunk from now on, and with `drop_held` drops what it holds, so its reader reads the end at once.
+    /// Returns whether it was open.
+    fn end(&self, drop_held: bool) -> bool {
+        let (open, dropped, waker) = {
+            let mut state = self.state.lock().unwrap();
+            let open = !std::mem::replace(&mut state.ended, true);
+            let mut dropped = VecDeque::new();
+            if drop_held {
+                state.held = 0;
+                dropped = std::mem::take(&mut state.chunks);
+            }
+            (open, dropped, state.waker.take())
+        };
+        drop(dropped);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        open
+    }
 }
 
 /// FIN and RESET frames owed to the client, and the CREDIT owed for each stream's upload. `MuxSend::drop`,
@@ -266,7 +348,11 @@ impl Terminals {
     }
 }
 
-type StreamRegistry = Arc<Mutex<HashMap<u32, InboundEntry>>>;
+/// The streams whose upload the session holds, ended ones included until their reader goes, since what they hold
+/// counts in the session's pool.
+type StreamRegistry = Arc<Mutex<HashMap<u32, Arc<Inbound>>>>;
+/// A UDP packet from the client, with its place in the datagrams' pool.
+type InboundDatagram = (Bytes, ByteReservation);
 type SendStates = Arc<Mutex<HashMap<u32, Arc<SendState>>>>;
 
 /// `granted` and `sent` are cumulative, so a CREDIT counts the bytes sent before it arrived.
@@ -499,23 +585,24 @@ impl Drop for MuxSend {
 }
 
 /// What the client sends on one mux stream. FIN, RESET and the end of the session all read as the end of the stream.
-/// On a stream whose OPEN gave the client a window (`credit` is set), each chunk read whole is credited for what its
-/// stream charge counted.
+/// On a stream whose OPEN gave the client a window (`credit` is set), each chunk read whole is credited for what it
+/// counted. A reset of the relay's drops what the stream held and reads as its end too.
 pub(crate) struct MuxRecv {
     id: u32,
-    inbound: mpsc::Receiver<InboundChunk>,
+    inbound: Arc<Inbound>,
     registry: StreamRegistry,
-    leftover: InboundChunk,
     credit: Option<Arc<Terminals>>,
 }
 
 impl Drop for MuxRecv {
     fn drop(&mut self) {
         // The reader may have removed it already. Ids are never reused, so this then removes nothing.
-        let held = self.registry.lock().is_ok_and(|mut map| map.remove(&self.id).is_some());
-        // The entry was there: the client has neither finished nor reset its side, and a write of its may wait on its
-        // window. What it sends from now on is dropped, so the CREDIT of u32::MAX ends the window.
-        if let (true, Some(terminals)) = (held, &self.credit) {
+        if let Ok(mut map) = self.registry.lock() {
+            map.remove(&self.id);
+        }
+        // It was open: the client has neither finished nor reset its side, and a write of its may wait on its window.
+        // What it sends from now on is dropped, so the CREDIT of u32::MAX ends the window.
+        if let (true, Some(terminals)) = (self.inbound.end(true), &self.credit) {
             terminals.credit(self.id, u64::from(u32::MAX));
         }
     }
@@ -524,23 +611,26 @@ impl Drop for MuxRecv {
 impl AsyncRead for MuxRecv {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.leftover.data.is_empty() {
-            match this.inbound.poll_recv(cx) {
-                Poll::Ready(Some(chunk)) => this.leftover = chunk,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Pending => return Poll::Pending,
+        let counted = {
+            let mut state = this.inbound.state.lock().unwrap();
+            let Some(front) = state.chunks.front_mut() else {
+                if state.ended {
+                    return Poll::Ready(Ok(()));
+                }
+                state.waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            };
+            let n = front.data.len().min(buf.remaining());
+            buf.put_slice(&front.data[..n]);
+            front.data.advance(n);
+            if !front.data.is_empty() {
+                return Poll::Ready(Ok(()));
             }
-        }
-        let n = this.leftover.data.len().min(buf.remaining());
-        buf.put_slice(&this.leftover.data[..n]);
-        this.leftover.data.advance(n);
-        if this.leftover.data.is_empty() {
-            let counted = this.leftover.charges[0].as_ref().map(|charge| charge.amount as u64);
-            // The charges go first, so what the client sends on the credit finds room in both budgets.
-            this.leftover = InboundChunk::empty();
-            if let (Some(terminals), Some(amount)) = (&this.credit, counted) {
-                terminals.credit(this.id, amount);
-            }
+            // The chunk's counts go first, so what the client sends on the credit finds room.
+            state.pop_front()
+        };
+        if let Some(terminals) = &this.credit {
+            terminals.credit(this.id, counted as u64);
         }
         Poll::Ready(Ok(()))
     }
@@ -554,7 +644,7 @@ struct Inner {
     inbound: StreamRegistry,
     send_states: SendStates,
     terminals: Arc<Terminals>,
-    datagram_in: AsyncMutex<mpsc::Receiver<InboundChunk>>,
+    datagram_in: AsyncMutex<mpsc::Receiver<InboundDatagram>>,
     close_tx: mpsc::Sender<(u16, String)>,
     cancel: CancellationToken,
     /// Cancelled once the writer task ended.
@@ -626,22 +716,14 @@ impl WsTransport {
     }
 
     fn register_bidi(&self, id: u32, control: bool) -> (MuxSend, MuxRecv) {
-        let (cap, bytes) = if control {
-            (INBOUND_CONTROL_CAP, INBOUND_CONTROL_BYTES)
+        let inbound = if control {
+            Inbound::new(INBOUND_CONTROL_BYTES, INBOUND_CONTROL_CAP)
         } else {
-            (INBOUND_STREAM_CAP, INBOUND_STREAM_BYTES)
+            Inbound::new(INBOUND_STREAM_BYTES, INBOUND_STREAM_CAP)
         };
-        let (in_tx, in_rx) = mpsc::channel::<InboundChunk>(cap);
-        let entry = InboundEntry { tx: in_tx, budget: ByteBudget::new(bytes) };
-        self.inner.inbound.lock().unwrap().insert(id, entry);
+        self.inner.inbound.lock().unwrap().insert(id, inbound.clone());
         let send = self.make_send(id, control);
-        let recv = MuxRecv {
-            id,
-            inbound: in_rx,
-            registry: self.inner.inbound.clone(),
-            leftover: InboundChunk::empty(),
-            credit: None,
-        };
+        let recv = MuxRecv { id, inbound, registry: self.inner.inbound.clone(), credit: None };
         (send, recv)
     }
 
@@ -715,7 +797,7 @@ impl Transport for WsTransport {
     async fn recv_datagram(&self) -> Result<Vec<u8>> {
         let mut rx = self.inner.datagram_in.lock().await;
         match rx.recv().await {
-            Some(chunk) => Ok(chunk.data.to_vec()),
+            Some((data, _pool)) => Ok(data.to_vec()),
             None => Err(anyhow::anyhow!("the WebSocket session is closed")),
         }
     }
@@ -744,14 +826,14 @@ pub(crate) fn spawn_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    spawn_with_session_budget(ws, peer, metrics, SESSION_INBOUND_BYTES)
+    spawn_with_session_budget(ws, peer, metrics, ByteBudget::new(SESSION_INBOUND_BYTES))
 }
 
 fn spawn_with_session_budget<S>(
     ws: WebSocketStream<S>,
     peer: IpAddr,
     metrics: Arc<Metrics>,
-    session_inbound_bytes: usize,
+    session_budget: Arc<ByteBudget>,
 ) -> (WsTransport, WsSessionTasks)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -760,7 +842,7 @@ where
     let (priority_tx, priority_rx) = mpsc::channel::<Vec<u8>>(PRIORITY_LANE_CAP);
     let (bulk_tx, bulk_rx) = mpsc::channel::<Vec<u8>>(BULK_LANE_CAP);
     let (close_tx, close_rx) = mpsc::channel::<(u16, String)>(1);
-    let (datagram_in_tx, datagram_in_rx) = mpsc::channel::<InboundChunk>(DATAGRAM_IN_CAP);
+    let (datagram_in_tx, datagram_in_rx) = mpsc::channel::<InboundDatagram>(DATAGRAM_IN_CAP);
     let inbound: StreamRegistry = Arc::default();
     let send_states: SendStates = Arc::default();
     let terminals = Arc::new(Terminals::default());
@@ -783,7 +865,7 @@ where
         inbound.clone(),
         send_states.clone(),
         terminals.clone(),
-        ByteBudget::new(session_inbound_bytes),
+        session_budget,
         ByteBudget::new(DATAGRAM_IN_BYTES),
         datagram_in_tx,
         metrics,
@@ -812,10 +894,13 @@ where
     (transport, tasks)
 }
 
-/// Stops routing the stream's upload, marks its send side so the download stops counting bytes the client will
-/// discard, and parks a RESET that goes out even with both lanes full.
+/// Stops routing the stream's upload and drops what the session holds of it, marks its send side so the download stops
+/// counting bytes the client will discard, and parks a RESET that goes out even with both lanes full.
 fn reset_inbound_stream(inbound: &StreamRegistry, send_states: &SendStates, terminals: &Terminals, id: u32) {
-    inbound.lock().unwrap().remove(&id);
+    let entry = inbound.lock().unwrap().remove(&id);
+    if let Some(entry) = entry {
+        entry.end(true);
+    }
     let state = send_states.lock().unwrap().get(&id).cloned();
     if let Some(state) = state {
         state.reset();
@@ -823,16 +908,36 @@ fn reset_inbound_stream(inbound: &StreamRegistry, send_states: &SendStates, term
     terminals.push(id, kind::RESET, &[]);
 }
 
-fn session_pool_victim(inbound: &StreamRegistry) -> Option<u32> {
-    inbound
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(id, entry)| (*id, entry.budget.used.load(Ordering::Relaxed)))
-        .filter(|(id, _)| *id != CONTROL_STREAM)
-        .max_by_key(|(_, used)| *used)
-        .filter(|(_, used)| *used >= SESSION_VICTIM_FLOOR_BYTES)
-        .map(|(id, _)| id)
+/// The stream of the session's pool that holds the most: `arriving` when it holds as much as any other, and otherwise
+/// the oldest of those that hold the most.
+fn largest_holder(inbound: &StreamRegistry, arriving: u32) -> u32 {
+    let map = inbound.lock().unwrap();
+    let holders = map.iter().filter(|(id, _)| **id != CONTROL_STREAM);
+    let ranked = holders.map(|(&id, entry)| (entry.held(), id == arriving, Reverse(id)));
+    ranked.max().map_or(arriving, |(.., Reverse(id))| id)
+}
+
+/// Takes room in the session's pool for a chunk of `len` bytes on stream `id`. While the chunk does not fit, the stream
+/// that holds the most is reset, which frees what it held. `None` once that stream was `id`.
+fn take_from_pool(
+    pool: &Arc<ByteBudget>,
+    len: usize,
+    id: u32,
+    inbound: &StreamRegistry,
+    send_states: &SendStates,
+    terminals: &Terminals,
+) -> Option<ByteReservation> {
+    loop {
+        if let Some(charge) = ByteBudget::try_charge(pool, len) {
+            return Some(charge);
+        }
+        let victim = largest_holder(inbound, id);
+        reset_inbound_stream(inbound, send_states, terminals, victim);
+        debug!("WS stream {victim} reset for the session's inbound bound");
+        if victim == id {
+            return None;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -843,7 +948,7 @@ async fn reader_task<S>(
     terminals: Arc<Terminals>,
     session_budget: Arc<ByteBudget>,
     datagram_budget: Arc<ByteBudget>,
-    datagram_in_tx: mpsc::Sender<InboundChunk>,
+    datagram_in_tx: mpsc::Sender<InboundDatagram>,
     metrics: Arc<Metrics>,
     cancel: CancellationToken,
     closed_by_client: Arc<AtomicBool>,
@@ -879,64 +984,38 @@ async fn reader_task<S>(
                     continue;
                 }
                 let entry = inbound.lock().unwrap().get(&id).cloned();
-                let Some(entry) = entry else { continue };
-                if id == CONTROL_STREAM {
-                    let Some(charge) = ByteBudget::try_charge(&entry.budget, payload.len()) else {
+                let Some(entry) = entry.filter(|entry| entry.is_open()) else { continue };
+                if !entry.fits(payload.len()) {
+                    if id == CONTROL_STREAM {
                         warn!("WS control stream backlog over its bound, closing the session");
                         break;
-                    };
-                    let chunk = InboundChunk { data: payload, charges: [Some(charge), None] };
-                    match entry.tx.try_send(chunk) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            warn!("WS control stream backlog over its bound, closing the session");
-                            break;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            inbound.lock().unwrap().remove(&id);
-                        }
                     }
-                    continue;
-                }
-                let Some(stream_charge) = ByteBudget::try_charge(&entry.budget, payload.len()) else {
                     reset_inbound_stream(&inbound, &send_states, &terminals, id);
                     debug!("WS stream {id} inbound backlog over its bound, reset");
                     continue;
-                };
-                let session_charge = match ByteBudget::try_charge(&session_budget, payload.len()) {
-                    Some(charge) => charge,
-                    None => {
-                        if let Some(victim) = session_pool_victim(&inbound) {
-                            reset_inbound_stream(&inbound, &send_states, &terminals, victim);
-                            debug!("WS stream {victim} reset for the session's inbound bound");
-                            if victim == id {
-                                continue;
-                            }
-                        }
-                        ByteBudget::charge(&session_budget, payload.len())
-                    }
-                };
-                match entry
-                    .tx
-                    .try_send(InboundChunk { data: payload, charges: [Some(stream_charge), Some(session_charge)] })
-                {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        reset_inbound_stream(&inbound, &send_states, &terminals, id);
-                        debug!("WS stream {id} inbound backlog over its bound, reset");
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        inbound.lock().unwrap().remove(&id);
-                    }
                 }
+                let pool = match id {
+                    CONTROL_STREAM => None,
+                    _ => match take_from_pool(&session_budget, payload.len(), id, &inbound, &send_states, &terminals) {
+                        Some(charge) => Some(charge),
+                        None => continue,
+                    },
+                };
+                entry.push(payload, pool);
             }
             kind::FIN => {
-                // A half close: the download keeps flowing.
-                inbound.lock().unwrap().remove(&id);
+                // A half close: the download keeps flowing, and what the stream holds is still read.
+                let entry = inbound.lock().unwrap().get(&id).cloned();
+                if let Some(entry) = entry {
+                    entry.end(false);
+                }
             }
             kind::RESET => {
                 // Both sides. A UDP stream toward the client has no inbound entry, only a send state.
-                inbound.lock().unwrap().remove(&id);
+                let entry = inbound.lock().unwrap().get(&id).cloned();
+                if let Some(entry) = entry {
+                    entry.end(false);
+                }
                 let state = send_states.lock().unwrap().get(&id).cloned();
                 if let Some(state) = state {
                     state.reset();
@@ -959,8 +1038,7 @@ async fn reader_task<S>(
                     metrics.count(Counter::WsUdpIngressDroppedFull);
                     continue;
                 };
-                let chunk = InboundChunk { data: payload, charges: [Some(charge), None] };
-                match datagram_in_tx.try_send(chunk) {
+                match datagram_in_tx.try_send((payload, charge)) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => metrics.count(Counter::WsUdpIngressDroppedFull),
                     Err(mpsc::error::TrySendError::Closed(_)) => metrics.count(Counter::WsUdpIngressDroppedClosed),
@@ -969,7 +1047,10 @@ async fn reader_task<S>(
             _ => {}
         }
     }
-    inbound.lock().unwrap().clear();
+    let streams: Vec<_> = inbound.lock().unwrap().drain().map(|(_, entry)| entry).collect();
+    for entry in streams {
+        entry.end(false);
+    }
     let states: Vec<_> = send_states.lock().unwrap().values().cloned().collect();
     for state in states {
         state.reset();
@@ -1162,9 +1243,9 @@ mod tests {
         (transport, client)
     }
 
-    async fn ws_pair_with(session_bytes: usize, metrics: Arc<Metrics>) -> (WsTransport, Client) {
+    async fn ws_pair_with(pool: Arc<ByteBudget>, metrics: Arc<Metrics>) -> (WsTransport, Client) {
         let (server, client) = ws_ends().await;
-        let (transport, _tasks) = spawn_with_session_budget(server, LOCALHOST, metrics, session_bytes);
+        let (transport, _tasks) = spawn_with_session_budget(server, LOCALHOST, metrics, pool);
         (transport, client)
     }
 
@@ -1722,92 +1803,192 @@ mod tests {
         .expect("the overflow RESET never arrived");
     }
 
-    #[tokio::test]
-    async fn session_pool_refusal_resets_largest_holder_not_arriving_stream() {
-        tokio::time::timeout(TEST_TIMEOUT, async {
-            let session_bytes = SESSION_VICTIM_FLOOR_BYTES;
-            let (transport, mut client) = ws_pair_with(session_bytes, Arc::default()).await;
-            let (mut stalled_send, _stalled_recv) = transport.open_bi().await.unwrap();
-            let (mut send, mut recv) = transport.open_bi().await.unwrap();
-            let stalled_id = next_open(&mut client).await;
-            let id = next_open(&mut client).await;
+    /// Sends `bytes` bytes on stream `id`, in frames of at most `MAX_DATA_PAYLOAD`.
+    async fn send_bytes(ws: &mut Client, id: u32, bytes: usize) {
+        let frame = [7; MAX_DATA_PAYLOAD];
+        for at in (0..bytes).step_by(MAX_DATA_PAYLOAD) {
+            send_frame(ws, kind::DATA, id, &frame[..MAX_DATA_PAYLOAD.min(bytes - at)]).await;
+        }
+    }
 
-            let chunk = vec![0u8; MAX_DATA_PAYLOAD];
-            for _ in 0..(session_bytes / MAX_DATA_PAYLOAD) {
-                send_frame(&mut client, kind::DATA, stalled_id, &chunk).await;
-            }
-            send_frame(&mut client, kind::DATA, id, b"hi").await;
+    /// Returns once the reader took every frame sent before it, since it handles them in order.
+    async fn mark(ws: &mut Client, control: &mut MuxRecv) {
+        send_frame(ws, kind::DATA, CONTROL_STREAM, b"mark").await;
+        control.read_exact(&mut [0; 4]).await.unwrap();
+    }
 
-            let mut buf = [0u8; 2];
+    /// The streams of the RESET frames that come within `wait` of each other. Fails on any other frame.
+    async fn resets_within(ws: &mut Client, wait: Duration) -> Vec<u32> {
+        let mut resets = Vec::new();
+        while let Ok(frame) = tokio::time::timeout(wait, next_raw(ws)).await {
+            let (frame_kind, id, payload) = parts(&frame);
+            assert_eq!((frame_kind, payload), (kind::RESET, &[][..]), "a frame other than RESET came");
+            resets.push(id);
+        }
+        resets
+    }
+
+    /// A client fills the whole window of each of `windows + more` streams in turn, on a session whose pool holds
+    /// `windows` windows, and nothing reads them.
+    async fn a_client_fills_more_windows_than_the_pool_holds(windows: usize, more: usize) {
+        let window = UPLOAD_WINDOW as usize;
+        let pool = ByteBudget::new(windows * window);
+        let (transport, mut client) = ws_pair_with(pool.clone(), Arc::default()).await;
+        let (_control_send, mut control) = transport.control_stream().await.unwrap();
+        let mut streams = Vec::new();
+        for _ in 0..windows + more {
+            let (send, recv) = transport.open_bi().await.unwrap();
+            streams.push((next_open(&mut client).await, send, recv));
+        }
+        let (used, wait) = (|| pool.used.load(Ordering::Relaxed), Duration::from_millis(50));
+
+        for (id, ..) in &streams[..windows] {
+            send_bytes(&mut client, *id, window).await;
+        }
+        mark(&mut client, &mut control).await;
+        assert_eq!(resets_within(&mut client, wait).await, []);
+        assert_eq!(used(), windows * window);
+        // Each window past the pool resets the oldest of the streams that hold a whole window, at the new stream's
+        // first chunk, and the new stream then holds its whole window.
+        for (shed, (id, ..)) in streams[windows..].iter().enumerate() {
+            send_bytes(&mut client, *id, window).await;
+            mark(&mut client, &mut control).await;
+            assert_eq!(resets_within(&mut client, wait).await, [streams[shed].0]);
+            assert_eq!(used(), windows * window);
+        }
+        assert_eq!(pool.peak.load(Ordering::Relaxed), windows * window);
+
+        // What a shed stream held is gone, so its reader reads its end at once, and its download fails.
+        for (_, send, recv) in &mut streams[..more] {
+            assert_eq!(recv.read(&mut [0; 1]).await.unwrap(), 0);
+            send.write(b"x").await.expect_err("a shed stream's download went on");
+        }
+        // The others still carry their bytes both ways, and a new stream opens with a whole window.
+        let mut buf = vec![0; window];
+        for (id, send, recv) in &mut streams[more..] {
             recv.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf, b"hi");
-            assert_eq!(next_binary(&mut client).await, mux::encode(kind::RESET, stalled_id, &[]));
-            stalled_send.write(b"x").await.expect_err("the reset stream's download survived");
-            send.write_all(b"ok").await.unwrap();
-            let frame = next_binary(&mut client).await;
-            assert_eq!(parts(&frame), (kind::DATA, id, b"ok".as_slice()));
-        })
-        .await
-        .expect("the session's bound disturbed the healthy stream");
+            read_credit(&mut client, *id, window as u64).await;
+            send.write_all(b"down").await.unwrap();
+            assert_eq!(parts(&next_binary(&mut client).await), (kind::DATA, *id, b"down".as_slice()));
+        }
+        assert_eq!(used(), 0);
+        let _fresh = transport.open_bi().await.unwrap();
+        let open = next_raw(&mut client).await;
+        assert_eq!(parts(&open).2, [&[stream_type::TCP][..], &UPLOAD_WINDOW.to_be_bytes()].concat());
     }
 
     #[tokio::test]
-    async fn session_pool_refusal_resets_arriving_stream_when_it_is_largest() {
-        tokio::time::timeout(TEST_TIMEOUT, async {
-            let session_bytes = SESSION_VICTIM_FLOOR_BYTES;
-            let (transport, mut client) = ws_pair_with(session_bytes, Arc::default()).await;
-            let (mut other_send, mut other_recv) = transport.open_bi().await.unwrap();
-            let (_stalled_send, _stalled_recv) = transport.open_bi().await.unwrap();
-            let other_id = next_open(&mut client).await;
-            let stalled_id = next_open(&mut client).await;
-
-            let chunk = vec![0u8; MAX_DATA_PAYLOAD];
-            for _ in 0..(session_bytes / MAX_DATA_PAYLOAD + 1) {
-                send_frame(&mut client, kind::DATA, stalled_id, &chunk).await;
-            }
-            assert_eq!(next_binary(&mut client).await, mux::encode(kind::RESET, stalled_id, &[]));
-
-            send_frame(&mut client, kind::DATA, other_id, b"hi").await;
-            let mut buf = [0u8; 2];
-            other_recv.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf, b"hi");
-            other_send.write_all(b"ok").await.unwrap();
-            let frame = next_binary(&mut client).await;
-            assert_eq!(parts(&frame), (kind::DATA, other_id, b"ok".as_slice()));
-        })
-        .await
-        .expect("resetting the largest holder disturbed the session");
+    async fn a_session_never_holds_more_than_its_pool_and_sheds_the_oldest_whole_window_one_at_a_time() {
+        let fills = a_client_fills_more_windows_than_the_pool_holds(4, 3);
+        tokio::time::timeout(TEST_TIMEOUT, fills).await.expect("the session stalled");
     }
 
     #[tokio::test]
-    async fn session_pool_refusal_below_floor_resets_nobody() {
+    async fn a_session_never_holds_more_than_its_64_mib_pool() {
+        let fills = a_client_fills_more_windows_than_the_pool_holds(SESSION_INBOUND_BYTES / UPLOAD_WINDOW as usize, 4);
+        tokio::time::timeout(TEST_TIMEOUT, fills).await.expect("the session stalled");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_over_the_pool_resets_the_streams_that_hold_the_most_and_on_a_tie_its_own() {
         tokio::time::timeout(TEST_TIMEOUT, async {
-            let session_bytes = MAX_DATA_PAYLOAD;
-            let (transport, mut client) = ws_pair_with(session_bytes, Arc::default()).await;
-            let (mut idle_send, mut idle_recv) = transport.open_bi().await.unwrap();
-            let (mut send, mut recv) = transport.open_bi().await.unwrap();
-            let idle_id = next_open(&mut client).await;
-            let id = next_open(&mut client).await;
+            const K: usize = 1024;
+            // what each stream holds, the room the pool has left, the chunk that then comes on the last stream, and
+            // the streams it resets
+            let cases: [(&[usize], usize, usize, &[usize]); 6] = [
+                (&[300 * K, 500 * K, 200 * K], 0, 16 * K, &[1]),
+                (&[300 * K, 200 * K, 500 * K], 0, 16 * K, &[2]),
+                (&[400 * K, 200 * K, 400 * K], 0, 16 * K, &[2]),
+                (&[400 * K, 400 * K, 200 * K], 0, 16 * K, &[0]),
+                (&[100 * K, 100 * K, 100 * K, 0], 0, 150 * K, &[0, 1]),
+                (&[0, 0], 512, 1024, &[1]),
+            ];
+            for (held, room, chunk, reset) in cases {
+                let pool = ByteBudget::new(held.iter().sum::<usize>() + room);
+                let (transport, mut client) = ws_pair_with(pool.clone(), Arc::default()).await;
+                let (_control_send, mut control) = transport.control_stream().await.unwrap();
+                let mut streams = Vec::new();
+                for &bytes in held {
+                    let (send, recv) = transport.open_bi().await.unwrap();
+                    let id = next_open(&mut client).await;
+                    send_bytes(&mut client, id, bytes).await;
+                    streams.push((id, send, recv));
+                }
+                let last = held.len() - 1;
+                send_frame(&mut client, kind::DATA, streams[last].0, &vec![9; chunk]).await;
+                mark(&mut client, &mut control).await;
 
-            let payload = vec![7u8; MAX_DATA_PAYLOAD];
-            send_frame(&mut client, kind::DATA, idle_id, &payload).await;
-            send_frame(&mut client, kind::DATA, id, b"hi").await;
-
-            let mut buf = [0u8; 2];
-            recv.read_exact(&mut buf).await.unwrap();
-            assert_eq!(&buf, b"hi");
-            let mut got = vec![0u8; MAX_DATA_PAYLOAD];
-            idle_recv.read_exact(&mut got).await.unwrap();
-            assert_eq!(got, payload);
-            idle_send.write_all(b"a").await.unwrap();
-            send.write_all(b"b").await.unwrap();
-            let frame = next_binary(&mut client).await;
-            assert_eq!(parts(&frame), (kind::DATA, idle_id, b"a".as_slice()));
-            let frame = next_binary(&mut client).await;
-            assert_eq!(parts(&frame), (kind::DATA, id, b"b".as_slice()));
+                let shed = resets_within(&mut client, Duration::from_millis(50)).await;
+                let shed: HashSet<u32> = shed.into_iter().collect();
+                assert_eq!(shed, reset.iter().map(|&at| streams[at].0).collect(), "{held:?}, a chunk of {chunk}");
+                let kept = |at: usize| match (reset.contains(&at), at == last) {
+                    (true, _) => 0,
+                    (false, true) => held[at] + chunk,
+                    (false, false) => held[at],
+                };
+                assert_eq!(pool.used.load(Ordering::Relaxed), (0..held.len()).map(kept).sum::<usize>());
+                for (at, (_, _, recv)) in streams.iter_mut().enumerate() {
+                    recv.read_exact(&mut vec![0; kept(at)]).await.unwrap();
+                    if reset.contains(&at) {
+                        assert_eq!(recv.read(&mut [0; 1]).await.unwrap(), 0);
+                    }
+                }
+            }
         })
         .await
-        .expect("a refusal below the floor disturbed the session");
+        .expect("the session stalled");
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_client_finished_or_reset_counts_in_the_pool_until_it_is_read() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            const K: usize = 1024;
+            for end in [kind::FIN, kind::RESET] {
+                let pool = ByteBudget::new(1000 * K);
+                let (transport, mut client) = ws_pair_with(pool.clone(), Arc::default()).await;
+                let (_control_send, mut control) = transport.control_stream().await.unwrap();
+                let (_ended_send, mut ended_recv) = transport.open_bi().await.unwrap();
+                let (_send, mut recv) = transport.open_bi().await.unwrap();
+                let ended = next_open(&mut client).await;
+                let id = next_open(&mut client).await;
+
+                send_bytes(&mut client, ended, 600 * K).await;
+                send_frame(&mut client, end, ended, &[]).await;
+                send_bytes(&mut client, id, 400 * K).await;
+                send_bytes(&mut client, id, 16 * K).await;
+                mark(&mut client, &mut control).await;
+
+                assert_eq!(resets_within(&mut client, Duration::from_millis(50)).await, [ended]);
+                assert_eq!(pool.used.load(Ordering::Relaxed), 416 * K);
+                assert_eq!(ended_recv.read(&mut [0; 1]).await.unwrap(), 0);
+                recv.read_exact(&mut vec![0; 416 * K]).await.unwrap();
+            }
+        })
+        .await
+        .expect("the session stalled");
+    }
+
+    #[test]
+    fn the_largest_holder_is_the_arriving_stream_on_a_tie_then_the_oldest_and_never_the_control_stream() {
+        let inbound: StreamRegistry = Arc::default();
+        let insert = |id: u32, held: usize| {
+            let entry = Inbound::new(INBOUND_STREAM_BYTES, INBOUND_STREAM_CAP);
+            if held > 0 {
+                entry.push(Bytes::from(vec![0; held]), None);
+            }
+            inbound.lock().unwrap().insert(id, entry);
+        };
+
+        insert(CONTROL_STREAM, 4096);
+        insert(9, 0);
+        assert_eq!(largest_holder(&inbound, 9), 9);
+        insert(7, MIN_CHUNK_CHARGE);
+        assert_eq!(largest_holder(&inbound, 9), 7);
+        insert(8, MIN_CHUNK_CHARGE);
+        assert_eq!(largest_holder(&inbound, 9), 7);
+        assert_eq!(largest_holder(&inbound, 8), 8);
+        insert(10, MIN_CHUNK_CHARGE + 1);
+        assert_eq!(largest_holder(&inbound, 8), 10);
     }
 
     #[tokio::test]
@@ -2082,47 +2263,12 @@ mod tests {
         assert!(ByteBudget::try_charge(&budget, MIN_CHUNK_CHARGE).is_some());
     }
 
-    #[test]
-    fn byte_budget_unconditional_charge_goes_over_cap_and_releases() {
-        let budget = ByteBudget::new(MIN_CHUNK_CHARGE);
-        let first = ByteBudget::try_charge(&budget, MIN_CHUNK_CHARGE).unwrap();
-        assert!(ByteBudget::try_charge(&budget, 1).is_none());
-        let over = ByteBudget::charge(&budget, 1);
-        assert_eq!(over.amount, MIN_CHUNK_CHARGE);
-        drop(first);
-        assert!(ByteBudget::try_charge(&budget, 1).is_none());
-        drop(over);
-        assert!(ByteBudget::try_charge(&budget, 1).is_some());
-    }
-
-    #[test]
-    fn session_pool_victim_picks_largest_holder_above_the_floor() {
-        let inbound: StreamRegistry = Arc::default();
-        let insert = |id: u32, used: usize| {
-            let (tx, _rx) = mpsc::channel::<InboundChunk>(1);
-            let entry = InboundEntry { tx, budget: ByteBudget::new(SESSION_INBOUND_BYTES) };
-            entry.budget.used.store(used, Ordering::Relaxed);
-            inbound.lock().unwrap().insert(id, entry);
-        };
-
-        assert_eq!(session_pool_victim(&inbound), None);
-
-        insert(CONTROL_STREAM, SESSION_INBOUND_BYTES);
-        assert_eq!(session_pool_victim(&inbound), None);
-
-        insert(7, SESSION_VICTIM_FLOOR_BYTES - 1);
-        assert_eq!(session_pool_victim(&inbound), None);
-
-        insert(8, SESSION_VICTIM_FLOOR_BYTES);
-        insert(9, SESSION_VICTIM_FLOOR_BYTES + 1);
-        assert_eq!(session_pool_victim(&inbound), Some(9));
-    }
-
     #[tokio::test]
     async fn datagram_ingress_drops_and_counts_what_it_cannot_hold() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let metrics = Arc::new(Metrics::default());
-            let (transport, mut client) = ws_pair_with(SESSION_INBOUND_BYTES, metrics.clone()).await;
+            let pool = ByteBudget::new(SESSION_INBOUND_BYTES);
+            let (transport, mut client) = ws_pair_with(pool, metrics.clone()).await;
             let (_control_send, mut control_recv) = transport.control_stream().await.unwrap();
             let mut mark = [0u8; 4];
 

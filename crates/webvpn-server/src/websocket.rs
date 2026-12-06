@@ -330,8 +330,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::future::Future;
     use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use futures::{SinkExt, StreamExt};
@@ -355,7 +357,7 @@ mod tests {
     use crate::tcp::tests::{answer, answers_then_resets};
     use crate::tcp::{PEER_RESET_DISCARD_BYTES, PEER_RESET_MUX_WAIT};
     use crate::testing::{TestForwarder, WAIT};
-    use crate::{Basic, Config, Counter};
+    use crate::{Basic, BasicSession, Config, Counter, Direction, Proto, Refusal, Session, Slot, SocketKind};
 
     async fn within<F: Future>(future: F) -> F::Output {
         timeout(WAIT, future).await.expect("done in time")
@@ -982,6 +984,222 @@ mod tests {
             })
             .await;
         }
+    }
+
+    /// `Basic`, holding for good every upload chunk longer than 1 KiB, as a destination that stopped reading holds the
+    /// relay's write, whatever the system's buffers take first: the stream of a socket that sends such chunks then
+    /// holds what its window lets the client send.
+    struct HoldingLongUploads(Basic);
+
+    struct HoldingSession(BasicSession);
+
+    impl Policy for HoldingLongUploads {
+        type Session = HoldingSession;
+
+        fn admit(&self, peer: IpAddr) -> Result<HoldingSession, Refusal> {
+            self.0.admit(peer).map(HoldingSession)
+        }
+    }
+
+    impl Session for HoldingSession {
+        type Permit = Slot;
+
+        fn open_socket(&self, kind: SocketKind) -> Result<Slot, Refusal> {
+            self.0.open_socket(kind)
+        }
+
+        fn check_egress(&self, proto: Proto, target: SocketAddr) -> Result<(), Refusal> {
+            self.0.check_egress(proto, target)
+        }
+
+        fn check_bind(&self, proto: Proto, local: SocketAddr) -> Result<(), Refusal> {
+            self.0.check_bind(proto, local)
+        }
+
+        fn relayed(&self, direction: Direction, bytes: usize) -> impl Future<Output = ()> + Send {
+            let held = direction == Direction::Up && bytes > 1024;
+            async move {
+                if held {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+
+    /// Sends a `TcpConnect` to `remote` for each of `ids`: the window each stream's OPEN gave, and the socket its first
+    /// bytes name, by stream.
+    async fn tcp_connect_all<S: AsyncRead + AsyncWrite + Unpin>(
+        client: &mut Client<S>,
+        ids: std::ops::Range<u32>,
+        remote: SocketAddr,
+    ) -> (HashMap<u32, u64>, HashMap<u32, u32>) {
+        let count = ids.len();
+        for id in ids {
+            client.send(ClientPacket::TcpConnect { id, remote }).await;
+        }
+        let (mut windows, mut sockets, mut replies) = (HashMap::new(), HashMap::new(), 0);
+        while replies < count || sockets.len() < count {
+            match client.next().await {
+                Received::Control(RelayPacket::Socket { .. }) => replies += 1,
+                Received::Frame(kind::OPEN, stream, payload) => {
+                    windows.insert(stream, u64::from(u32::from_be_bytes(payload[1..5].try_into().unwrap())));
+                }
+                Received::Frame(kind::DATA, stream, payload) => {
+                    sockets.insert(stream, u32::from_be_bytes(payload[..4].try_into().unwrap()));
+                }
+                other => panic!("expected the sockets and their streams, got {other:?}"),
+            }
+        }
+        (windows, sockets)
+    }
+
+    // A client that fills more whole windows than its session's pool holds, toward destinations that read nothing,
+    // loses the sockets that hold the most, each with a stream reset, and its control stream, its other sockets, a new
+    // socket and a close still go through.
+    #[tokio::test]
+    async fn a_session_over_its_pool_loses_the_sockets_that_hold_the_most_and_goes_on() {
+        const FRAME: usize = 16 * 1024;
+        let (pool_windows, least) = (ws::SESSION_INBOUND_BYTES / STREAM_WINDOW, u64::from(mux::MIN_DATA_COUNT));
+        let held = pool_windows + 4;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let holding = listener.local_addr().unwrap();
+        let _destination = tokio::spawn(async move {
+            let mut peers = Vec::new();
+            while let Ok((peer, _)) = listener.accept().await {
+                peers.push(peer);
+            }
+        });
+        let policy = HoldingLongUploads(Basic { allow_private_targets: true, ..Basic::default() });
+        let relay = Relay::new(policy, Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+        let (_, echoing, _, mut named) = client.tcp_connect(echo().await).await;
+        named.extend(client.data(echoing, 4 - named.len()).await);
+
+        let (mut windows, sockets) = tcp_connect_all(&mut client, 2..2 + held as u32, holding).await;
+        assert!(windows.values().all(|window| *window == STREAM_WINDOW as u64));
+        // what the windows let it send, until no CREDIT or RESET came for 200 ms
+        let mut shed = Vec::new();
+        loop {
+            for (&stream, left) in windows.iter_mut() {
+                while *left >= least {
+                    let n = (*left as usize).min(FRAME);
+                    client.frame(kind::DATA, stream, &[7; FRAME][..n]).await;
+                    *left -= n as u64;
+                }
+            }
+            match timeout(Duration::from_millis(200), client.raw()).await {
+                Ok((kind::CREDIT, stream, amount)) => *windows.get_mut(&stream).unwrap() += credit(&amount),
+                Ok((kind::RESET, stream, _)) => {
+                    assert!(windows.remove(&stream).is_some(), "the relay reset stream {stream}");
+                    shed.push(stream);
+                }
+                Ok(other) => panic!("expected a CREDIT or a RESET, got {other:?}"),
+                Err(_) => break,
+            }
+        }
+        // Each socket left holds its whole window at the relay, and they fit in the pool.
+        assert!(windows.len() <= pool_windows, "{} sockets were reset of {held}", shed.len());
+
+        client.send(ClientPacket::AuthClear { id: 1000 }).await;
+        within(async { while client.next().await != Received::Control(RelayPacket::Ok { id: 1000 }) {} }).await;
+
+        // The session holds as much as its pool, so a chunk on another stream resets the socket that holds the most.
+        client.frame(kind::DATA, echoing, b"after").await;
+        assert_eq!(data_noting_resets(&mut client, echoing, 5, &mut shed).await, b"after");
+
+        let (_, fresh, window, mut echoed) = client.tcp_connect(echo().await).await;
+        assert_eq!(window, STREAM_WINDOW as u64, "the window of a socket opened after the shed");
+        for _ in 0..4 {
+            client.frame(kind::DATA, fresh, &[5; 1024]).await;
+        }
+        echoed.extend(data_noting_resets(&mut client, fresh, 4 + 4096 - echoed.len(), &mut shed).await);
+        assert!(echoed[4..].iter().all(|byte| *byte == 5));
+        assert!(shed.iter().all(|stream| sockets.contains_key(stream)), "the relay reset a stream that held nothing");
+
+        let open = sockets.iter().find(|(stream, _)| !shed.contains(stream));
+        client.send(ClientPacket::TcpClose { id: 1001, socket: *open.unwrap().1 }).await;
+        within(async { while client.next().await != Received::Control(RelayPacket::Ok { id: 1001 }) {} }).await;
+    }
+
+    /// The bytes of DATA frames on `stream` until there are `bytes` of them, noting the streams reset meanwhile.
+    async fn data_noting_resets<S: AsyncRead + AsyncWrite + Unpin>(
+        client: &mut Client<S>,
+        stream: u32,
+        bytes: usize,
+        resets: &mut Vec<u32>,
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        while data.len() < bytes {
+            match client.next().await {
+                Received::Frame(kind::DATA, id, payload) if id == stream => data.extend(payload),
+                Received::Frame(kind::RESET, id, _) => resets.push(id),
+                other => panic!("expected DATA on stream {stream}, got {other:?}"),
+            }
+        }
+        data
+    }
+
+    // 99 sockets upload at once to destinations that read, each keeping its whole window in flight, until together they
+    // sent the session's pool several times over: the relay resets none of them and credits every byte it took.
+    #[tokio::test]
+    async fn an_honest_session_uploading_on_99_sockets_past_its_pool_is_never_reset() {
+        const SOCKETS: usize = 99;
+        const FRAME: usize = 16 * 1024;
+        let each = (3 * ws::SESSION_INBOUND_BYTES / SOCKETS).next_multiple_of(FRAME);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink = listener.local_addr().unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let counting = received.clone();
+        let _sink = tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let counting = counting.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 64 * 1024];
+                    while let Ok(n @ 1..) = peer.read(&mut buf).await {
+                        counting.fetch_add(n, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+
+        let (mut windows, _) = tcp_connect_all(&mut client, 1..1 + SOCKETS as u32, sink).await;
+        assert!(windows.values().all(|window| *window == STREAM_WINDOW as u64));
+        let mut unsent: HashMap<u32, usize> = windows.keys().map(|stream| (*stream, each)).collect();
+        let (mut sent, mut credited) = (0, 0);
+        while sent < SOCKETS * each || credited < sent {
+            for (stream, left) in windows.iter_mut() {
+                let unsent = unsent.get_mut(stream).unwrap();
+                while *left >= FRAME as u64 && *unsent > 0 {
+                    client.frame(kind::DATA, *stream, &[7; FRAME]).await;
+                    (*left, *unsent, sent) = (*left - FRAME as u64, *unsent - FRAME, sent + FRAME);
+                }
+            }
+            match within(client.raw()).await {
+                (kind::CREDIT, stream, amount) => {
+                    let amount = credit(&amount);
+                    let whole_chunks = amount.is_multiple_of(FRAME as u64);
+                    assert!(whole_chunks && amount <= STREAM_WINDOW as u64, "a CREDIT of {amount}");
+                    *windows.get_mut(&stream).unwrap() += amount;
+                    credited += amount as usize;
+                }
+                (kind::RESET, stream, _) => panic!("the relay reset stream {stream} of an honest upload"),
+                other => panic!("expected a CREDIT, got {other:?}"),
+            }
+        }
+        assert_eq!(credited, sent);
+        assert!(windows.values().all(|window| *window == STREAM_WINDOW as u64));
+        within(async {
+            while received.load(Ordering::Relaxed) < SOCKETS * each {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
