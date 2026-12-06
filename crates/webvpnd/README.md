@@ -31,6 +31,7 @@ level (`info` by default).
 | `WEBVPN_MAX_SOCKETS_PER_SESSION` | `4096` | Sockets one session may hold at once. |
 | `WEBVPN_MAX_SESSIONS` | `1024` | Sessions the relay holds at once. |
 | `WEBVPN_MAX_SOCKETS` | `65536` | Sockets the relay holds at once, across sessions. The program raises its open-files limit, and warns when the limit stays under this. |
+| `WEBVPN_MAX_HELD_UPLOAD_BYTES` | `1073741824` | The most client upload, in bytes, the relay keeps unread across all sessions: what clients sent that the relay has not passed on yet, as a socket whose destination stopped reading leaves it. Past it, a session that holds more than its share, this divided by the sessions holding any, resets the sockets backlogged the longest until it is at or under its share. It cannot be turned off, only set high. The process takes more memory than this counts, so leave room. |
 | `WEBVPN_ALLOW_PRIVATE_TARGETS` | `false` | Lets clients reach private, local and reserved addresses. For a relay on a network you trust. |
 | `WEBVPN_MIN_BIND_PORT` | `1024` | The lowest port a client may bind. Port 0, any free port, always passes. |
 | `WEBVPN_CREDENTIALS` | none | When it holds one or more credentials, a client must present one of them before it opens a socket. Unset, empty or only white space, the relay is open to every client. |

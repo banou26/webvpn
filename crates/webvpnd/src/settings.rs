@@ -88,6 +88,7 @@ impl Settings {
             // names of the host's network
             dns: vars.get("WEBVPN_DNS_UPSTREAM")?.filter(|url| !url.trim().is_empty()).map(Dns::Https),
             max_sockets_per_session: vars.or("WEBVPN_MAX_SOCKETS_PER_SESSION", defaults.max_sockets_per_session)?,
+            max_held_upload_bytes: vars.or("WEBVPN_MAX_HELD_UPLOAD_BYTES", defaults.max_held_upload_bytes)?,
             own_addresses: vars.list("WEBVPN_OWN_ADDRESSES")?,
             #[cfg(target_os = "linux")]
             max_tunnel_packets_per_second: vars.tunnel_packets(defaults.max_tunnel_packets_per_second)?,
@@ -337,6 +338,7 @@ mod tests {
         assert_eq!(settings.config.listen, config.listen);
         assert_eq!(settings.config.dns, None);
         assert_eq!(settings.config.max_sockets_per_session, config.max_sockets_per_session);
+        assert_eq!(settings.config.max_held_upload_bytes, 1 << 30);
         assert!(settings.config.own_addresses.is_empty());
         assert!(!settings.watch_own_ipv6);
         let basic = Basic::default();
@@ -368,6 +370,7 @@ mod tests {
             ("WEBVPN_LISTEN", "false"),
             ("WEBVPN_DNS_UPSTREAM", "https://dns.example/dns-query"),
             ("WEBVPN_MAX_SOCKETS_PER_SESSION", "12"),
+            ("WEBVPN_MAX_HELD_UPLOAD_BYTES", "4294967296"),
             ("WEBVPN_MAX_SESSIONS", "3"),
             ("WEBVPN_MAX_SOCKETS", "30"),
             ("WEBVPN_ALLOW_PRIVATE_TARGETS", "true"),
@@ -387,6 +390,7 @@ mod tests {
         assert!(!settings.config.listen);
         assert_eq!(settings.config.dns, Some(Dns::Https("https://dns.example/dns-query".into())));
         assert_eq!(settings.config.max_sockets_per_session, 12);
+        assert_eq!(settings.config.max_held_upload_bytes, 4 << 30);
         assert_eq!((settings.policy.max_sessions, settings.policy.max_sockets), (3, 30));
         assert!(settings.policy.allow_private_targets);
         assert_eq!(settings.policy.min_bind_port, 2000);
@@ -407,6 +411,7 @@ mod tests {
             ("WEBVPN_WATCH_OWN_IPV6", "yes"),
             ("WEBVPN_LISTEN", "1"),
             ("WEBVPN_MAX_SOCKETS_PER_SESSION", "many"),
+            ("WEBVPN_MAX_HELD_UPLOAD_BYTES", "1GiB"),
             ("WEBVPN_MAX_SESSIONS", "1.5"),
             ("WEBVPN_MAX_SOCKETS", ""),
             ("WEBVPN_ALLOW_PRIVATE_TARGETS", "TRUE"),
