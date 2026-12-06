@@ -139,6 +139,10 @@ pub trait Transport: Send + Sync + 'static {
     /// whose clients open no streams.
     fn accept_uni(&self) -> impl Future<Output = Result<Self::Recv>> + Send;
 
+    /// Called once, when the policy admitted the session and its hello exchange is done. A carrier that grants a client
+    /// little flow credit until then grants the rest here. The default does nothing.
+    fn admitted(&self) {}
+
     /// How the client's side ended the session, which the relay asks once the client's control stream, its datagrams
     /// or its connection ended, before it closes the session, and counts in the relay's metrics. The default, for a
     /// carrier that cannot tell, is [`Ended::Closed`].

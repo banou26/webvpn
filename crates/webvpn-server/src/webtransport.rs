@@ -44,12 +44,15 @@ use crate::transport::{Ended, NoRoom, SendHalf, Transport, STREAM_WAIT};
 /// The certificate is the caller's to load and renew: build the [`Identity`] (`Identity::load_pemfiles`, or
 /// `Identity::self_signed`, whose certificate a browser takes only by its hash and for 14 days at most), and reload the
 /// endpoint with a new config when the certificate changes. Open sessions keep theirs.
+///
+/// A connection may send 1 MiB in all before the relay read it, until the relay admitted its session: [`Relay::serve`]
+/// then grants it 64 MiB. So a connection served by anything else keeps the 1 MiB.
 pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identity) -> ServerConfig {
     let mut transport = QuicTransportConfig::default();
     transport
         .congestion_controller_factory(Arc::new(BbrConfig::default()))
         .stream_receive_window(quinn::VarInt::from_u32(STREAM_WINDOW))
-        .receive_window(quinn::VarInt::from_u32(CONNECTION_WINDOW))
+        .receive_window(quinn::VarInt::from_u32(PRE_ADMISSION_WINDOW))
         .send_window(u64::from(CONNECTION_WINDOW))
         .max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024))
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(1024))
@@ -77,6 +80,11 @@ const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 /// so the session's other uploads keep their speed with 14 such sockets and stop with 15, as they did with windows of
 /// 16 and 256 MiB (Chromium 156, measured 2026-12-06).
 const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
+
+/// How much a client may send across its connection before the relay read it, until its session is admitted: what the
+/// endpoint grants at the handshake. Setup takes a few frames of at most 4 KiB each. quinn never takes back credit it
+/// granted, so the endpoint grants this and an admitted session's connection grows to [`CONNECTION_WINDOW`].
+const PRE_ADMISSION_WINDOW: u32 = 1024 * 1024;
 
 /// The receive buffer the relay asks for its WebTransport socket. The packets of every session's client wait there
 /// until the endpoint reads them, and with IP tunnels they come in bursts, since a page's stack acknowledges each chunk
@@ -272,6 +280,12 @@ impl Transport for WtTransport {
 
     async fn accept_uni(&self) -> Result<RecvStream> {
         Ok(self.connection.accept_uni().await?)
+    }
+
+    /// Grows the connection's receive window from what the endpoint granted at the handshake to the window of an
+    /// admitted session. quinn sends the new credit at once.
+    fn admitted(&self) {
+        self.connection.quic_connection().set_receive_window(quinn::VarInt::from_u32(CONNECTION_WINDOW));
     }
 
     /// Reads the QUIC connection's close. A close with no error, as a browser's close of its session, is
@@ -969,7 +983,7 @@ mod tests {
             "max_concurrent_uni_streams: 1024,",
             "max_idle_timeout: Some(30000),",
             "stream_receive_window: 4194304,",
-            " receive_window: 67108864,",
+            " receive_window: 1048576,",
             "send_window: 67108864,",
             "initial_mtu: 1200,",
             "upper_bound: 1452,",
@@ -1607,5 +1621,89 @@ mod tests {
         let all = first + rest.iter().sum::<usize>();
         let window = connection - PUMP_READ..=connection + SOCKETS * PUMP_READ;
         assert!(window.contains(&all), "{SOCKETS} streams took {all} bytes: {first} then {rest:?}");
+    }
+
+    /// Opens four bidirectional streams of the WebTransport session on stream 0 on `connection`, as a client does, and
+    /// writes on them until nothing more is taken: what they took in all.
+    async fn sent_on_own_streams(connection: &quinn::Connection) -> usize {
+        // WEBTRANSPORT_STREAM (0x41) and the session's id
+        let header = [0x40, 0x41, 0];
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            let (mut send, _recv) = within(connection.open_bi()).await.unwrap();
+            within(send.write_all(&header)).await.unwrap();
+            streams.push(send);
+        }
+        let writes: Vec<_> = streams
+            .into_iter()
+            .map(|mut send| {
+                tokio::spawn(async move {
+                    let (chunk, mut wrote) = (vec![0; 64 * 1024], 0);
+                    while let Ok(Ok(n)) = timeout(Duration::from_millis(500), send.write(&chunk)).await {
+                        wrote += n;
+                    }
+                    (send, wrote)
+                })
+            })
+            .collect();
+        let mut all = 4 * header.len();
+        for write in writes {
+            all += timeout(Duration::from_secs(60), write).await.expect("the writes were held in time").unwrap().1;
+        }
+        all
+    }
+
+    // Before its admission a client cannot make the relay hold more than the window the endpoint grants: neither a
+    // client still in its HTTP/3 setup, nor one that has its session and holds back its hello.
+    #[tokio::test]
+    async fn a_connection_whose_session_is_not_admitted_yet_sends_no_more_than_the_pre_admission_window() {
+        let served = served(local(), Config::default());
+        let client = quinn::Endpoint::client(loopback()).unwrap();
+        let mut quic_config = client_config(&served.hash).quic_config().clone();
+        quic_config.transport_config(Arc::new(greedy()));
+        let connecting = client.connect_with(quic_config, served.address, "localhost").unwrap();
+        let in_setup = within(connecting).await.unwrap();
+        let sent = sent_on_own_streams(&in_setup).await;
+        assert!(sent <= PRE_ADMISSION_WINDOW as usize, "a client in its setup sent {sent} bytes");
+
+        let silent = raw(served.address, &served.hash, greedy()).await;
+        assert_eq!(silent.connect.id().index(), 0);
+        let (send, recv) = silent.accept().await;
+        let mut control = Control { send, recv, buf: Vec::new() };
+        assert!(matches!(control.next().await, RelayPacket::Hello(_)));
+        let sent = sent_on_own_streams(&silent.connection).await;
+        assert!(sent <= PRE_ADMISSION_WINDOW as usize, "a client that holds its hello back sent {sent} bytes");
+        assert_eq!(served.relay.sessions(), 1);
+    }
+
+    // The new credit goes out at once, so a client that uploads right after its hello has the whole window within a
+    // round trip, here 200 ms, before any of what it sent reached the relay.
+    #[tokio::test]
+    async fn an_admitted_session_has_the_whole_connection_window_at_once() {
+        const SOCKETS: u32 = 15;
+        let destination = holds_connections().await;
+        let served = served(HoldingUploads, Config::default());
+        let (through, _cut) = path(served.address, Duration::from_millis(100)).await;
+        let (client, mut control) = open_at(&served, through, greedy()).await;
+        for id in 0..SOCKETS {
+            control.send(ClientPacket::TcpConnect { id, remote: destination }).await;
+        }
+        let mut streams = Vec::new();
+        for _ in 0..SOCKETS {
+            assert!(matches!(control.next().await, RelayPacket::Socket { .. }));
+            let (send, mut recv) = within(client.accept_bi()).await.unwrap();
+            within(recv.read_exact(&mut [0; 4])).await.unwrap();
+            streams.push(send);
+        }
+
+        let started = Instant::now();
+        let chunk = vec![0; 64 * 1024];
+        for send in &mut streams {
+            for _ in 0..STREAM_WINDOW as usize / chunk.len() {
+                within(send.write_all(&chunk)).await.unwrap();
+            }
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(200), "{SOCKETS} stream windows took {took:?} to send");
     }
 }

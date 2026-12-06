@@ -160,6 +160,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
         return closing.close(&*transport, control.as_mut().map(|(send, _)| send)).await;
     }
     let (send, mut reader) = control.expect("a greeting holds the control stream");
+    transport.admitted();
     relay.metrics.count(Counter::Sessions);
     if udp_carrier == UdpCarrier::UniStreamRequired {
         relay.metrics.count(Counter::WsSessions);
