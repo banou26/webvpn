@@ -88,10 +88,13 @@ pub struct Config {
     /// mux, what counts is what the session's pool, control stream and datagrams not read yet hold. Over both, the UDP
     /// packets a session holds queued count too.
     ///
-    /// While a raise waits or the sessions count more than this, a WebSocket session that counts more than its share,
-    /// this divided by the sessions that count anything or wait for a raise, resets the stream that holds the most
-    /// until it is at or under that share. A session at or under its share loses nothing, and no session is refused for
-    /// it.
+    /// While a raise waits or the sessions count more than this, a session that counts more than its share, this
+    /// divided by the sessions that count anything or wait for a raise, resets sockets: over WebTransport the ones
+    /// backlogged the longest, one for each stream window it is over, and its window is lowered toward its share; over
+    /// the WebSocket mux the stream that holds the most, until the session is at or under its share. A WebTransport
+    /// session still over its share 3 seconds later, whose client did not send what its lowered window still owes, is
+    /// closed with `SESSION_LIMIT`. A session that waits is granted what fits of its own share. A session at or under
+    /// its share loses nothing, and no session is refused for it.
     ///
     /// Each WebTransport session that uploads takes about 3 MiB of it, so a budget of 3 MiB for each session that
     /// uploads at once lets them all keep their speed. With a very small budget, a WebTransport session keeps little
