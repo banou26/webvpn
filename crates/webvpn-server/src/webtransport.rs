@@ -57,7 +57,7 @@ pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identit
         .max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024))
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(1024))
         .datagram_send_buffer_size(8 * 1024 * 1024)
-        .datagram_receive_buffer_size(Some(8 * 1024 * 1024))
+        .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER))
         // quinn's MTU is the UDP payload, so an initial MTU of 1500 loses every full-size packet on ordinary paths
         // (measured: Firefox sessions that hung now and then). From quinn's floor, path MTU discovery probes up to its
         // default of 1452, exactly 1500 bytes on IPv6.
@@ -85,6 +85,12 @@ const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 /// endpoint grants at the handshake. Setup takes a few frames of at most 4 KiB each. quinn never takes back credit it
 /// granted, so the endpoint grants this and an admitted session's connection grows to [`CONNECTION_WINDOW`].
 const PRE_ADMISSION_WINDOW: u32 = 1024 * 1024;
+
+/// The datagrams of one connection that quinn holds until its session reads them, past which it drops the oldest. A
+/// session reads them as they come, so they wait here while it is late and while the connection is still in setup.
+/// Bursts of 5000 and 20000 datagrams a second from a page lost none here at 60 and 200 ms (Chromium 156, measured
+/// 2026-12-06), and at 8 KiB they lost a third and a half.
+const DATAGRAM_RECEIVE_BUFFER: usize = 1024 * 1024;
 
 /// The receive buffer the relay asks for its WebTransport socket. The packets of every session's client wait there
 /// until the endpoint reads them, and with IP tunnels they come in bursts, since a page's stack acknowledges each chunk
@@ -997,7 +1003,7 @@ mod tests {
             "initial_mtu: 1200,",
             "upper_bound: 1452,",
             "keep_alive_interval: Some(5s),",
-            "datagram_receive_buffer_size: Some(8388608),",
+            "datagram_receive_buffer_size: Some(1048576),",
             "datagram_send_buffer_size: 8388608,",
         ] {
             assert!(transport.contains(expected), "{expected:?} is not in {transport}");
