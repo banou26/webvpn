@@ -1,5 +1,6 @@
 //! A TCP socket: the connection the relay holds for a client, and the two pumps between it and the socket's stream.
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -199,22 +200,24 @@ where
         }
     };
     let (mut peer_read, mut peer_write) = connection.into_split();
-    // what the client is owed and has not been told yet, also when a reset cuts a wait short
-    let mut owed = Some(match origin {
+    // What the client is owed and has not been told yet, in order, and the id of the client's TcpClose or TcpReset
+    // until its Ok is owed: both stay here, where a reset that cuts a wait short cannot drop them.
+    let mut owed = VecDeque::from([match origin {
         Origin::Connect(id) => RelayPacket::Socket { id, socket, local, remote: Some(peer) },
         Origin::Listener(listener) => RelayPacket::Accepted { listener, socket, local, remote: peer },
-    });
+    }]);
+    let mut close = None;
     let moved = tokio::select! {
         moved = move_bytes(session, (socket, origin), &mut requests, (&mut peer_read, &mut peer_write), &options,
-            (&mut download, &mut upload), &mut owed) => Some(moved),
+            (&mut download, &mut upload), (&mut owed, &mut close)) => Some(moved),
         () = shed.cancelled() => None,
     };
-    let (close, abort) = moved.unwrap_or((None, true));
+    let (closed, abort) = moved.unwrap_or((false, true));
     // Set only when the client asked for this close. The reset comes after the drain, since Firefox 151 stopped sending
     // a stream's upload once its download was reset (an app's end() then destroy() delivered 64 KiB of 4 MiB, measured
     // 2026-11-10), and before the client's stream drops, whose STOP_SENDING must not come first (see
     // SendHalf::abandon).
-    if close.is_some() {
+    if closed {
         download.abandon();
     } else if moved.is_none() {
         download.fail();
@@ -234,17 +237,18 @@ where
     if moved.is_none() {
         session.release(socket);
         // an inbound connection reset before its announcement is never announced
-        if !matches!(owed, Some(RelayPacket::Accepted { .. })) {
-            session.tell(&mut owed).await;
-        }
+        owed.retain(|packet| !matches!(packet, RelayPacket::Accepted { .. }));
+        owed.extend(close.map(|id| RelayPacket::Ok { id }));
+        session.tell(&mut owed).await;
         session.answer_left(&mut requests).await;
     }
     Ok(())
 }
 
 /// The part of [`run`] that a reset of the session's cuts short: the announcement, the bytes both ways, and the
-/// replies and the drain after them. Returns the id of the client's `TcpClose` or `TcpReset`, and whether the peer
-/// is to be reset.
+/// replies and the drain after them. What the client is owed goes through `owed`, and the id of its `TcpClose` or
+/// `TcpReset` through `close` until its `Ok` is put in `owed`, so that `run` tells whatever a cut left. Returns
+/// whether the client asked for this close, and whether the peer is to be reset.
 async fn move_bytes<T, S, W, R>(
     session: &SessionHandle<T, S>,
     (socket, origin): (u32, Origin),
@@ -252,8 +256,8 @@ async fn move_bytes<T, S, W, R>(
     (peer_read, peer_write): (&mut OwnedReadHalf, &mut OwnedWriteHalf),
     options: &Socket,
     (download, upload): (&mut W, &mut Watched<R>),
-    owed: &mut Option<RelayPacket>,
-) -> (Option<u32>, bool)
+    (owed, close): (&mut VecDeque<RelayPacket>, &mut Option<u32>),
+) -> (bool, bool)
 where
     T: Transport,
     S: Session,
@@ -354,9 +358,6 @@ where
     let (mut down_ended, mut up_ended, mut requests_closed) = (false, false, false);
     // An answer goes out through a place reserved in its own arm, so a client that stalls its own control stream
     // cannot hold this socket's pumps.
-    let mut pending: Option<RelayPacket> = None;
-    // the id of the client's TcpClose or TcpReset
-    let mut close: Option<u32> = None;
     let (mut drain, mut abort, mut download_failed) = (false, false, false);
     // the client's stream once the upload ended
     let mut finished_upload = None;
@@ -366,20 +367,20 @@ where
     let (mut discarding, mut dropped) = (false, 0);
     while !(down_ended && up_ended) {
         tokio::select! {
-            request = requests.recv(), if !requests_closed && pending.is_none() => match request {
+            request = requests.recv(), if !requests_closed && owed.is_empty() => match request {
                 Some(ClientPacket::TcpClose { id, .. }) => {
-                    close = Some(id);
+                    *close = Some(id);
                     drain = true;
                     break;
                 }
                 Some(ClientPacket::TcpReset { id, .. }) => {
-                    close = Some(id);
+                    *close = Some(id);
                     abort = true;
                     metrics.count(Counter::TcpResets);
                     break;
                 }
                 Some(ClientPacket::TcpSetOption { id, option, .. }) => {
-                    pending = Some(match apply(options, option) {
+                    owed.push_back(match apply(options, option) {
                         Ok(()) => RelayPacket::Ok { id },
                         Err(refusal) => error(id, refusal),
                     });
@@ -388,10 +389,10 @@ where
                 Some(_) => {}
                 None => requests_closed = true,
             },
-            permit = session.replies.reserve(), if pending.is_some() => match permit {
-                Ok(permit) => permit.send(pending.take().expect("an answer is pending")),
+            permit = session.replies.reserve(), if !owed.is_empty() => match permit {
+                Ok(permit) => permit.send(owed.pop_front().expect("an answer is owed")),
                 Err(_) => {
-                    pending = None;
+                    owed.clear();
                     requests_closed = true;
                 }
             },
@@ -416,7 +417,6 @@ where
     }
 
     drop(down);
-    *owed = pending;
     session.tell(owed).await;
     if download_failed && close.is_none() && !requests_closed {
         let client_close = async {
@@ -425,14 +425,14 @@ where
                     ClientPacket::TcpClose { id, .. } | ClientPacket::TcpReset { id, .. } => return Some(id),
                     // the socket moves no more bytes, so it is answered as one that is gone
                     other => {
-                        *owed = answer_as_gone(other);
+                        owed.extend(answer_as_gone(other));
                         session.tell(owed).await;
                     }
                 }
             }
             None
         };
-        close = timeout(PEER_RESET_CLOSE_LIMIT, client_close).await.unwrap_or(None);
+        *close = timeout(PEER_RESET_CLOSE_LIMIT, client_close).await.unwrap_or(None);
     }
     // Answered ahead of any drain, so the client's close does not wait on it. A socket that drains keeps its place
     // until its task ends, at most DRAIN_LIMIT later, so that the ceilings still bound the connections the relay holds.
@@ -440,12 +440,13 @@ where
     if !drains {
         session.release(socket);
     }
-    *owed = close.map(|id| RelayPacket::Ok { id });
+    let closed = close.is_some();
+    owed.extend(close.take().map(|id| RelayPacket::Ok { id }));
     session.tell(owed).await;
     // as `SessionHandle::answer_left` does
     requests.close();
     while let Ok(request) = requests.try_recv() {
-        *owed = answer_as_gone(request);
+        owed.extend(answer_as_gone(request));
         session.tell(owed).await;
     }
     if drains {
@@ -455,7 +456,7 @@ where
             abort = true;
         }
     }
-    (close, abort)
+    (closed, abort)
 }
 
 /// Reads the client's stream and drops what it reads, until its end, an error, or [`PEER_RESET_DISCARD_BYTES`] in
@@ -1319,9 +1320,19 @@ pub(crate) mod tests {
 
     // A client that reads nothing on its control stream holds the socket's task in its replies, where the reset still
     // reaches it: the client's stream is reset as the peer's and let go, and the peer is reset, before the replies.
+    // Whatever the client was owed is told after the reset, in order: the announcement, the answer to a TcpSetOption,
+    // the Ok of a TcpClose, also one queued behind such an answer.
     #[tokio::test]
     async fn a_socket_the_session_resets_while_a_reply_waits_on_the_client_lets_its_upload_go_at_once() {
-        for waits in ["announcement", "close"] {
+        let set = ClientPacket::TcpSetOption { id: 5, socket: 7, option: TcpOption::NoDelay(true) };
+        let close = ClientPacket::TcpClose { id: 9, socket: 7 };
+        let (set_ok, close_ok) = (RelayPacket::Ok { id: 5 }, RelayPacket::Ok { id: 9 });
+        for (waits, asked, answers) in [
+            ("announcement", vec![], vec![]),
+            ("close", vec![close.clone()], vec![close_ok.clone()]),
+            ("option", vec![set.clone()], vec![set_ok.clone()]),
+            ("option, then close", vec![set.clone(), close.clone()], vec![set_ok.clone(), close_ok.clone()]),
+        ] {
             let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
             let (requests, queue) = mpsc::channel(10);
             let (mut upload, relay_upload) = duplex(64 * 1024);
@@ -1329,21 +1340,36 @@ pub(crate) mod tests {
             let events = Events::default();
             let streams = (Download(relay_download, events.clone()), Upload(relay_upload, events.clone()));
             let fill = |session: &SessionHandle<Distant, Probe>| {
-                while session.replies.try_send(RelayPacket::Draining).is_ok() {}
+                let mut filled = 0;
+                while session.replies.try_send(RelayPacket::Draining).is_ok() {
+                    filled += 1;
+                }
+                filled
             };
+            let mut filled = 0;
             if waits == "announcement" {
-                fill(&session);
+                filled = fill(&session);
             }
             let (connection, peer) = pair(false).await;
             let held = session.clone();
             let task = tokio::spawn(async move { run(&held, 7, Origin::Connect(1), queue, connection, streams).await });
-            if waits == "close" {
+            if waits != "announcement" {
                 assert!(matches!(within(replies.recv()).await, Some(RelayPacket::Socket { id: 1, .. })));
                 upload.write_all(&[1; 1024]).await.unwrap();
-                fill(&session);
-                requests.send(ClientPacket::TcpClose { id: 9, socket: 7 }).await.unwrap();
+                filled = fill(&session);
+                for request in &asked {
+                    requests.send(request.clone()).await.unwrap();
+                }
             }
-            sleep(Duration::from_millis(100)).await;
+            // the socket's task follows its stream and took the first request, and a close behind an answer waits for
+            // it in the queue
+            let taken = requests.max_capacity() - usize::from(asked.len() == 2);
+            within(async {
+                while session.uploads.watching() == 0 || requests.capacity() < taken {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
             assert!(events.lock().unwrap().is_empty(), "{waits}: the socket ended before its reset");
 
             session.uploads.shed_all();
@@ -1355,14 +1381,18 @@ pub(crate) mod tests {
             assert!(!task.is_finished(), "{waits}: the owed reply was dropped");
 
             // what was owed comes behind what filled the queue
+            let owed = usize::max(asked.len(), 1);
             let mut told = Vec::new();
-            for _ in 0..session.replies.max_capacity() + 1 {
-                told.push(within(replies.recv()).await.expect("a reply"));
+            for _ in 0..filled + owed {
+                match timeout(WAIT, replies.recv()).await {
+                    Ok(reply) => told.push(reply.expect("a reply")),
+                    Err(_) => panic!("{waits}: past what filled the queue, the client was told {:?}", &told[filled..]),
+                }
             }
             told.retain(|reply| *reply != RelayPacket::Draining);
             let owed = match waits {
                 "announcement" => matches!(told[..], [RelayPacket::Socket { id: 1, socket: 7, .. }]),
-                _ => told == [RelayPacket::Ok { id: 9 }],
+                _ => told == answers,
             };
             assert!(owed, "{waits}: the client was told {told:?}");
             ends(task, WAIT).await;

@@ -123,6 +123,11 @@ impl Uploads {
             mark.shed.cancel();
         }
     }
+
+    /// The streams whose reader the session follows now.
+    pub(crate) fn watching(&self) -> usize {
+        self.streams.lock().unwrap().iter().filter(|mark| mark.strong_count() > 0).count()
+    }
 }
 
 /// What one socket's reader tells the watch.

@@ -1,6 +1,6 @@
 //! One client's session: the hello exchange, the control stream, and the sockets the client holds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -440,13 +440,12 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
         let _ = self.replies.send(packet).await;
     }
 
-    /// Queues the frame `owed` holds, if any, which leaves it only once it is queued: a wait cut short, as when the
-    /// relay resets a socket whose task waits here, loses nothing.
-    pub(crate) async fn tell(&self, owed: &mut Option<RelayPacket>) {
-        if owed.is_some() {
-            if let Ok(permit) = self.replies.reserve().await {
-                permit.send(owed.take().expect("a frame is owed"));
-            }
+    /// Queues the frames `owed` holds, in order, each of which leaves it only once it is queued: a wait cut short, as
+    /// when the relay resets a socket whose task waits here, loses nothing.
+    pub(crate) async fn tell(&self, owed: &mut VecDeque<RelayPacket>) {
+        while !owed.is_empty() {
+            let Ok(permit) = self.replies.reserve().await else { return };
+            permit.send(owed.pop_front().expect("a frame is owed"));
         }
     }
 

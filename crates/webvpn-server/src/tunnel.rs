@@ -1,5 +1,6 @@
 //! An IP tunnel: the end a forwarder gave a client, and the pumps between it and the tunnel's stream.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
@@ -190,7 +191,7 @@ pub(crate) async fn open<T: Transport, S: Session>(
     session.relay.metrics.count(Counter::IpOpenGiven);
     // The session may reset the tunnel to hold less of the relay's budget while its answer waits on a client that
     // reads nothing on its control stream: its stream is then dropped before the client is told anything more.
-    let (shed, mut owed) = (streams.1.shed(), Some(opened));
+    let (shed, mut owed) = (streams.1.shed(), VecDeque::from([opened]));
     let shed_early = tokio::select! {
         () = session.tell(&mut owed) => false,
         () = shed.cancelled() => true,
