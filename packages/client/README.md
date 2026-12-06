@@ -33,8 +33,8 @@ while (true) {
 ```
 
 [Using it from an app](https://webvpn.dev/docs/using/) is the guide: listening ports, UDP sockets, name lookups,
-credentials, and how a session ends. `@webvpn/net` and `@webvpn/dgram` put Node's `net` and `dgram` modules on a
-session, for code written for Node.
+credentials, more than 99 sockets on one session (`sockets`), and how a session ends. `@webvpn/net` and
+`@webvpn/dgram` put Node's `net` and `dgram` modules on a session, for code written for Node.
 
 ## What it needs
 

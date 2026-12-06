@@ -42,9 +42,10 @@ Each package ships its JavaScript as an ES module, with its types. From an ES mo
 - `url` is the relay's WebTransport URL, and `webSocketUrl` its WebSocket URL. A [`webvpnd`](/docs/running-a-relay/#ports) relay on its default ports takes `https://<host>:4433` and `wss://<host>:8443`.
 - `transport` picks the carrier. `auto`, the default, takes WebTransport when the browser has it and `url` is given. It takes the WebSocket when either is missing, or when the WebTransport session does not open. When the WebTransport relay's version does not suit and the WebSocket fails too, `connect` rejects with that `VERSION_MISMATCH`, not with the WebSocket's failure. `webtransport` and `websocket` take that carrier only. `session.carrier` names the carrier the session uses.
 - `webTransportTimeoutMs` is how long WebTransport may take to be ready, 4000 by default.
+- `sockets` is the most sockets the page expects the session to hold at once, for a page that needs more than 99. See [Many sockets on one session](#many-sockets-on-one-session).
 - `agent` is the client's name in its hello, `@webvpn/client` by default.
 
-`connect` rejects with a `TypeError` when the options give no URL for the carrier it takes. Otherwise it rejects with the browser's own error, or with a `WebVpnError`. The `code` of a `WebVpnError` is one of the protocol's [error codes](/docs/protocol/#error-codes). When the relay closed the session in its setup, its `closeCode` says why, such as `SESSION_LIMIT` for a relay that holds as many sessions as it allows. `ErrorCode` and `CloseCode` name every code.
+`connect` rejects with a `RangeError` when `sockets` is not a whole number of at least 1, and with a `TypeError` when the options give no URL for the carrier it takes. Otherwise it rejects with the browser's own error, or with a `WebVpnError`. The `code` of a `WebVpnError` is one of the protocol's [error codes](/docs/protocol/#error-codes). When the relay closed the session in its setup, its `closeCode` says why, such as `SESSION_LIMIT` for a relay that holds as many sessions as it allows. `ErrorCode` and `CloseCode` name every code.
 
 ### A relay with a self-signed certificate
 
@@ -63,6 +64,25 @@ A relay may require a credential. Until the client presents one, the relay answe
 A relay may close, once the credential is given up, what the session could not open without it: a listener, a UDP socket or an IP tunnel. Each ends as when the relay closes it: its `closed` resolves with `{ by: 'relay', code: ErrorCode.AUTH_REQUIRED }`. `webvpnd` closes nothing. A relay built on the `webvpn-server` library closes only listeners and tunnels, and only those its rules keep from a session without a credential. They end after `clearAuth()` resolved. A connection the page already took from a listener's `connections` stays open; as at any end of a listener, the client closes those it had not handed out. A page that needs a listener or a tunnel again presents a credential and opens it again.
 
 `session.features` holds the bits of the relay's hello: `Feature.LISTEN`, `Feature.DNS`, `Feature.AUTH`, `Feature.AUTH_REQUIRED` and `Feature.IP`. A call that needs a feature the relay does not offer rejects with `UNSUPPORTED`, and the client sends nothing.
+
+### Many sockets on one session
+
+Over WebTransport, each socket takes a stream that the relay opens, and the control stream takes one more. A browser lets the relay open 100 such streams at once by default, so a session holds 99 sockets at once. Each socket that ends gives its stream back. The WebSocket has no such limit.
+
+The `sockets` option asks the browser for more. `connect` gives `new WebTransport()` the option `anticipatedConcurrentIncomingBidirectionalStreams` at `sockets + 1`, 65535 at most, and the session then holds as many sockets as the browser grants, less one for the control stream. Without `sockets`, `connect` gives no such option, and the browser keeps its default. The first line here tells whether the browser honours the option:
+
+```js
+const honoured = typeof WebTransport === 'function' && 'anticipatedConcurrentIncomingBidirectionalStreams' in WebTransport.prototype
+const session = await connect({ url, webSocketUrl, sockets: 500 })
+```
+
+- Chrome 158 and Firefox 161, and later versions, honour it. Both are stable since November 2026. Chrome grants up to 65535 streams, and Firefox up to 10000. A `sockets` of 99 or less changes nothing.
+- Earlier versions, Chrome 157 and Firefox 160 and before, ignore it and throw nothing, so the session keeps its 99 sockets. The check above is true exactly in the versions that honour it.
+- Nothing tells the page how many streams the browser granted.
+- It does not raise the browser's flow-control window. The connection's window stays as it was: 15 MiB in Chrome, with 6 MiB for each stream, and 24 MiB in Firefox, which raises it by itself under load. A page that reads slower than its sockets receive fills that window, and a new socket then cannot open until the page catches up. More sockets on one connection fill the same window sooner.
+- Raise the number with care, and try it in each browser the page supports. It was measured with up to 4095 idle sockets on one session, in Chrome and in Firefox.
+- The relay has a ceiling of its own: `webvpnd` holds at most [`WEBVPN_MAX_SOCKETS_PER_SESSION`](/docs/running-a-relay/#limits) sockets for one session, and a relay built on the library at most [`max_sockets_per_session`](/docs/embedding/#config), 4096 by default in both.
+- A `sockets` that is not a whole number of at least 1 makes `connect` reject with a `RangeError`, before anything goes to the network.
 
 ## Open a TCP connection
 
