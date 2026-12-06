@@ -402,8 +402,8 @@ impl Metrics {
         family(
             "webvpn_held_upload_bytes",
             "gauge",
-            "Client upload the relay holds unread, as the sum of its sessions' upper estimates, refreshed about once a \
-             second.",
+            "Client upload the relay holds unread, as the sum of its sessions' upper estimates, refreshed every 900 \
+             ms.",
             &[("", self.held_upload_bytes())],
         );
         family(

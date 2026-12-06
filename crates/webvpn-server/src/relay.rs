@@ -79,8 +79,8 @@ pub struct Config {
     /// relay has not passed on yet, as a socket whose destination stopped reading or whose upload the policy paces
     /// leaves it. 1 GiB by default. It cannot be turned off, only set high.
     ///
-    /// What counts is each session's upper estimate of what its carrier holds, refreshed about once a second: over
-    /// WebTransport a stream window for each stream whose reader did not wait for data during the last second, at most
+    /// What counts is each session's upper estimate of what its carrier holds, refreshed every 900 ms: over
+    /// WebTransport a stream window for each stream whose reader did not wait for data during the last 900 ms, at most
     /// the connection window, and over the WebSocket mux what the session's pool, control stream and datagrams not read
     /// yet hold; and over both, the UDP packets the session holds queued.
     ///

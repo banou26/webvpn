@@ -152,10 +152,10 @@ pub trait Transport: Send + Sync + 'static {
     fn admitted(&self) {}
 
     /// An upper estimate, in bytes, of the client's upload the carrier holds that the relay has not read, which the
-    /// relay counts toward [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) about once a
-    /// second. `backlogged` is the number of the session's streams whose reader did not wait for data during the last
-    /// second: a stream whose destination stopped reading, or whose upload the policy paces, has data waiting all the
-    /// time, and one whose client is the slow side has almost none. The default counts nothing, for a carrier that
+    /// relay counts toward [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) every 900 ms.
+    /// `backlogged` is the number of the session's streams whose reader did not wait for data during the last 900 ms:
+    /// a stream whose destination stopped reading, or whose upload the policy paces, has data waiting all the time, and
+    /// one whose client is the slow side has almost none. The default counts nothing, for a carrier that
     /// holds no upload of its own.
     fn held_upload(&self, backlogged: usize) -> u64 {
         let _ = backlogged;

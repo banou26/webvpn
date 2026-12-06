@@ -1807,10 +1807,10 @@ mod tests {
     }
 
     // A socket whose upload the policy paces far behind its client holds what its stream window lets the client send,
-    // and counts as much within two periods of its first paced chunk, while a socket whose client sends slower than the
+    // and counts as much within two seconds of its first paced chunk, while a socket whose client sends slower than the
     // pace counts nothing.
     #[tokio::test]
-    async fn a_paced_upload_counts_a_stream_window_within_two_periods_and_a_slower_client_s_upload_nothing() {
+    async fn a_paced_upload_counts_a_stream_window_within_two_seconds_and_a_slower_client_s_upload_nothing() {
         let first = Arc::new(OnceLock::new());
         let served = served(Pacing(first.clone()), Config::default());
         let held = || served.relay.metrics().held_upload_bytes();
@@ -1839,8 +1839,7 @@ mod tests {
         })
         .await;
         let took = paced.elapsed();
-        // the second period's end, plus what a busy machine delays a timer by
-        assert!(took <= 2 * PERIOD + Duration::from_millis(250), "the paced stream counted after {took:?}");
+        assert!(took <= Duration::from_secs(2), "the paced stream counted after {took:?}");
         assert_eq!(held(), window);
 
         let (slow, mut control) = served.open().await;

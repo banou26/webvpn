@@ -18,8 +18,11 @@ use crate::policy::Session;
 use crate::session::{SessionHandle, UdpCarrier, UDP_UPLOAD_QUEUED_BYTES_BUDGET};
 use crate::transport::Transport;
 
-/// How often a session refreshes its estimate.
-pub(crate) const PERIOD: Duration = Duration::from_secs(1);
+/// How often a session refreshes its estimate. A stream counts once its reader went a whole period without waiting
+/// for data, so at the second refresh after its last wait at the latest: two periods of 900 ms keep that within two
+/// seconds of the wait. With periods of 1 s, a paced stream counted 2.003 to 2.010 s after its first paced chunk, in
+/// 10 runs of the test that checks it (measured 2026-12-06).
+pub(crate) const PERIOD: Duration = Duration::from_millis(900);
 
 /// What a session's watch shares with the session.
 #[derive(Default)]
