@@ -127,9 +127,9 @@ pub enum Counter {
     StreamsGivenUpNoRoom,
     /// Socket streams the relay gave up because their first bytes were not written in time.
     StreamsGivenUpLate,
-    /// Sockets the relay reset because it held more unread client upload than
-    /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) and their session more than its share,
-    /// on every carrier but the WebSocket mux.
+    /// Sockets the relay reset because it was short of
+    /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) and their session counted more than its
+    /// share, on every carrier but the WebSocket mux.
     HeldUploadResets,
     /// Sockets reset for the same reason over the WebSocket mux.
     WsHeldUploadResets,
@@ -160,17 +160,22 @@ impl Counter {
 #[derive(Debug)]
 pub struct Metrics {
     counters: [AtomicU64; COUNTERS],
-    /// The sum of the sessions' estimates of the client upload they hold unread.
+    /// The sum of what the sessions count toward the relay's budget for held upload.
     held: AtomicU64,
-    /// The sessions whose estimate is above zero.
+    /// The sessions whose count is above zero.
     holding: AtomicU64,
+    /// The sessions whose window waits for room in the budget.
+    waiting: AtomicU64,
+    /// The sessions whose count is above zero or whose window waits for room, which share the budget.
+    sharing: AtomicU64,
 }
 
 // `Default` is derived for arrays of at most 32.
 impl Default for Metrics {
     fn default() -> Self {
         let counters = std::array::from_fn(|_| AtomicU64::new(0));
-        Self { counters, held: AtomicU64::new(0), holding: AtomicU64::new(0) }
+        let none = || AtomicU64::new(0);
+        Self { counters, held: none(), holding: none(), waiting: none(), sharing: none() }
     }
 }
 
@@ -190,29 +195,56 @@ impl Metrics {
         self.counters[counter as usize].load(Ordering::Relaxed)
     }
 
-    /// The client upload the relay's sessions hold unread, in bytes: the sum of their upper estimates, which
-    /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) bounds.
+    /// The client upload, in bytes, the relay's sessions count toward
+    /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes): for each WebTransport session the
+    /// window it was granted above the small one every session keeps, for each WebSocket session what it holds, and
+    /// for both the UDP packets it holds queued.
     pub fn held_upload_bytes(&self) -> u64 {
         self.held.load(Ordering::Relaxed)
     }
 
-    /// The sessions whose estimate of the client upload they hold unread is above zero.
+    /// The sessions whose count toward the budget is above zero.
     pub fn held_upload_sessions(&self) -> u64 {
         self.holding.load(Ordering::Relaxed)
     }
 
-    /// Moves one session's estimate from `before` to `now`.
-    pub(crate) fn hold(&self, before: u64, now: u64) {
-        match now.cmp(&before) {
-            std::cmp::Ordering::Greater => self.held.fetch_add(now - before, Ordering::Relaxed),
-            std::cmp::Ordering::Less => self.held.fetch_sub(before - now, Ordering::Relaxed),
-            std::cmp::Ordering::Equal => return,
-        };
-        match (before > 0, now > 0) {
-            (false, true) => self.holding.fetch_add(1, Ordering::Relaxed),
-            (true, false) => self.holding.fetch_sub(1, Ordering::Relaxed),
+    /// The sessions whose window waits for room in the budget.
+    pub(crate) fn held_upload_waiting(&self) -> u64 {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    /// The sessions that share the budget: those that count anything or wait for room in it.
+    pub(crate) fn held_upload_sharing(&self) -> u64 {
+        self.sharing.load(Ordering::Relaxed)
+    }
+
+    /// Moves one session's count from `before` to `now`, and whether its window waits for room in the budget. With a
+    /// `budget`, a rise happens only when the sum stays at or under it, and the answer says whether it happened.
+    pub(crate) fn hold(&self, (before, waited): (u64, bool), (now, waits): (u64, bool), budget: Option<u64>) -> bool {
+        if now > before {
+            let mut held = self.held.load(Ordering::Relaxed);
+            loop {
+                let sum = held.saturating_add(now - before);
+                if budget.is_some_and(|budget| sum > budget) {
+                    return false;
+                }
+                match self.held.compare_exchange_weak(held, sum, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => break,
+                    Err(was) => held = was,
+                }
+            }
+        } else {
+            self.held.fetch_sub(before - now, Ordering::Relaxed);
+        }
+        let step = |counter: &AtomicU64, was: bool, is: bool| match (was, is) {
+            (false, true) => counter.fetch_add(1, Ordering::Relaxed),
+            (true, false) => counter.fetch_sub(1, Ordering::Relaxed),
             _ => 0,
         };
+        step(&self.holding, before > 0, now > 0);
+        step(&self.waiting, waited, waits);
+        step(&self.sharing, before > 0 || waited, now > 0 || waits);
+        true
     }
 
     /// Every counter in the Prometheus text format, with `sessions` as the gauge of open sessions, `forwarder_full` as
@@ -402,21 +434,22 @@ impl Metrics {
         family(
             "webvpn_held_upload_bytes",
             "gauge",
-            "Client upload the relay holds unread, as the sum of its sessions' upper estimates, refreshed every 900 \
-             ms.",
+            "Client upload the relay may hold unread, as it counts it toward its budget: for each WebTransport session \
+             the window granted above the 1 MiB every session keeps, for each WebSocket session what it holds, and the \
+             UDP packets queued.",
             &[("", self.held_upload_bytes())],
         );
         family(
             "webvpn_held_upload_sessions",
             "gauge",
-            "Sessions whose estimate of the client upload they hold unread is above zero.",
+            "Sessions whose count toward the budget for held upload is above zero.",
             &[("", self.held_upload_sessions())],
         );
         family(
             "webvpn_held_upload_resets_total",
             "counter",
-            "Sockets reset since start because the relay held more unread client upload than its budget and their \
-             session more than its share, by carrier.",
+            "Sockets reset since start because the relay was short of its budget for held upload and their session \
+             counted more than its share, by carrier.",
             &[
                 (r#"{carrier="webtransport"}"#, get(HeldUploadResets)),
                 (r#"{carrier="websocket"}"#, get(WsHeldUploadResets)),

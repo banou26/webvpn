@@ -31,7 +31,7 @@ pub use wtransport;
 use crate::policy::Policy;
 use crate::relay::{Relay, CLOSE_WAIT};
 use crate::session::{Setup, UdpCarrier};
-use crate::transport::{Ended, NoRoom, SendHalf, Transport, STREAM_WAIT};
+use crate::transport::{Ended, NoRoom, SendHalf, Transport, UploadWindows, STREAM_WAIT};
 
 /// The endpoint settings the relay's sessions are tuned for, with `identity` as the endpoint's certificate.
 ///
@@ -45,14 +45,16 @@ use crate::transport::{Ended, NoRoom, SendHalf, Transport, STREAM_WAIT};
 /// `Identity::self_signed`, whose certificate a browser takes only by its hash and for 14 days at most), and reload the
 /// endpoint with a new config when the certificate changes. Open sessions keep theirs.
 ///
-/// A connection may send 1 MiB in all before the relay read it, until the relay admitted its session: [`Relay::serve`]
-/// then grants it 64 MiB. So a connection served by anything else keeps the 1 MiB.
+/// A connection may send 1 MiB in all before the relay read it, until [`Relay::serve`] finds that its session's
+/// uploads need more, and then up to 64 MiB as they need and the relay's budget allows
+/// ([`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes)). So a connection served by anything else
+/// keeps the 1 MiB.
 pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identity) -> ServerConfig {
     let mut transport = QuicTransportConfig::default();
     transport
         .congestion_controller_factory(Arc::new(BbrConfig::default()))
         .stream_receive_window(quinn::VarInt::from_u32(STREAM_WINDOW))
-        .receive_window(quinn::VarInt::from_u32(PRE_ADMISSION_WINDOW))
+        .receive_window(quinn::VarInt::from_u32(SMALL_WINDOW))
         .send_window(u64::from(CONNECTION_WINDOW))
         .max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024))
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(1024))
@@ -74,17 +76,18 @@ pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identit
 /// 559, 168 and 67 Mbit/s at 60, 200 and 500 ms.
 const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 
-/// How much a client may send across its connection before the relay read it, so the most the relay holds of one
+/// The most a client may send across its connection before the relay read it, so the most the relay holds of one
 /// session's upload, and the most it buffers of a download its client has not acknowledged. A socket whose destination
 /// stopped reading keeps a stream window of it, and quinn grants more only once an eighth of the window is free again,
 /// so the session's other uploads keep their speed with 14 such sockets and stop with 15, as they did with windows of
 /// 16 and 256 MiB (Chromium 156, measured 2026-12-06).
 const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 
-/// How much a client may send across its connection before the relay read it, until its session is admitted: what the
-/// endpoint grants at the handshake. Setup takes a few frames of at most 4 KiB each. quinn never takes back credit it
-/// granted, so the endpoint grants this and an admitted session's connection grows to [`CONNECTION_WINDOW`].
-const PRE_ADMISSION_WINDOW: u32 = 1024 * 1024;
+/// How much a client may send across its connection before the relay read it, until its session's uploads need more:
+/// what the endpoint grants at the handshake, and what a session keeps while it uploads little. Setup takes a few
+/// frames of at most 4 KiB each. quinn never takes back credit it granted, so the endpoint grants this and the relay
+/// grows a session's window as its uploads need, up to [`CONNECTION_WINDOW`].
+const SMALL_WINDOW: u32 = 1024 * 1024;
 
 /// The datagrams of one connection that quinn holds until its session reads them, past which it drops the oldest. A
 /// session reads them as they come, so they wait here while it is late and while the connection is still in setup.
@@ -297,16 +300,18 @@ impl Transport for WtTransport {
         Ok(())
     }
 
-    /// Grows the connection's receive window from what the endpoint granted at the handshake to the window of an
-    /// admitted session. quinn sends the new credit at once.
-    fn admitted(&self) {
-        self.connection.quic_connection().set_receive_window(quinn::VarInt::from_u32(CONNECTION_WINDOW));
+    /// 1 MiB, 4 MiB a stream and 64 MiB at most.
+    fn upload_windows(&self) -> Option<UploadWindows> {
+        let [small, stream, most] = [SMALL_WINDOW, STREAM_WINDOW, CONNECTION_WINDOW].map(u64::from);
+        Some(UploadWindows { small, stream, most })
     }
 
-    /// A stream window for each backlogged stream, and the connection window at most: what quinn lets the client send
-    /// past what the relay read. quinn tells neither what each stream holds nor what the connection does.
-    fn held_upload(&self, backlogged: usize) -> u64 {
-        (u64::from(STREAM_WINDOW) * backlogged as u64).min(u64::from(CONNECTION_WINDOW))
+    /// Sets the QUIC connection's receive window, as quinn's `set_receive_window`: a larger one goes out to the client
+    /// at once, and a smaller one is a debt that what the relay reads pays back before the client is granted more
+    /// (quinn-proto 0.11.19, connection/mod.rs:1459-1463 and streams/state.rs:939-951, 976-995).
+    fn set_upload_window(&self, bytes: u64) {
+        let bytes = quinn::VarInt::from_u64(bytes).unwrap_or(quinn::VarInt::MAX);
+        self.connection.quic_connection().set_receive_window(bytes);
     }
 
     /// Reads the QUIC connection's close. A close with no error, as a browser's close of its session, is
@@ -405,7 +410,7 @@ mod tests {
     use wtransport::ClientConfig;
 
     use super::*;
-    use crate::held::PERIOD;
+    use crate::held::{LOWER_AFTER, PERIOD};
     use crate::metrics::{Counter, Metrics};
     use crate::policy::{Basic, BasicSession, Direction, Proto, Refusal, Session, Slot, SocketKind};
     use crate::relay::{Config, STOPPING};
@@ -1600,16 +1605,25 @@ mod tests {
         transport
     }
 
-    /// Writes 64 KiB at a time on each stream, all at once, until none of its writes is taken for half a second, and
-    /// gives each stream back with what it took.
+    /// Writes 64 KiB at a time on each stream, all at once, until none of its writes is taken for three periods, past
+    /// the second one after which the relay grows a session's window for its backlogged streams, and gives each stream
+    /// back with what it took.
     async fn written_until_held(streams: Vec<SendStream>) -> Vec<(SendStream, usize)> {
+        written_until_quiet(streams, 3 * PERIOD).await
+    }
+
+    /// [`written_until_held`], until none of the writes is taken for `quiet`. Each stream lets the others write
+    /// between two of its writes, as a browser takes turns among its streams: a quinn client hands the connection's
+    /// credit to the first write that asks for it.
+    async fn written_until_quiet(streams: Vec<SendStream>, quiet: Duration) -> Vec<(SendStream, usize)> {
         let writes: Vec<_> = streams
             .into_iter()
             .map(|mut send| {
                 tokio::spawn(async move {
                     let (chunk, mut wrote) = (vec![0; 64 * 1024], 0);
-                    while let Ok(Ok(n)) = timeout(Duration::from_millis(500), send.write(&chunk)).await {
+                    while let Ok(Ok(n @ 1..)) = timeout(quiet, send.write(&chunk)).await {
                         wrote += n;
+                        tokio::task::yield_now().await;
                     }
                     (send, wrote)
                 })
@@ -1646,6 +1660,40 @@ mod tests {
         let all = first + rest.iter().sum::<usize>();
         let window = connection - PUMP_READ..=connection + SOCKETS * PUMP_READ;
         assert!(window.contains(&all), "{SOCKETS} streams took {all} bytes: {first} then {rest:?}");
+    }
+
+    /// Uploads `bytes` on one socket to a destination that reads, through `address`, as fast as the client may: how
+    /// long the destination took to read them all, from the first write.
+    async fn timed_upload(served: &Served<impl Policy>, address: SocketAddr, bytes: usize) -> Duration {
+        let (sink, read) = counts_connections().await;
+        let (client, mut control) = open_at(served, address, quinn::TransportConfig::default()).await;
+        let socket = tcp_connect(&mut control, 0, sink).await;
+        let (mut upload, _download) = socket_stream(&client, socket).await;
+        let started = Instant::now();
+        let _writing = AbortOnDropHandle::new(tokio::spawn(async move {
+            let _ = upload.write_all(&vec![7; bytes]).await;
+            std::future::pending::<()>().await;
+        }));
+        let all_read = async {
+            while read.load(Ordering::Relaxed) < bytes {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(Duration::from_secs(30), all_read).await.expect("the upload was read in time");
+        started.elapsed()
+    }
+
+    // An upload is granted a stream window once it moved a quarter of the small window. On a path of 200 ms that comes
+    // while its congestion window is still smaller than the small window, so it loses nothing to the small window: 16
+    // MiB took 2.72 to 2.73 s, as at a window of 64 MiB from the admission on (2.73 to 2.74 s), and 5.0 s on the small
+    // window alone (debug build on macOS, 3 runs each, measured 2026-12-07).
+    #[tokio::test]
+    async fn an_upload_that_starts_is_granted_a_stream_window_in_time_to_keep_its_speed() {
+        let served = served(local(), Config::default());
+        let (through, _cut) = path(served.address, Duration::from_millis(100)).await;
+        let took = timed_upload(&served, through, 16 << 20).await;
+        assert!(took < Duration::from_secs(4), "16 MiB took {took:?}");
+        assert_eq!(served.relay.metrics().held_upload_bytes(), u64::from(STREAM_WINDOW - SMALL_WINDOW));
     }
 
     /// Opens four bidirectional streams of the WebTransport session on stream 0 on `connection`, as a client does, and
@@ -1689,7 +1737,7 @@ mod tests {
         let connecting = client.connect_with(quic_config, served.address, "localhost").unwrap();
         let in_setup = within(connecting).await.unwrap();
         let sent = sent_on_own_streams(&in_setup).await;
-        assert!(sent <= PRE_ADMISSION_WINDOW as usize, "a client in its setup sent {sent} bytes");
+        assert!(sent <= SMALL_WINDOW as usize, "a client in its setup sent {sent} bytes");
 
         let silent = raw(served.address, &served.hash, greedy()).await;
         assert_eq!(silent.connect.id().index(), 0);
@@ -1697,39 +1745,83 @@ mod tests {
         let mut control = Control { send, recv, buf: Vec::new() };
         assert!(matches!(control.next().await, RelayPacket::Hello(_)));
         let sent = sent_on_own_streams(&silent.connection).await;
-        assert!(sent <= PRE_ADMISSION_WINDOW as usize, "a client that holds its hello back sent {sent} bytes");
+        assert!(sent <= SMALL_WINDOW as usize, "a client that holds its hello back sent {sent} bytes");
         assert_eq!(served.relay.sessions(), 1);
     }
 
-    // The new credit goes out at once, so a client that uploads right after its hello has the whole window within a
-    // round trip, here 200 ms, before any of what it sent reached the relay.
-    #[tokio::test]
-    async fn an_admitted_session_has_the_whole_connection_window_at_once() {
-        const SOCKETS: u32 = 15;
-        let destination = holds_connections().await;
-        let served = served(HoldingUploads, Config::default());
-        let (through, _cut) = path(served.address, Duration::from_millis(100)).await;
-        let (client, mut control) = open_at(&served, through, greedy()).await;
-        for id in 0..SOCKETS {
-            control.send(ClientPacket::TcpConnect { id, remote: destination }).await;
+    /// `Basic` reaching loopback, whose sessions let a socket's upload move only as far as the test lets it: each chunk
+    /// a socket read waits for as many bytes of the gate.
+    struct Gated(Arc<tokio::sync::Semaphore>);
+
+    struct Gate(BasicSession, Arc<tokio::sync::Semaphore>);
+
+    impl Policy for Gated {
+        type Session = Gate;
+
+        fn admit(&self, peer: IpAddr) -> Result<Gate, Refusal> {
+            local().admit(peer).map(|session| Gate(session, self.0.clone()))
         }
-        let mut streams = Vec::new();
-        for _ in 0..SOCKETS {
-            assert!(matches!(control.next().await, RelayPacket::Socket { .. }));
-            let (send, mut recv) = within(client.accept_bi()).await.unwrap();
-            within(recv.read_exact(&mut [0; 4])).await.unwrap();
-            streams.push(send);
+    }
+
+    impl Session for Gate {
+        type Permit = Slot;
+
+        fn open_socket(&self, kind: SocketKind) -> Result<Slot, Refusal> {
+            self.0.open_socket(kind)
         }
 
-        let started = Instant::now();
-        let chunk = vec![0; 64 * 1024];
-        for send in &mut streams {
-            for _ in 0..STREAM_WINDOW as usize / chunk.len() {
-                within(send.write_all(&chunk)).await.unwrap();
+        fn check_egress(&self, proto: Proto, target: SocketAddr) -> Result<(), Refusal> {
+            self.0.check_egress(proto, target)
+        }
+
+        fn check_bind(&self, proto: Proto, local: SocketAddr) -> Result<(), Refusal> {
+            self.0.check_bind(proto, local)
+        }
+
+        fn relayed(&self, direction: Direction, bytes: usize) -> impl Future<Output = ()> + Send {
+            let gate = (direction == Direction::Up).then(|| self.1.clone());
+            async move {
+                if let Some(gate) = gate {
+                    gate.acquire_many_owned(bytes as u32).await.unwrap().forget();
+                }
             }
         }
-        let took = started.elapsed();
-        assert!(took < Duration::from_millis(200), "{SOCKETS} stream windows took {took:?} to send");
+    }
+
+    /// Opens `sockets` sockets to `destination` on a session, and gives back their streams' sending sides.
+    async fn connected_streams(
+        connection: &Connection,
+        control: &mut Control<SendStream, RecvStream>,
+        sockets: u32,
+        destination: SocketAddr,
+    ) -> Vec<SendStream> {
+        let mut streams = Vec::new();
+        for id in 0..sockets {
+            let socket = tcp_connect(control, 1000 + id, destination).await;
+            streams.push(socket_stream(connection, socket).await.0);
+        }
+        streams
+    }
+
+    // Neither its admission nor time grows a session's window: until its uploads need more, its client may send no more
+    // than the small window past what the relay read, whatever it writes on. A policy that lets nothing move keeps the
+    // session from uploading, and from a backlog for a whole period while the client writes.
+    #[tokio::test]
+    async fn an_admitted_session_that_uploads_nothing_may_send_no_more_than_the_small_window() {
+        let served = served(Gated(Arc::new(tokio::sync::Semaphore::new(0))), Config::default());
+        let destination = holds_connections().await;
+        let (client, mut control) = open_with(&served, greedy()).await;
+        let streams = connected_streams(&client, &mut control, 2, destination).await;
+        tokio::time::sleep(3 * PERIOD).await;
+        assert_eq!(served.relay.metrics().held_upload_bytes(), 0);
+
+        // a quiet far shorter than a period, so that no stream counts as backlogged while the client writes
+        let written = written_until_quiet(streams, Duration::from_millis(100)).await;
+        let written: usize = written.iter().map(|(_, wrote)| wrote).sum();
+        // each socket's pump read one chunk, which the policy holds, and gave its credit back
+        let unread = written - served.relay.metrics().get(Counter::BytesUp) as usize;
+        let small = SMALL_WINDOW as usize;
+        assert!((small - PUMP_READ..=small).contains(&unread), "the client sent {unread} bytes past what was read");
     }
 
     // wtransport hands the relay one such stream at a time and leaves the next ones unread inside the windows. Here the
@@ -1806,10 +1898,10 @@ mod tests {
     }
 
     // A socket whose upload the policy paces far behind its client holds what its stream window lets the client send,
-    // and counts as much within two seconds of its first paced chunk, while a socket whose client sends slower than the
-    // pace counts nothing.
+    // so its session is granted a stream window for it within two periods of its first paced chunk, while a session
+    // whose client sends slower than the pace keeps its small window.
     #[tokio::test]
-    async fn a_paced_upload_counts_a_stream_window_within_two_seconds_and_a_slower_client_s_upload_nothing() {
+    async fn a_paced_upload_is_granted_a_window_within_two_periods_and_a_slower_client_s_upload_nothing() {
         let first = Arc::new(OnceLock::new());
         let served = served(Pacing(first.clone()), Config::default());
         let held = || served.relay.metrics().held_upload_bytes();
@@ -1830,16 +1922,10 @@ mod tests {
             }
         })
         .await;
-        let window = u64::from(STREAM_WINDOW);
-        within(async {
-            while held() < window {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
+        let granted = u64::from(2 * STREAM_WINDOW - SMALL_WINDOW);
+        until(|| held() == granted).await;
         let took = paced.elapsed();
-        assert!(took <= Duration::from_secs(2), "the paced stream counted after {took:?}");
-        assert_eq!(held(), window);
+        assert!(took <= 2 * PERIOD + LATE, "the paced stream was granted its window after {took:?}");
 
         let (slow, mut control) = served.open().await;
         let socket = tcp_connect(&mut control, 0, sink).await;
@@ -1851,7 +1937,7 @@ mod tests {
         }));
         let watched = Instant::now();
         while watched.elapsed() < 3 * PERIOD {
-            assert_eq!(held(), window, "what the sessions hold, {:?} into the slow upload", watched.elapsed());
+            assert_eq!(held(), granted, "what the sessions hold, {:?} into the slow upload", watched.elapsed());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -1891,24 +1977,22 @@ mod tests {
     }
 
     /// A session whose client opened `sockets` sockets to `destination`, each with the smallest send buffer, and wrote
-    /// on each until nothing more was taken: the connection, its control stream, and the sockets' downloads.
+    /// on each until nothing more was taken: the connection, its control stream, and what the client wrote in all.
     async fn backlogged(
         served: &Served<impl Policy>,
         sockets: u32,
         destination: SocketAddr,
-    ) -> (Connection, Control<SendStream, RecvStream>, Vec<RecvStream>) {
+    ) -> (Connection, Control<SendStream, RecvStream>, usize) {
         let (client, mut control) = open_with(served, greedy()).await;
-        let (mut uploads, mut downloads) = (Vec::new(), Vec::new());
+        let mut uploads = Vec::new();
         for id in 0..sockets {
             let socket = tcp_connect(&mut control, 2 * id, destination).await;
             let narrow = ClientPacket::TcpSetOption { id: 2 * id + 1, socket, option: TcpOption::SendBufferSize(1) };
             assert_eq!(control.ask(narrow).await, RelayPacket::Ok { id: 2 * id + 1 });
-            let (send, recv) = socket_stream(&client, socket).await;
-            uploads.push(send);
-            downloads.push(recv);
+            uploads.push(socket_stream(&client, socket).await.0);
         }
-        written_until_held(uploads).await;
-        (client, control, downloads)
+        let written = written_until_held(uploads).await.into_iter().map(|(_, wrote)| wrote).sum();
+        (client, control, written)
     }
 
     /// Resolves once `done` holds, and fails the test if it does not within `WAIT`.
@@ -1924,95 +2008,122 @@ mod tests {
     /// What a busy machine delays a period's timer by, at most, in these tests.
     const LATE: Duration = Duration::from_millis(250);
 
-    // Two sessions each hold two stream windows toward destinations that read nothing, over a budget of two windows,
-    // while a third uploads to a destination that reads. Within two periods of going over, each of the two resets its
-    // socket backlogged the longest, the oldest of the two, and the relay holds its budget, while the third session's
-    // upload goes through untouched.
-    #[tokio::test]
-    async fn sessions_over_their_share_of_the_budget_reset_their_longest_backlogged_sockets_and_others_go_on() {
-        let window = u64::from(STREAM_WINDOW);
-        let budget = 2 * window;
-        let served = served(local(), Config { max_held_upload_bytes: budget, ..Config::default() });
-        let held = || served.relay.metrics().held_upload_bytes();
-        let resets = || served.relay.metrics().get(Counter::HeldUploadResets);
-        let destination = holds_connections_narrowly().await;
-        let (sink, read) = counts_connections().await;
-        let (_first, _first_control, mut first) = backlogged(&served, 2, destination).await;
-        let (_second, _second_control, mut second) = backlogged(&served, 2, destination).await;
+    /// The window the relay grants a session for `backlogged` streams whose destination stopped reading.
+    fn window_for(backlogged: u64) -> u64 {
+        let stream = u64::from(STREAM_WINDOW);
+        ((backlogged + 1) * stream).max((8 * backlogged * stream).div_ceil(7)).min(u64::from(CONNECTION_WINDOW))
+    }
 
-        let (third, mut control) = served.open().await;
-        let socket = tcp_connect(&mut control, 0, sink).await;
-        let (mut upload, _download) = socket_stream(&third, socket).await;
-        let uploading = tokio::spawn(async move {
-            for _ in 0..16 {
-                upload.write_all(&[3; 64 * 1024]).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(100)).await;
+    // A session's window grows by a stream window for each backlogged stream, and keeps at least one more stream window
+    // and an eighth of itself free: another socket of the session may have a whole stream window in flight, and an
+    // upload to a destination that reads moves on, since quinn grants new credit once an eighth of the window came
+    // back.
+    #[tokio::test]
+    async fn with_backlogged_sockets_another_socket_of_the_session_has_a_whole_stream_window_and_moves_on() {
+        let small = u64::from(SMALL_WINDOW);
+        let stream = STREAM_WINDOW as usize;
+        for backlogged_sockets in [1, 8, 14] {
+            // a policy that holds every socket's upload past its first chunk, so that nothing the session holds goes on
+            let gated = served(Gated(Arc::new(tokio::sync::Semaphore::new(0))), Config::default());
+            let destination = holds_connections().await;
+            let (client, mut control) = open_with(&gated, greedy()).await;
+            let streams = connected_streams(&client, &mut control, backlogged_sockets, destination).await;
+            let _writers: Vec<_> = streams.into_iter().map(writer).collect();
+            let window = window_for(backlogged_sockets.into());
+            until(|| gated.relay.metrics().held_upload_bytes() == window - small).await;
+            until(|| written_open(&_writers).0 >= backlogged_sockets as usize * stream).await;
+            let stalled = connected_streams(&client, &mut control, 1, destination).await;
+            let (_, in_flight) = written_until_quiet(stalled, Duration::from_millis(100)).await.pop().unwrap();
+            assert!(in_flight >= stream, "{backlogged_sockets}: another socket sent {in_flight} bytes");
+
+            // backlogged toward destinations that read nothing, beside an upload to one that reads
+            let served = served(local(), Config::default());
+            let (sink, read) = counts_connections().await;
+            let narrow = holds_connections_narrowly().await;
+            let (client, mut control, written) = backlogged(&served, backlogged_sockets, narrow).await;
+            until(|| served.relay.metrics().held_upload_bytes() == window - small).await;
+            assert!(written >= backlogged_sockets as usize * stream, "{backlogged_sockets}: {written} bytes held");
+            let socket = tcp_connect(&mut control, 100, sink).await;
+            let (mut upload, _download) = socket_stream(&client, socket).await;
+            within(upload.write_all(&vec![1; 16 << 20])).await.unwrap();
+            until(|| read.load(Ordering::Relaxed) == 16 << 20).await;
+        }
+    }
+
+    /// One stream's writer, which writes 64 KiB at a time as fast as its client may, until the relay stops the stream,
+    /// and lets the others write between two of its writes, as [`written_until_quiet`] does.
+    struct Writer {
+        written: Arc<AtomicUsize>,
+        stopped: Arc<AtomicBool>,
+        _writing: AbortOnDropHandle<()>,
+    }
+
+    fn writer(mut send: SendStream) -> Writer {
+        let (written, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (counting, noting) = (written.clone(), stopped.clone());
+        let writing = tokio::spawn(async move {
+            let chunk = vec![0; 64 * 1024];
+            loop {
+                match timeout(Duration::from_millis(20), send.write(&chunk)).await {
+                    Ok(Ok(n @ 1..)) => {
+                        counting.fetch_add(n, Ordering::Relaxed);
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(_) => break,
+                    // a stream the relay stopped while the write waited for credit
+                    Err(_) if timeout(Duration::from_millis(1), send.stopped()).await.is_ok() => break,
+                    Err(_) => {}
+                }
             }
-            upload.finish().await.unwrap();
+            noting.store(true, Ordering::Relaxed);
         });
-
-        until(|| held() > budget).await;
-        let over = Instant::now();
-        until(|| held() <= budget && resets() >= 2).await;
-        assert!(over.elapsed() <= 2 * PERIOD + LATE, "the relay held over its budget for {:?}", over.elapsed());
-        assert_eq!(resets(), 2);
-        for downloads in [&mut first, &mut second] {
-            assert_eq!(reset_code(&mut downloads[0]).await, http3_code(reset::PEER_RESET).into_inner());
-        }
-        within(uploading).await.unwrap();
-        settled("the third session's upload", || read.load(Ordering::Relaxed) == 16 * 64 * 1024).await;
-        // the socket each of the two kept counts its window
-        assert_eq!((held(), resets()), (budget, 2));
+        Writer { written, stopped, _writing: AbortOnDropHandle::new(writing) }
     }
 
-    // A session that holds its whole connection window, over its share of the budget but with the relay under the
-    // budget, loses no socket.
-    #[tokio::test]
-    async fn a_session_over_its_share_loses_nothing_while_the_relay_is_under_its_budget() {
-        let (window, connection) = (u64::from(STREAM_WINDOW), u64::from(CONNECTION_WINDOW));
-        let budget = connection + 4 * window;
-        let served = served(local(), Config { max_held_upload_bytes: budget, ..Config::default() });
-        let held = || served.relay.metrics().held_upload_bytes();
-        let destination = holds_connections_narrowly().await;
-        // more stream windows than the connection window holds, then one more session with one
-        let _full = backlogged(&served, 20, destination).await;
-        let _other = backlogged(&served, 1, destination).await;
-        until(|| held() == connection + window).await;
-        assert!(connection > budget / 2, "the first session is over its share");
-        let watched = Instant::now();
-        while watched.elapsed() < 3 * PERIOD {
-            assert_eq!(held(), connection + window);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(served.relay.metrics().get(Counter::HeldUploadResets), 0);
+    /// What the writers' streams that the relay has not stopped took: at most what the relay holds of them unread,
+    /// plus the chunk each socket's pump read.
+    fn written_open(writers: &[Writer]) -> (usize, usize) {
+        let open = writers.iter().filter(|writer| !writer.stopped.load(Ordering::Relaxed));
+        open.fold((0, 0), |(bytes, streams), writer| (bytes + writer.written.load(Ordering::Relaxed), streams + 1))
     }
 
-    // Over the budget, a session over its share resets sockets until it is at or under it, and one at or under its
-    // share loses none.
+    // A lowered window takes effect only as the relay reads, so the session keeps what it granted reserved, and what it
+    // reads pays it back: after a lowering and a read of part of what the client sent, the client may still make the
+    // relay hold no more than the session has reserved. The policy lets the test say what the relay reads.
     #[tokio::test]
-    async fn over_the_budget_a_session_at_or_under_its_share_loses_nothing_while_another_sheds() {
-        let window = u64::from(STREAM_WINDOW);
-        let budget = 5 * window;
-        let served = served(local(), Config { max_held_upload_bytes: budget, ..Config::default() });
-        let held = || served.relay.metrics().held_upload_bytes();
-        let resets = || served.relay.metrics().get(Counter::HeldUploadResets);
-        let destination = holds_connections_narrowly().await;
-        let (_under, _under_control, mut under) = backlogged(&served, 2, destination).await;
-        let (_over, _over_control, mut over) = backlogged(&served, 5, destination).await;
-        // 2 and 5 windows over a budget of 5, so a share of 2.5: the second resets 3 of its 5
-        until(|| resets() == 3 && held() == 4 * window).await;
-        for download in &mut over[..3] {
-            assert_eq!(reset_code(download).await, http3_code(reset::PEER_RESET).into_inner());
-        }
-        let watched = Instant::now();
-        while watched.elapsed() < 2 * PERIOD {
-            assert_eq!((held(), resets()), (4 * window, 3));
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        for download in under.iter_mut().chain(&mut over[3..]) {
-            let read = timeout(Duration::from_millis(10), download.read(&mut [0; 1])).await;
-            assert!(read.is_err(), "a socket at its session's share ended: {read:?}");
-        }
+    async fn after_a_lowering_and_a_partial_read_the_client_may_send_no_more_than_the_session_reserved() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let served = served(Gated(gate.clone()), Config::default());
+        let metrics = served.relay.metrics();
+        let (sink, read) = counts_connections().await;
+        let destination = holds_connections().await;
+        let (client, mut control) = open_with(&served, greedy()).await;
+        let socket = tcp_connect(&mut control, 0, sink).await;
+        let (mut upload, _download) = socket_stream(&client, socket).await;
+        let reserved = || metrics.held_upload_bytes() + u64::from(SMALL_WINDOW);
+
+        // an upload, which is granted a stream window, then nothing: the window is lowered and stays reserved
+        gate.add_permits(2 << 20);
+        within(upload.write_all(&vec![1; 2 << 20])).await.unwrap();
+        until(|| read.load(Ordering::Relaxed) == 2 << 20).await;
+        until(|| reserved() == u64::from(STREAM_WINDOW)).await;
+        tokio::time::sleep((LOWER_AFTER + 2) * PERIOD).await;
+        assert_eq!(reserved(), u64::from(STREAM_WINDOW));
+
+        // less than starts an upload, read, which pays part of it back
+        const PART: usize = 200 * 1024;
+        gate.add_permits(PART);
+        within(upload.write_all(&vec![1; PART])).await.unwrap();
+        until(|| read.load(Ordering::Relaxed) == (2 << 20) + PART).await;
+        until(|| reserved() == u64::from(STREAM_WINDOW) - PART as u64).await;
+
+        // what the client may make the relay hold now, all sent at once on sockets whose upload nothing reads
+        let streams = connected_streams(&client, &mut control, 2, destination).await;
+        let written = written_until_quiet(streams, Duration::from_millis(100)).await;
+        let written: usize = written.iter().map(|(_, wrote)| wrote).sum();
+        let unread = ((2 << 20) + PART + written) as u64 - metrics.get(Counter::BytesUp);
+        assert!(unread <= reserved(), "the client sent {unread} bytes past what was read, over {}", reserved());
+        assert!(reserved() - unread <= PUMP_READ as u64, "the session reserved {} for {unread} bytes", reserved());
     }
 
     // A client that sends requests and reads no answer holds the session's loop, and its requests wait unread on the
@@ -2052,32 +2163,51 @@ mod tests {
         }
     }
 
-    // However the client's side ends a session, the relay's sum gives back what the session held.
+    // However a session ends, the relay's sum gives back what the session held, also while its lowered window still
+    // owes its client what it granted: here each session holds queued UDP packets and a window lowered once its client
+    // reset the socket the window grew for.
     #[tokio::test]
-    async fn a_session_s_held_upload_goes_back_when_its_client_closes_fails_or_is_lost() {
+    async fn a_session_s_held_upload_goes_back_when_its_client_closes_fails_or_is_lost_or_the_relay_stops() {
         let served = served(HoldingUploads, Config::default());
-        let holding = || served.relay.metrics().held_upload_sessions();
-        let (closing, mut closing_control) = served.open().await;
-        queue_udp(&closing, &mut closing_control, 120).await;
-        let (failing, mut failing_control) = served.open().await;
-        queue_udp(&failing, &mut failing_control, 120).await;
+        let metrics = served.relay.metrics();
+        let destination = holds_connections().await;
         let (through, cut) = path(served.address, Duration::ZERO).await;
-        let mut transport = quinn::TransportConfig::default();
-        transport.max_idle_timeout(Some(quinn::VarInt::from_u32(1000).into()));
-        transport.keep_alive_interval(Some(Duration::from_millis(100)));
-        let (lost, mut lost_control) = open_at(&served, through, transport).await;
-        queue_udp(&lost, &mut lost_control, 120).await;
-        settled("every session holding", || holding() == 3).await;
+        let mut sessions = Vec::new();
+        for lost in [false, false, true, false] {
+            let held = metrics.held_upload_bytes();
+            let mut transport = quinn::TransportConfig::default();
+            transport.max_idle_timeout(Some(quinn::VarInt::from_u32(1000).into()));
+            transport.keep_alive_interval(Some(Duration::from_millis(100)));
+            let address = if lost { through } else { served.address };
+            let (connection, mut control) = open_at(&served, address, transport).await;
+            let socket = tcp_connect(&mut control, 2, destination).await;
+            let upload = socket_stream(&connection, socket).await.0;
+            queue_udp(&connection, &mut control, 120).await;
+            written_until_held(vec![upload]).await;
+            let window = window_for(1) - u64::from(SMALL_WINDOW);
+            until(|| metrics.held_upload_bytes() > held + window).await;
+            assert_eq!(control.ask(ClientPacket::TcpReset { id: 3, socket }).await, RelayPacket::Ok { id: 3 });
+            sessions.push((connection, control));
+        }
+        // the sockets are gone, so the windows are lowered, and still count
+        tokio::time::sleep((LOWER_AFTER + 1) * PERIOD + LATE).await;
+        let holding = || metrics.held_upload_sessions();
+        assert_eq!(holding(), 4);
+        assert!(metrics.held_upload_bytes() > 4 * (window_for(1) - u64::from(SMALL_WINDOW)));
 
-        closing.close(VarInt::from_u32(0), b"");
-        settled("a session its client closed", || holding() == 2).await;
-        failing.close(VarInt::from_u32(0x105), b"");
-        settled("a session its client closed with an error", || holding() == 1).await;
+        sessions[0].0.close(VarInt::from_u32(0), b"");
+        settled("a session its client closed", || holding() == 3).await;
+        sessions[1].0.close(VarInt::from_u32(0x105), b"");
+        settled("a session its client closed with an error", || holding() == 2).await;
         cut.store(true, Ordering::Relaxed);
-        settled("a session whose client was lost", || holding() == 0).await;
-        assert_eq!(served.relay.metrics().held_upload_bytes(), 0);
+        settled("a session whose client was lost", || holding() == 1).await;
+        within(served.relay.stop(Duration::from_millis(100))).await;
+        settled("a session the relay stopped", || holding() == 0).await;
+        assert_eq!(metrics.held_upload_bytes(), 0);
+        assert_eq!((metrics.held_upload_waiting(), metrics.held_upload_sharing()), (0, 0));
         let ends = [Counter::SessionsEndedClosed, Counter::SessionsEndedFailed, Counter::SessionsEndedLost];
-        assert_eq!(ends.map(|end| served.relay.metrics().get(end)), [1, 1, 1]);
+        assert_eq!(ends.map(|end| metrics.get(end)), [1, 1, 1]);
+        assert_eq!(metrics.get(Counter::DrainCapCloses), 1);
     }
 
     #[tokio::test]

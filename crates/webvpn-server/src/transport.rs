@@ -55,6 +55,19 @@ pub enum Ended {
     Failed,
 }
 
+/// The windows of a carrier's flow control for a client's upload, in bytes, as
+/// [`Transport::upload_windows`] gives them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadWindows {
+    /// What every session may send across its streams past what the relay read, outside the relay's budget: what a
+    /// session keeps until its uploads need more.
+    pub small: u64,
+    /// What a client may send on one stream past what the relay read of it.
+    pub stream: u64,
+    /// The most a session's window grows to.
+    pub most: u64,
+}
+
 /// The relay's side of a stream it opened for a socket.
 pub trait SendHalf: AsyncWrite + Unpin + Send + 'static {
     /// Ends the stream at once with `webvpn_proto::reset::PEER_RESET`, dropping what is unsent, for a socket whose
@@ -147,18 +160,28 @@ pub trait Transport: Send + Sync + 'static {
         std::future::pending()
     }
 
-    /// Called once, when the policy admitted the session and its hello exchange is done. A carrier that grants a client
-    /// little flow credit until then grants the rest here. The default does nothing.
-    fn admitted(&self) {}
+    /// The windows of the carrier's flow control for the client's upload, for a carrier that lets its client send what
+    /// it was granted however long the relay leaves it unread, and never takes credit back, as QUIC does. The relay
+    /// then sizes each session's window itself with [`set_upload_window`](Transport::set_upload_window), from `small`
+    /// as its uploads need, and counts what it granted above `small` toward
+    /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes). The default, `None`, is a carrier that
+    /// holds no more than [`held_upload`](Transport::held_upload) says.
+    fn upload_windows(&self) -> Option<UploadWindows> {
+        None
+    }
 
-    /// An upper estimate, in bytes, of the client's upload the carrier holds that the relay has not read, which the
-    /// relay counts toward [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) every 900 ms.
-    /// `backlogged` is the number of the session's streams whose reader did not wait for data during the last 900 ms:
-    /// a stream whose destination stopped reading, or whose upload the policy paces, has data waiting all the time, and
-    /// one whose client is the slow side has almost none. The default counts nothing, for a carrier that
-    /// holds no upload of its own.
-    fn held_upload(&self, backlogged: usize) -> u64 {
-        let _ = backlogged;
+    /// Sets the session's window, what its client may send across all its streams past what the relay read, to
+    /// `bytes`, from the `small` to the `most` of [`upload_windows`](Transport::upload_windows). A larger window is
+    /// granted at once. A smaller one takes effect only as the relay reads, as quinn's `set_receive_window` does: what
+    /// the client was granted stays granted. The default does nothing.
+    fn set_upload_window(&self, bytes: u64) {
+        let _ = bytes;
+    }
+
+    /// What the carrier holds of the client's upload that the relay has not read, in bytes, which the relay counts
+    /// toward [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes). The default counts nothing, for
+    /// a carrier that holds no upload of its own or sizes it by [`upload_windows`](Transport::upload_windows).
+    fn held_upload(&self) -> u64 {
         0
     }
 

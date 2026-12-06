@@ -813,7 +813,7 @@ impl Transport for WsTransport {
 
     /// What the session's pool holds, and what its control stream and the datagrams waiting for it hold outside it,
     /// all as the reader counts them.
-    fn held_upload(&self, _backlogged: usize) -> u64 {
+    fn held_upload(&self) -> u64 {
         let control = self.inner.inbound.lock().unwrap().get(&CONTROL_STREAM).map_or(0, |entry| entry.held());
         let pools = [&self.inner.pool, &self.inner.datagram_pool].map(|pool| pool.used.load(Ordering::Relaxed));
         (pools.iter().sum::<usize>() + control) as u64
@@ -2375,18 +2375,18 @@ mod tests {
             for _ in 0..3 {
                 send_frame(&mut client, kind::DATAGRAM, 0, &[3; 600]).await;
             }
-            while transport.held_upload(0) < 1000 + 700 + 3 * 600 {
+            while transport.held_upload() < 1000 + 700 + 3 * 600 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            assert_eq!(transport.held_upload(0), 1000 + 700 + 3 * 600);
+            assert_eq!(transport.held_upload(), 1000 + 700 + 3 * 600);
             recv.read_exact(&mut [0; 1000]).await.unwrap();
-            assert_eq!(transport.held_upload(0), 700 + 3 * 600);
+            assert_eq!(transport.held_upload(), 700 + 3 * 600);
             control_recv.read_exact(&mut [0; 700]).await.unwrap();
-            assert_eq!(transport.held_upload(0), 3 * 600);
+            assert_eq!(transport.held_upload(), 3 * 600);
             for _ in 0..3 {
                 transport.recv_datagram().await.unwrap();
             }
-            assert_eq!(transport.held_upload(0), 0);
+            assert_eq!(transport.held_upload(), 0);
         })
         .await
         .expect("the session took its frames in time");

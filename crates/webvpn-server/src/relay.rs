@@ -75,19 +75,29 @@ pub struct Config {
     /// The packets one IP tunnel takes from its client each second, past which they are dropped. A packet costs the
     /// relay as much to check and send whatever its size, so bytes alone do not bound it. `None` lifts the ceiling.
     pub max_tunnel_packets_per_second: Option<u32>,
-    /// The most client upload, in bytes, the relay keeps unread across all its sessions: what clients sent that the
-    /// relay has not passed on yet, as a socket whose destination stopped reading or whose upload the policy paces
-    /// leaves it. 1 GiB by default. It cannot be turned off, only set high.
+    /// The most client upload, in bytes, the relay lets its sessions leave unread, across all of them: what clients
+    /// sent that the relay has not passed on yet, as a socket whose destination stopped reading or whose upload the
+    /// policy paces leaves it. 1 GiB by default. It cannot be turned off, only set high.
     ///
-    /// What counts is each session's upper estimate of what its carrier holds, refreshed every 900 ms: over
-    /// WebTransport a stream window for each stream whose reader did not wait for data during the last 900 ms, at most
-    /// the connection window, and over the WebSocket mux what the session's pool, control stream and datagrams not read
-    /// yet hold; and over both, the UDP packets the session holds queued.
+    /// Over WebTransport, what counts is the flow-control window each session was granted above the 1 MiB every session
+    /// keeps: its client may send that much past what the relay read, whatever it sends, and no more. A session keeps
+    /// its 1 MiB until its uploads need more, and is then granted a stream window, 4 MiB, for an upload, and one more
+    /// for each socket whose upload waits unread, up to 64 MiB. A raise that does not fit in what is left of the budget
+    /// waits. A lowered window stays granted until the client sent that much more, so it counts until then. The 1 MiB
+    /// of each session, as the 1 MiB of each connection still setting up, is outside the budget. Over the WebSocket
+    /// mux, what counts is what the session's pool, control stream and datagrams not read yet hold. Over both, the UDP
+    /// packets a session holds queued count too.
     ///
-    /// While the sum is over this, a session whose estimate is over this divided by the sessions that hold anything
-    /// resets sockets, the longest backlogged first and over the WebSocket mux the one that holds the most, until it is
-    /// at or under that share or has no socket left to reset. A session at or under its share loses nothing, and no
-    /// session is refused for it.
+    /// While a raise waits or the sessions count more than this, a WebSocket session that counts more than its share,
+    /// this divided by the sessions that count anything or wait for a raise, resets the stream that holds the most
+    /// until it is at or under that share. A session at or under its share loses nothing, and no session is refused for
+    /// it.
+    ///
+    /// Each WebTransport session that uploads takes about 3 MiB of it, so a budget of 3 MiB for each session that
+    /// uploads at once lets them all keep their speed. With a very small budget, a WebTransport session keeps little
+    /// more than its 1 MiB: its uploads move about that much a round trip, and a socket whose destination stopped
+    /// reading can hold up its other uploads. At 0, every WebSocket session's streams are reset whenever they hold
+    /// anything.
     ///
     /// The process holds more memory than the bytes counted: 1.1 to 1.4 times as much at one WebTransport session
     /// (Chromium 156, measured 2026-12-06), and per connection what the count leaves out, such as the datagrams a

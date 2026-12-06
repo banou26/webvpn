@@ -165,7 +165,6 @@ pub(crate) async fn run<T: Transport, S: Session>(
         return closing.close(&*transport, control.as_mut().map(|(send, _)| send)).await;
     }
     let (send, mut reader) = control.expect("a greeting holds the control stream");
-    transport.admitted();
     relay.metrics.count(Counter::Sessions);
     if udp_carrier == UdpCarrier::UniStreamRequired {
         relay.metrics.count(Counter::WsSessions);
@@ -382,7 +381,7 @@ async fn greet<T: Transport>(
     hello: Hello,
 ) -> Result<(), Closing> {
     let (send, recv) = transport.control_stream().await.map_err(|_| Closing::SETUP_FAILED)?;
-    let (send, reader) = control.insert((send, ControlReader { recv: uploads.watch_control(recv), buf: Vec::new() }));
+    let (send, reader) = control.insert((send, ControlReader { recv: uploads.count(recv, false), buf: Vec::new() }));
     write(send, &RelayPacket::Hello(hello)).await.map_err(|_| Closing::SETUP_FAILED)?;
     match reader.next().await {
         Ok(Some(ClientPacket::Hello(hello))) if hello.compatible() => Ok(()),
@@ -432,10 +431,6 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
     /// Queues a frame for the control stream. The writer task drains the queue, so this waits only on the client
     /// reading its control stream.
     pub(crate) async fn reply(&self, packet: RelayPacket) {
-        // the session's loop waits here, and reads no more of the control stream until the client reads
-        if self.replies.capacity() == 0 {
-            self.uploads.wake();
-        }
         let _ = self.replies.send(packet).await;
     }
 
@@ -449,10 +444,9 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
         }
     }
 
-    /// Whether the session's estimate has anything to look at: a socket, or a control stream it may have stopped
-    /// reading, which it does while the replies wait for room.
+    /// Whether the session holds a socket, whose upload its watch looks at.
     pub(crate) fn watched(&self) -> bool {
-        !self.places.lock().unwrap().is_empty() || self.replies.capacity() == 0
+        !self.places.lock().unwrap().is_empty()
     }
 
     /// Gives back the place `socket` holds among the session's sockets, and its permit with it. A socket's task calls
@@ -956,7 +950,7 @@ async fn accept_upload_streams<T: Transport, S: Session>(
                 }
                 handle.relay.metrics.count(Counter::ClientStreamsStopped);
             }
-            Some(Ok(Some((socket, mut stream)))) = naming.join_next(), if !naming.is_empty() => {
+            Some(Ok(Some((socket, stream)))) = naming.join_next(), if !naming.is_empty() => {
                 let udp = matches!(handle.places.lock().unwrap().get(&socket), Some((SocketKind::Udp, _)));
                 if !udp || read_for.values().any(|&read| read == socket) {
                     handle.relay.metrics.count(Counter::ClientStreamsStopped);
@@ -964,6 +958,7 @@ async fn accept_upload_streams<T: Transport, S: Session>(
                 }
                 let (queue, budget) = (queue.clone(), handle.upload_budget.clone());
                 let metrics = handle.relay.metrics.clone();
+                let mut stream = handle.uploads.count(stream, true);
                 let reader = readers.spawn(async move {
                     if let Err(error) = read_upload_frames(&mut stream, &queue, &budget, &metrics).await {
                         debug!("a UDP upload stream ended: {error:#}");
