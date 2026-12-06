@@ -1748,6 +1748,8 @@ mod tests {
             assert_eq!(reset_code(&mut recv).await, 0x52e4_a40f_a8db);
         }
         assert_eq!(control.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
+        let stopped = u64::from(2 * CONNECTION_WINDOW / STREAM_WINDOW);
+        assert_eq!(served.relay.metrics().get(Counter::ClientStreamsStopped), stopped);
     }
 
     /// `Basic` reaching loopback, whose sessions pace each chunk of upload a socket reads to one each 50 ms, as a pace
@@ -2089,6 +2091,7 @@ mod tests {
         let mut stray = within(within(client.open_uni()).await.unwrap()).await.unwrap();
         within(stray.write_all(&(socket + 1).to_be_bytes())).await.unwrap();
         assert!(matches!(within(stray.stopped()).await, StreamWriteError::Stopped(_)));
+        assert_eq!(served.relay.metrics().get(Counter::ClientStreamsStopped), 1);
 
         let mut upload = within(within(client.open_uni()).await.unwrap()).await.unwrap();
         let mut frames = socket.to_be_bytes().to_vec();

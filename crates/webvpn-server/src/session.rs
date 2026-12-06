@@ -940,10 +940,12 @@ async fn accept_upload_streams<T: Transport, S: Session>(
                 if refused.is_err() {
                     break;
                 }
+                handle.relay.metrics.count(Counter::ClientStreamsStopped);
             }
             Some(Ok(Some((socket, mut stream)))) = naming.join_next(), if !naming.is_empty() => {
                 let udp = matches!(handle.places.lock().unwrap().get(&socket), Some((SocketKind::Udp, _)));
                 if !udp || read_for.values().any(|&read| read == socket) {
+                    handle.relay.metrics.count(Counter::ClientStreamsStopped);
                     continue;
                 }
                 let (queue, budget) = (queue.clone(), handle.upload_budget.clone());

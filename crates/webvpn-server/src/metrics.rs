@@ -133,9 +133,13 @@ pub enum Counter {
     HeldUploadResets,
     /// Sockets reset for the same reason over the WebSocket mux.
     WsHeldUploadResets,
+    /// WebSocket streams reset because their session's upload pool was full and they held the most of it.
+    WsPoolResets,
+    /// Streams a client opened that the protocol has no use for, which the relay stopped at once.
+    ClientStreamsStopped,
 }
 
-const COUNTERS: usize = Counter::WsHeldUploadResets as usize + 1;
+const COUNTERS: usize = Counter::ClientStreamsStopped as usize + 1;
 
 impl Counter {
     /// What counts an `IpOpen` refused with `code`.
@@ -394,6 +398,41 @@ impl Metrics {
             "Socket streams the relay gave up opening since start, by stage: no room for one more stream in time, or \
              its first bytes not written in time.",
             &[(r#"{stage="credit"}"#, get(StreamsGivenUpNoRoom)), (r#"{stage="header"}"#, get(StreamsGivenUpLate))],
+        );
+        family(
+            "webvpn_held_upload_bytes",
+            "gauge",
+            "Client upload the relay holds unread, as the sum of its sessions' upper estimates, refreshed about once a \
+             second.",
+            &[("", self.held_upload_bytes())],
+        );
+        family(
+            "webvpn_held_upload_sessions",
+            "gauge",
+            "Sessions whose estimate of the client upload they hold unread is above zero.",
+            &[("", self.held_upload_sessions())],
+        );
+        family(
+            "webvpn_held_upload_resets_total",
+            "counter",
+            "Sockets reset since start because the relay held more unread client upload than its budget and their \
+             session more than its share, by carrier.",
+            &[
+                (r#"{carrier="webtransport"}"#, get(HeldUploadResets)),
+                (r#"{carrier="websocket"}"#, get(WsHeldUploadResets)),
+            ],
+        );
+        family(
+            "webvpn_ws_pool_resets_total",
+            "counter",
+            "WebSocket streams reset since start because their session's upload pool was full and they held the most.",
+            &[("", get(WsPoolResets))],
+        );
+        family(
+            "webvpn_client_streams_stopped_total",
+            "counter",
+            "Streams clients opened that the protocol has no use for, stopped since start.",
+            &[("", get(ClientStreamsStopped))],
         );
         out
     }

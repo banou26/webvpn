@@ -947,9 +947,8 @@ fn take_from_pool(
     pool: &Arc<ByteBudget>,
     len: usize,
     id: u32,
-    inbound: &StreamRegistry,
-    send_states: &SendStates,
-    terminals: &Terminals,
+    (inbound, send_states, terminals): (&StreamRegistry, &SendStates, &Terminals),
+    metrics: &Metrics,
 ) -> Option<ByteReservation> {
     loop {
         if let Some(charge) = ByteBudget::try_charge(pool, len) {
@@ -957,6 +956,7 @@ fn take_from_pool(
         }
         let victim = largest_holder(inbound, id);
         reset_inbound_stream(inbound, send_states, terminals, victim);
+        metrics.count(Counter::WsPoolResets);
         debug!("WS stream {victim} reset for the session's inbound bound");
         if victim == id {
             return None;
@@ -1022,10 +1022,13 @@ async fn reader_task<S>(
                 }
                 let pool = match id {
                     CONTROL_STREAM => None,
-                    _ => match take_from_pool(&session_budget, payload.len(), id, &inbound, &send_states, &terminals) {
-                        Some(charge) => Some(charge),
-                        None => continue,
-                    },
+                    _ => {
+                        let streams = (&inbound, &send_states, &*terminals);
+                        let Some(charge) = take_from_pool(&session_budget, payload.len(), id, streams, &metrics) else {
+                            continue;
+                        };
+                        Some(charge)
+                    }
                 };
                 entry.push(Bytes::copy_from_slice(payload), pool);
             }

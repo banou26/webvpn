@@ -1122,6 +1122,7 @@ mod tests {
         let open = sockets.iter().find(|(stream, _)| !shed.contains(stream));
         client.send(ClientPacket::TcpClose { id: 1001, socket: *open.unwrap().1 }).await;
         within(async { while client.next().await != Received::Control(RelayPacket::Ok { id: 1001 }) {} }).await;
+        assert_eq!(relay.metrics().get(Counter::WsPoolResets), shed.len() as u64);
     }
 
     /// The bytes of DATA frames on `stream` until there are `bytes` of them, noting the streams reset meanwhile.
@@ -1376,6 +1377,7 @@ mod tests {
         })
         .await;
         assert_eq!((reset, resets()), (vec![streams[2]], 1));
+        assert_eq!(relay.metrics().get(Counter::WsPoolResets), 0, "the session's own pool reset nothing");
         let watched = Instant::now();
         while watched.elapsed() < 2 * held::PERIOD {
             assert_eq!((held(), resets()), ((3 + 11 + 24) * FRAME as u64, 1));

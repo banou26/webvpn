@@ -851,6 +851,14 @@ mod tests {
             r#"webvpn_ip_open_requests_total{outcome="given"} 0"#,
             r#"webvpn_ip_open_requests_total{outcome="auth_required"} 0"#,
             r#"webvpn_ip_open_requests_total{outcome="other"} 0"#,
+            "# TYPE webvpn_held_upload_bytes gauge",
+            "webvpn_held_upload_bytes 0",
+            "# TYPE webvpn_held_upload_sessions gauge",
+            "webvpn_held_upload_sessions 0",
+            r#"webvpn_held_upload_resets_total{carrier="webtransport"} 0"#,
+            r#"webvpn_held_upload_resets_total{carrier="websocket"} 0"#,
+            "webvpn_ws_pool_resets_total 0",
+            "webvpn_client_streams_stopped_total 0",
         ] {
             assert!(rendered.lines().any(|line| line == expected), "{expected:?} is not in\n{rendered}");
         }
@@ -860,7 +868,8 @@ mod tests {
             let labels = line.split_once('{').map_or("", |(_, labels)| labels);
             for label in labels.split(',').filter(|label| !label.is_empty()) {
                 let key = label.split('=').next().unwrap();
-                assert!(["direction", "reason", "outcome", "stage"].contains(&key), "{line:?} has label {key}");
+                let keys = ["direction", "reason", "outcome", "stage", "carrier"];
+                assert!(keys.contains(&key), "{line:?} has label {key}");
             }
         }
     }
