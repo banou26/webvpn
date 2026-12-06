@@ -14,7 +14,7 @@ use crate::policy::Session;
 use crate::session::SessionHandle;
 
 /// Covers opening a socket's stream and writing its 4-byte socket id. Either can wait without end on stream credit
-/// the client does not give.
+/// the client does not give. It also bounds the wait for the socket id that starts a stream the client opens.
 pub(crate) const SOCKET_STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the WebTransport carrier waits, past four of the session's round trips, for the client to give the session

@@ -24,7 +24,7 @@ use crate::held::{self, Uploads, Watched};
 use crate::metrics::{Counter, Metrics};
 use crate::policy::{Auth, Direction, Refusal, Session, SocketKind};
 use crate::relay::{Shared, STOPPING};
-use crate::transport::{Ended, SendHalf, Transport};
+use crate::transport::{Ended, SendHalf, Transport, SOCKET_STREAM_SETUP_TIMEOUT};
 
 /// How a session's UDP sockets reach the client, which a carrier picks once for each session it hands to
 /// [`Relay::serve`](crate::Relay::serve). It must match what the carrier's clients read. A later carrier may reach its
@@ -917,7 +917,8 @@ fn reserve(packet: &UdpPacket, budget: &Arc<Semaphore>, metrics: &Metrics) -> Op
 /// UDP socket whose own stream did not reach the client, which starts with the socket's id. Such a stream is read
 /// into `queue` while it names a UDP socket of the session and no other stream the client opened is read for that
 /// socket. Every other stream is stopped as soon as it is told apart, a bidirectional one at once and a unidirectional
-/// one once its id came, so that what the client sends on it holds none of the session's flow credit.
+/// one once its id came, or once [`SOCKET_STREAM_SETUP_TIMEOUT`] passed without it, so that what the client sends on
+/// it holds none of the session's flow credit.
 async fn accept_upload_streams<T: Transport, S: Session>(
     handle: Arc<SessionHandle<T, S>>,
     queue: mpsc::Sender<QueuedDatagram>,
@@ -931,9 +932,18 @@ async fn accept_upload_streams<T: Transport, S: Session>(
         tokio::select! {
             accepted = handle.transport.accept_uni() => {
                 let Ok(mut stream) = accepted else { break };
+                let metrics = handle.relay.metrics.clone();
                 naming.spawn(async move {
                     let mut id = [0; 4];
-                    stream.read_exact(&mut id).await.ok().map(|_| (u32::from_be_bytes(id), stream))
+                    match tokio::time::timeout(SOCKET_STREAM_SETUP_TIMEOUT, stream.read_exact(&mut id)).await {
+                        Ok(Ok(_)) => Some((u32::from_be_bytes(id), stream)),
+                        Ok(Err(_)) => None,
+                        // dropped, which stops it
+                        Err(_) => {
+                            metrics.count(Counter::ClientStreamsStopped);
+                            None
+                        }
+                    }
                 });
             }
             refused = handle.transport.refuse_stream() => {

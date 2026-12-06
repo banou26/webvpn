@@ -2100,4 +2100,20 @@ mod tests {
         let (n, _) = within(peer.recv_from(&mut received)).await.unwrap();
         assert_eq!(&received[..n], b"up");
     }
+
+    // A stream that never names its socket would keep what the client sent on it, and its place among the client's
+    // streams, for as long as the session lasts.
+    #[tokio::test]
+    async fn a_stream_a_client_opens_and_never_names_a_socket_on_is_stopped_at_the_socket_stream_deadline() {
+        let served = served(local(), Config::default());
+        let (client, _control) = served.open().await;
+        let mut silent = within(within(client.open_uni()).await.unwrap()).await.unwrap();
+        within(silent.write_all(&[0, 0])).await.unwrap();
+        let wrote = Instant::now();
+        let stopped = timeout(SOCKET_STREAM_SETUP_TIMEOUT + WAIT, silent.stopped()).await;
+        assert!(matches!(stopped, Ok(StreamWriteError::Stopped(_))), "the stream was not stopped: {stopped:?}");
+        let took = wrote.elapsed();
+        assert!(took >= SOCKET_STREAM_SETUP_TIMEOUT - Duration::from_millis(100), "stopped after {took:?}");
+        assert_eq!(served.relay.metrics().get(Counter::ClientStreamsStopped), 1);
+    }
 }
