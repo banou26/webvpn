@@ -1,6 +1,6 @@
 //! One client's session: the hello exchange, the control stream, and the sockets the client holds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -876,43 +876,78 @@ fn reserve(packet: &UdpPacket, budget: &Arc<Semaphore>, metrics: &Metrics) -> Op
     Some(QueuedDatagram { socket: packet.socket, remote: packet.remote, data: packet.data.to_vec(), reservation })
 }
 
-/// Takes in the streams a client opens for UDP sockets whose own stream did not reach it, and reads each into
-/// `queue`, until the session ends.
+/// Takes in the streams the client opens until the session ends. The protocol has one: a unidirectional stream for a
+/// UDP socket whose own stream did not reach the client, which starts with the socket's id. Such a stream is read
+/// into `queue` while it names a UDP socket of the session and no other stream the client opened is read for that
+/// socket. Every other stream is stopped as soon as it is told apart, a bidirectional one at once and a unidirectional
+/// one once its id came, so that what the client sends on it holds none of the session's flow credit.
 async fn accept_upload_streams<T: Transport, S: Session>(
     handle: Arc<SessionHandle<T, S>>,
     queue: mpsc::Sender<QueuedDatagram>,
 ) {
-    // The readers belong to this set rather than running detached: each holds a QUIC receive stream, which keeps
+    // The streams belong to these sets rather than to detached tasks: each holds a QUIC receive stream, which keeps
     // the connection referenced, and QUIC sends its close promptly only once they are dropped.
-    let mut readers = JoinSet::new();
+    let (mut naming, mut readers) = (JoinSet::new(), JoinSet::new());
+    let mut read_for = HashSet::new();
     loop {
         tokio::select! {
             accepted = handle.transport.accept_uni() => {
                 let Ok(mut stream) = accepted else { break };
+                naming.spawn(async move {
+                    let mut id = [0; 4];
+                    stream.read_exact(&mut id).await.ok().map(|_| (u32::from_be_bytes(id), stream))
+                });
+            }
+            refused = handle.transport.refuse_stream() => {
+                if refused.is_err() {
+                    break;
+                }
+            }
+            Some(Ok(Some((socket, mut stream)))) = naming.join_next(), if !naming.is_empty() => {
+                let udp = matches!(handle.places.lock().unwrap().get(&socket), Some((SocketKind::Udp, _)));
+                if !udp || !read_for.insert(socket) {
+                    continue;
+                }
                 let (queue, budget) = (queue.clone(), handle.upload_budget.clone());
                 let metrics = handle.relay.metrics.clone();
                 readers.spawn(async move {
-                    if let Err(error) = read_upload_stream(&mut stream, &queue, &budget, &metrics).await {
+                    if let Err(error) = read_upload_frames(&mut stream, &queue, &budget, &metrics).await {
                         debug!("a UDP upload stream ended: {error:#}");
                     }
+                    socket
                 });
             }
-            Some(_) = readers.join_next(), if !readers.is_empty() => {}
+            Some(read) = readers.join_next(), if !readers.is_empty() => {
+                if let Ok(socket) = read {
+                    read_for.remove(&socket);
+                }
+            }
         }
     }
 }
 
-/// Reads a stream a client opened for a UDP socket: the socket id once, which routing does not use since every
-/// packet names its own socket, then `[u32 length][UdpPacket]` until the client finishes it. A frame over the limit
-/// ends this stream only; a packet that cannot be read, or that the budget cannot hold, is dropped alone.
+/// Reads a UDP socket's upload: the socket id once, which routing does not use since every packet names its own
+/// socket, then what [`read_upload_frames`] reads.
 pub(crate) async fn read_upload_stream(
     stream: &mut (impl AsyncRead + Unpin),
     queue: &mpsc::Sender<QueuedDatagram>,
     budget: &Arc<Semaphore>,
     metrics: &Metrics,
 ) -> Result<()> {
-    let mut stream = UploadStream { stream, held_since: None };
     stream.read_exact(&mut [0; 4]).await?;
+    read_upload_frames(stream, queue, budget, metrics).await
+}
+
+/// Reads `[u32 length][UdpPacket]` from a UDP socket's upload, past its socket id, until the client finishes it. A frame
+/// over the limit ends this stream only; a packet that cannot be read, or that the budget cannot hold, is dropped
+/// alone.
+async fn read_upload_frames(
+    stream: &mut (impl AsyncRead + Unpin),
+    queue: &mpsc::Sender<QueuedDatagram>,
+    budget: &Arc<Semaphore>,
+    metrics: &Metrics,
+) -> Result<()> {
+    let mut stream = UploadStream { stream, held_since: None };
     let mut frame = Vec::new();
     // set when a packet found no room in the queue, and cleared once the queue takes one
     let mut full = false;
@@ -1751,21 +1786,90 @@ mod tests {
 
     #[tokio::test]
     async fn packets_for_no_socket_are_dropped_and_an_oversized_upload_frame_ends_only_its_stream() {
-        let mut harness = Harness::open(Config::default(), Auth::None).await;
+        let mut harness = Harness::start_with(Probe::opening(1), Config::default(), Auth::None, UdpCarrier::Bidi).await;
+        harness.control.send(client_hello()).await;
         let mut datagram = Vec::new();
         UdpPacket { socket: 9, remote: Some(address(SITE)), data: b"lost" }.encode(&mut datagram);
         harness.client.send_datagram(datagram);
         harness.client.send_datagram(vec![0xff; 3]);
 
+        let (socket, _) = bind_on_loopback(&mut harness, 1).await;
         let mut upload = harness.client.open_uni();
-        let mut head = 9u32.to_be_bytes().to_vec();
+        let mut head = socket.to_be_bytes().to_vec();
         head.extend_from_slice(&(MAX_UPLOAD_FRAME_BYTES as u32 + 1).to_be_bytes());
         upload.write_all(&head).await.unwrap();
         // The relay drops the stream on the length alone, so the client reads its end with no frame bytes sent.
-        let read = timeout(WAIT, upload.read(&mut [0; 1])).await.expect("the relay drops the stream");
-        assert_eq!(read.unwrap(), 0);
+        assert!(dropped(&mut upload).await, "the relay kept a stream with a frame over the limit");
 
-        assert_eq!(harness.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
+        assert_eq!(harness.ask(ClientPacket::AuthClear { id: 2 }).await, RelayPacket::Ok { id: 2 });
+    }
+
+    /// A UDP socket bound on loopback: its id and the address it took. Its own stream is left unread.
+    async fn bind_on_loopback(harness: &mut Harness, id: u32) -> (u32, SocketAddr) {
+        let bind = ClientPacket::UdpBind { id, local: address("127.0.0.1:0") };
+        let RelayPacket::Socket { socket, local, .. } = harness.ask(bind).await else {
+            panic!("the bind was not answered with its socket");
+        };
+        (socket, local)
+    }
+
+    /// Whether the relay dropped the client's stream `upload` within a second: the client then reads its end.
+    async fn dropped(upload: &mut tokio::io::DuplexStream) -> bool {
+        matches!(timeout(Duration::from_secs(1), upload.read(&mut [0; 1])).await, Ok(Ok(0)))
+    }
+
+    // The protocol has a client open one stream for a UDP socket whose own stream did not reach it. A stream the relay
+    // reads holds up to a frame of 66 KB outside the flow credit, so one that names another socket, or a second one
+    // for the same socket, is dropped.
+    #[tokio::test]
+    async fn a_client_s_stream_is_read_as_the_upload_of_one_of_its_udp_sockets_and_dropped_otherwise() {
+        let mut harness = Harness::start_with(Probe::opening(2), Config::default(), Auth::None, UdpCarrier::Bidi).await;
+        harness.control.send(client_hello()).await;
+        let (udp, _) = bind_on_loopback(&mut harness, 1).await;
+        let listen = ClientPacket::TcpListen { id: 2, local: address("127.0.0.1:0") };
+        let RelayPacket::Socket { socket: listener, .. } = harness.ask(listen).await else {
+            panic!("the listen was not answered with its socket");
+        };
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to_peer = |data: &[u8]| {
+            let mut frame = Vec::new();
+            UdpPacket { socket: udp, remote: Some(peer.local_addr().unwrap()), data }.encode_framed(&mut frame);
+            frame
+        };
+
+        let mut upload = harness.client.open_uni();
+        upload.write_all(&udp.to_be_bytes()).await.unwrap();
+        upload.write_all(&to_peer(b"first")).await.unwrap();
+        let mut received = [0; 16];
+        let (n, _) = timeout(WAIT, peer.recv_from(&mut received)).await.unwrap().unwrap();
+        assert_eq!(&received[..n], b"first");
+
+        for (named, what) in [(udp, "a socket read already"), (listener, "a listener"), (99, "no socket")] {
+            let mut other = harness.client.open_uni();
+            other.write_all(&named.to_be_bytes()).await.unwrap();
+            assert!(dropped(&mut other).await, "the relay kept a stream that names {what}");
+        }
+        assert!(!dropped(&mut upload).await, "the socket's upload stream was dropped");
+        upload.write_all(&to_peer(b"still")).await.unwrap();
+        let (n, _) = timeout(WAIT, peer.recv_from(&mut received)).await.unwrap().unwrap();
+        assert_eq!(&received[..n], b"still");
+
+        // once the client finished it, the socket may have another
+        upload.shutdown().await.unwrap();
+        let read_again = async {
+            loop {
+                let mut again = harness.client.open_uni();
+                again.write_all(&udp.to_be_bytes()).await.unwrap();
+                if !dropped(&mut again).await {
+                    return again;
+                }
+            }
+        };
+        let mut again = timeout(WAIT, read_again).await.expect("a stream for the socket is read again");
+        again.write_all(&to_peer(b"again")).await.unwrap();
+        let (n, _) = timeout(WAIT, peer.recv_from(&mut received)).await.unwrap().unwrap();
+        assert_eq!(&received[..n], b"again");
+        assert_eq!(harness.ask(ClientPacket::AuthClear { id: 3 }).await, RelayPacket::Ok { id: 3 });
     }
 
     fn framed(socket: u32, data: &[u8]) -> Vec<u8> {

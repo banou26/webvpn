@@ -282,6 +282,15 @@ impl Transport for WtTransport {
         Ok(self.connection.accept_uni().await?)
     }
 
+    /// Stops the stream's receive half and resets its send half with `webvpn_proto::reset::CLOSED`. quinn then gives
+    /// back the credit of what the client sent on it and keeps none of it.
+    async fn refuse_stream(&self) -> Result<()> {
+        let (mut send, recv) = self.connection.accept_bi().await?;
+        recv.stop(http3_code(reset::CLOSED));
+        let _ = send.reset(http3_code(reset::CLOSED));
+        Ok(())
+    }
+
     /// Grows the connection's receive window from what the endpoint granted at the handshake to the window of an
     /// admitted session. quinn sends the new credit at once.
     fn admitted(&self) {
@@ -371,7 +380,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::{timeout, Instant};
     use webvpn_proto::{close, ClientPacket, ErrorCode, Hello, RelayPacket, UdpPacket};
-    use wtransport::error::{ConnectingError, ConnectionError, StreamReadError};
+    use wtransport::error::{ConnectingError, ConnectionError, StreamReadError, StreamWriteError};
     use wtransport::proto::frame::Frame;
     use wtransport::proto::headers::Headers;
     use wtransport::proto::session::SessionRequest;
@@ -1705,5 +1714,45 @@ mod tests {
         }
         let took = started.elapsed();
         assert!(took < Duration::from_millis(200), "{SOCKETS} stream windows took {took:?} to send");
+    }
+
+    // wtransport hands the relay one such stream at a time and leaves the next ones unread inside the windows. Here the
+    // streams carry twice what the connection holds, so each one's credit has to come back.
+    #[tokio::test]
+    async fn a_stream_a_client_opens_both_ways_is_stopped_at_once_and_its_credit_given_back() {
+        let served = served(local(), Config::default());
+        let (client, mut control) = open_with(&served, greedy()).await;
+        let full = vec![0; STREAM_WINDOW as usize];
+        for _ in 0..2 * CONNECTION_WINDOW / STREAM_WINDOW {
+            let (mut send, mut recv) = within(within(client.open_bi()).await.unwrap()).await.unwrap();
+            let _ = within(send.write_all(&full)).await;
+            let stopped = within(send.stopped()).await;
+            assert!(matches!(stopped, StreamWriteError::Stopped(code) if code == http3_code(reset::CLOSED)));
+            assert_eq!(reset_code(&mut recv).await, 0x52e4_a40f_a8db);
+        }
+        assert_eq!(control.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
+    }
+
+    #[tokio::test]
+    async fn a_stream_a_client_opens_for_a_udp_socket_carries_its_packets_and_one_for_no_socket_is_stopped() {
+        let served = served(local(), Config::default());
+        let (client, mut control) = served.open().await;
+        let peer = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
+        let RelayPacket::Socket { socket, .. } = control.ask(ClientPacket::UdpBind { id: 1, local: loopback() }).await
+        else {
+            panic!("the bind was not answered with its socket");
+        };
+
+        let mut stray = within(within(client.open_uni()).await.unwrap()).await.unwrap();
+        within(stray.write_all(&(socket + 1).to_be_bytes())).await.unwrap();
+        assert!(matches!(within(stray.stopped()).await, StreamWriteError::Stopped(_)));
+
+        let mut upload = within(within(client.open_uni()).await.unwrap()).await.unwrap();
+        let mut frames = socket.to_be_bytes().to_vec();
+        UdpPacket { socket, remote: Some(peer.local_addr().unwrap()), data: b"up" }.encode_framed(&mut frames);
+        within(upload.write_all(&frames)).await.unwrap();
+        let mut received = [0; 8];
+        let (n, _) = within(peer.recv_from(&mut received)).await.unwrap();
+        assert_eq!(&received[..n], b"up");
     }
 }

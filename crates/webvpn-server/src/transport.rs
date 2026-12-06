@@ -84,7 +84,8 @@ pub trait SendHalf: AsyncWrite + Unpin + Send + 'static {
 /// One client's session on a carrier.
 ///
 /// The relay opens every stream. A client writes only on its side of a stream the relay opened, and in datagrams.
-/// The one stream a client opens is the one [`accept_uni`](Transport::accept_uni) returns.
+/// The one kind of stream a client opens is the one [`accept_uni`](Transport::accept_uni) returns, and the relay stops
+/// any other with [`refuse_stream`](Transport::refuse_stream).
 pub trait Transport: Send + Sync + 'static {
     type Send: SendHalf;
     /// A stream the relay reads a UDP socket's packets from, which is the one [`open_udp_bi`](Transport::open_udp_bi)
@@ -136,8 +137,15 @@ pub trait Transport: Send + Sync + 'static {
     fn recv_datagram(&self) -> impl Future<Output = Result<Vec<u8>>> + Send;
 
     /// The stream a client opens for a UDP socket whose own stream did not reach it. Never resolves on a carrier
-    /// whose clients open no streams.
+    /// whose clients open no streams. The relay drops a stream it does not read, which must stop it.
     fn accept_uni(&self) -> impl Future<Output = Result<Self::Recv>> + Send;
+
+    /// Waits for a stream the client opened of a kind the protocol does not have, a bidirectional one, and stops it
+    /// at once both ways, so that what the client sends on it holds none of the session's flow credit. Fails once the
+    /// connection ended. The default never resolves, for a carrier whose clients cannot open such a stream.
+    fn refuse_stream(&self) -> impl Future<Output = Result<()>> + Send {
+        std::future::pending()
+    }
 
     /// Called once, when the policy admitted the session and its hello exchange is done. A carrier that grants a client
     /// little flow credit until then grants the rest here. The default does nothing.
