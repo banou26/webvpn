@@ -59,6 +59,9 @@ struct Reads {
     uploaded: AtomicU64,
     /// Where `uploaded` wakes the watch: past it, an upload started that the session's window may be too small for.
     wake_at: AtomicU64,
+    /// Where `all` wakes the watch while the session's window owes its client: what the relay read since paid part of
+    /// the debt, which grants the client nothing, so an upload that resumed is raised back as it goes.
+    repay_at: AtomicU64,
     /// Set while the session's window owes its client what a lowering left it, which only the relay's reads pay back.
     owing: AtomicBool,
     wake: Notify,
@@ -66,18 +69,25 @@ struct Reads {
 
 impl Default for Reads {
     fn default() -> Self {
-        let none = || AtomicU64::new(0);
-        let (wake_at, owing, wake) = (AtomicU64::new(u64::MAX), AtomicBool::new(false), Notify::new());
-        Self { all: none(), uploaded: none(), wake_at, owing, wake }
+        let (none, never) = (|| AtomicU64::new(0), || AtomicU64::new(u64::MAX));
+        let (owing, wake) = (AtomicBool::new(false), Notify::new());
+        Self { all: none(), uploaded: none(), wake_at: never(), repay_at: never(), owing, wake }
     }
 }
 
 impl Reads {
     fn add(&self, bytes: usize, upload: bool) {
         let bytes = bytes as u64;
-        self.all.fetch_add(bytes, Ordering::Relaxed);
-        if upload && self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= self.wake_at.load(Ordering::Relaxed) {
+        let paid = self.all.fetch_add(bytes, Ordering::Relaxed) + bytes >= self.repay_at.load(Ordering::Relaxed);
+        if paid {
+            self.repay_at.store(u64::MAX, Ordering::Relaxed);
+        }
+        let started =
+            upload && self.uploaded.fetch_add(bytes, Ordering::Relaxed) + bytes >= self.wake_at.load(Ordering::Relaxed);
+        if started {
             self.wake_at.store(u64::MAX, Ordering::Relaxed);
+        }
+        if paid || started {
             self.wake.notify_one();
         }
     }
@@ -344,7 +354,9 @@ fn short(metrics: &Metrics, budget: u64) -> bool {
 /// at once when its sockets' streams read a quarter of the small window within a period, and at each look for the
 /// streams that turned backlogged. A raise takes the difference from the budget, and waits while it does not fit.
 /// The count is what the session reserved above its small window. When its uploads needed less for [`LOWER_AFTER`]
-/// looks, the window is lowered.
+/// looks, the window is lowered, which gives the budget back as the relay reads. While a lowered window still owes its
+/// client, each eighth of a stream window the relay reads wakes the watch, so that an upload that resumes is raised
+/// back as it goes.
 ///
 /// While the relay is short of its budget, a session over its share, the budget divided by the sessions that count
 /// anything or wait for room, loses sockets and window, and a session at or under its share loses nothing. Over a
@@ -468,6 +480,9 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
             over = 0;
         }
         reads.owing.store(window.owed > 0, Ordering::Relaxed);
+        // quinn grants new credit in eighths of its window too
+        let repay = if window.owed > 0 { read.saturating_add(window.sizes.stream / 8) } else { u64::MAX };
+        reads.repay_at.store(repay, Ordering::Relaxed);
     }
 }
 
@@ -477,16 +492,19 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use anyhow::{bail, Result};
-    use tokio::io::DuplexStream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio_util::task::AbortOnDropHandle;
 
     use super::*;
-    use crate::policy::{Slot, SocketKind};
+    use crate::policy::{BasicSession, Slot, SocketKind};
     use crate::relay::Config;
     use crate::tcp::tests::{handle, local, CLIENT};
 
-    /// A carrier with QUIC's windows and no stream, as the watch sees a WebTransport session.
-    struct Windowed;
+    const MIB: u64 = 1 << 20;
+
+    /// A carrier with QUIC's windows and no stream, as the watch sees a WebTransport session, and the window it was
+    /// last set to.
+    struct Windowed(AtomicU64);
 
     impl Transport for Windowed {
         type Send = DuplexStream;
@@ -527,15 +545,38 @@ mod tests {
         }
 
         fn upload_windows(&self) -> Option<UploadWindows> {
-            Some(UploadWindows { small: 1 << 20, stream: 4 << 20, most: 64 << 20 })
+            Some(UploadWindows { small: MIB, stream: 4 * MIB, most: 64 * MIB })
         }
+
+        fn set_upload_window(&self, bytes: u64) {
+            self.0.store(bytes, Ordering::Relaxed);
+        }
+    }
+
+    /// A session over [`Windowed`] that holds one socket.
+    fn session_with_a_socket() -> Arc<SessionHandle<Windowed, BasicSession>> {
+        let (session, _replies) = handle(Windowed(AtomicU64::new(MIB)), local(), Config::default());
+        let taken = Arc::new(AtomicUsize::new(0));
+        session.places.lock().unwrap().insert(1, (SocketKind::Tcp, Slot::take(&taken, 1).unwrap()));
+        session
+    }
+
+    /// Lets the other tasks run until `done` holds, with no time passing, for many turns at most: whether it held.
+    async fn at_once(done: impl Fn() -> bool) -> bool {
+        for _ in 0..10_000 {
+            if done() {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+        false
     }
 
     // A WebTransport session that holds no socket costs the relay no timer, however long it lasts and whatever its
     // client sends on the control stream. A socket wakes its watch, which looks each period from then on.
     #[tokio::test(start_paused = true)]
     async fn a_session_with_windows_and_no_socket_takes_no_look_until_it_takes_a_socket() {
-        let (session, _replies) = handle(Windowed, local(), Config::default());
+        let (session, _replies) = handle(Windowed(AtomicU64::new(MIB)), local(), Config::default());
         let looks = || session.uploads.looks.load(Ordering::Relaxed);
         let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
         let mut control = session.uploads.count(&[1; 64 * 1024][..], false);
@@ -548,5 +589,44 @@ mod tests {
         session.uploads.wake();
         tokio::time::sleep(10 * PERIOD + PERIOD / 2).await;
         assert_eq!(looks(), 10);
+    }
+
+    // A window lowered once its uploads stopped still owes its client what it granted, and what the relay reads pays
+    // that back before the client is granted more: an upload that resumes is raised back as it pays, not at the next
+    // look. Time stands still here, so no look comes.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_that_resumes_on_a_lowered_window_is_raised_back_as_it_pays_it_off() {
+        let session = session_with_a_socket();
+        let window = || session.transport.0.load(Ordering::Relaxed);
+        let (mut client, stream) = tokio::io::duplex(64 * 1024);
+        let mut stream = session.uploads.watch(stream);
+        let read = Arc::new(AtomicU64::new(0));
+        let reading = read.clone();
+        let _reader = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = vec![0; 64 * 1024];
+            while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                reading.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }));
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        let mut sent = 0;
+        let mut send = async |bytes: u64| {
+            client.write_all(&vec![1; bytes as usize]).await.unwrap();
+            sent += bytes;
+            let sent = sent;
+            assert!(at_once(|| read.load(Ordering::Relaxed) == sent).await, "the reader read what was sent");
+        };
+
+        send(2 * MIB).await;
+        assert!(at_once(|| window() == 4 * MIB).await, "the upload was granted a stream window");
+        tokio::time::sleep((LOWER_AFTER + 2) * PERIOD).await;
+        assert_eq!(window(), MIB, "the window of an upload that stopped");
+
+        // past a quarter of the small window an upload starts, which the watch raises for
+        send(MIB / 4 + 64 * 1024).await;
+        assert!(at_once(|| window() > MIB).await, "the upload that resumed was raised");
+        // the debt is paid off within the same period, and each eighth of a stream window paid is granted back
+        send(3 * MIB).await;
+        assert!(at_once(|| window() >= 4 * MIB - MIB / 2).await, "the window stayed at {} bytes", window());
     }
 }
