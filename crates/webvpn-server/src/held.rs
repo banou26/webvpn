@@ -53,13 +53,16 @@ pub(crate) struct Uploads {
 
 /// What the readers of a session's upload read, and how they wake its watch.
 struct Reads {
-    /// The bytes every reader read, the control stream's too: what quinn gives back to the client as credit.
-    all: AtomicU64,
-    /// Of those, the bytes of the sockets' streams.
+    /// The bytes the readers read that pay back what a lowered window owes, the control stream's too: those of each
+    /// read during which the window was not lowered, from the load of `lowerings` before it to its count here.
+    paid: Mutex<u64>,
+    /// The lowerings of the session's window so far. The watch adds one with `paid` locked, once the carrier lowered.
+    lowerings: AtomicU64,
+    /// The bytes of the sockets' streams the readers read.
     uploaded: AtomicU64,
     /// Where `uploaded` wakes the watch: past it, an upload started that the session's window may be too small for.
     wake_at: AtomicU64,
-    /// Where `all` wakes the watch while the session's window owes its client: what the relay read since paid part of
+    /// Where `paid` wakes the watch while the session's window owes its client: what the relay read since paid part of
     /// the debt, which grants the client nothing, so an upload that resumed is raised back as it goes.
     repay_at: AtomicU64,
     /// Set while the session's window owes its client what a lowering left it, which only the relay's reads pay back.
@@ -70,15 +73,23 @@ struct Reads {
 impl Default for Reads {
     fn default() -> Self {
         let (none, never) = (|| AtomicU64::new(0), || AtomicU64::new(u64::MAX));
-        let (owing, wake) = (AtomicBool::new(false), Notify::new());
-        Self { all: none(), uploaded: none(), wake_at: never(), repay_at: never(), owing, wake }
+        let (paid, owing, wake) = (Mutex::new(0), AtomicBool::new(false), Notify::new());
+        Self { paid, lowerings: none(), uploaded: none(), wake_at: never(), repay_at: never(), owing, wake }
     }
 }
 
 impl Reads {
-    fn add(&self, bytes: usize, upload: bool) {
+    /// Counts a read of `bytes`, before which the readers loaded `lowerings`.
+    fn add(&self, bytes: usize, upload: bool, lowerings: u64) {
         let bytes = bytes as u64;
-        let paid = self.all.fetch_add(bytes, Ordering::Relaxed) + bytes >= self.repay_at.load(Ordering::Relaxed);
+        let paid = {
+            let mut paid = self.paid.lock().unwrap();
+            if self.lowerings.load(Ordering::SeqCst) == lowerings {
+                *paid += bytes;
+            }
+            *paid
+        };
+        let paid = paid >= self.repay_at.load(Ordering::Relaxed);
         if paid {
             self.repay_at.store(u64::MAX, Ordering::Relaxed);
         }
@@ -198,6 +209,7 @@ impl<R: AsyncRead + Unpin> Watched<R> {
 impl<R: AsyncRead + Unpin> AsyncRead for Watched<R> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let (room, filled) = (buf.remaining(), buf.filled().len());
+        let lowerings = self.reads.lowerings.load(Ordering::SeqCst);
         let read = Pin::new(&mut self.recv).poll_read(cx, buf);
         let taken = buf.filled().len() - filled;
         if let Some(mark) = &self.mark {
@@ -216,7 +228,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<R> {
             }
         }
         if taken > 0 {
-            self.reads.add(taken, self.upload);
+            self.reads.add(taken, self.upload, lowerings);
         }
         read
     }
@@ -234,8 +246,11 @@ impl<R: AsyncRead + Unpin> Drop for Watched<R> {
         let (mut cx, mut buf) = (Context::from_waker(Waker::noop()), vec![0; 64 * 1024]);
         loop {
             let mut read = ReadBuf::new(&mut buf);
+            let lowerings = self.reads.lowerings.load(Ordering::SeqCst);
             match Pin::new(&mut self.recv).poll_read(&mut cx, &mut read) {
-                Poll::Ready(Ok(())) if !read.filled().is_empty() => self.reads.add(read.filled().len(), false),
+                Poll::Ready(Ok(())) if !read.filled().is_empty() => {
+                    self.reads.add(read.filled().len(), false, lowerings);
+                }
                 _ => return,
             }
         }
@@ -278,23 +293,37 @@ impl Drop for Holding<'_> {
 
 /// A session's window over a carrier whose flow control grants credit it never takes back, as quinn's does: what its
 /// client may send across all its streams past what the relay read.
+///
+/// What the session reserved, `now + owed`, is never under what its client may still send: quinn lets the client send
+/// its receive window and its shrink debt past what it credited (quinn-proto 0.11.19, streams/state.rs:939-951 and
+/// 976-983), and step by step:
+/// - `now` is quinn's receive window: the relay alone sets it, from the small window the endpoint grants.
+/// - A lowering adds to `owed` what quinn adds to its debt, and a raise adds to `now` what quinn adds to its window.
+/// - quinn pays its debt with each credit, in the order it credits. `owed` is paid only with the bytes of
+///   [`Reads::paid`], and only those counted since the last time it was paid. A read counts there only when no lowering
+///   came between the start of its read and its count, so a read counted after a lowering began after it, and quinn,
+///   which credits as the relay reads, paid that lowering's debt with it too. One counted before a lowering pays what
+///   was owed before it, wherever quinn put its credit.
+/// - quinn also pays its debt with credits `owed` never sees: stops, resets and the reads of wtransport's own. That
+///   leaves `owed` the larger, which only costs budget.
 struct Window {
     sizes: UploadWindows,
     /// The window the carrier was last set to.
     now: u64,
-    /// What lowerings of the window left the client free to send past it.
+    /// What lowerings of the window left the client free to send past it, which only reads pay back.
     owed: u64,
+    /// What [`Reads::paid`] held when it last paid `owed`.
+    paid: u64,
 }
 
 impl Window {
     fn new(sizes: UploadWindows) -> Self {
-        Self { sizes, now: sizes.small, owed: 0 }
+        Self { sizes, now: sizes.small, owed: 0, paid: 0 }
     }
 
     /// What the client may have sent past what the relay read, at most. A lowered window takes effect only as the relay
     /// reads: quinn keeps the difference as a debt that what the relay reads pays back before the client is granted
-    /// more (quinn-proto 0.11.19, streams/state.rs:939-951 and 976-983). The relay counts only its own reads against
-    /// it, which quinn counts too, so this is never under what quinn lets the client send.
+    /// more.
     fn reserved(&self) -> u64 {
         self.now + self.owed
     }
@@ -304,9 +333,15 @@ impl Window {
         self.reserved() - self.sizes.small
     }
 
-    /// `bytes` the relay read pay back what the window owes first, as in quinn.
-    fn read(&mut self, bytes: u64) {
-        self.owed = self.owed.saturating_sub(bytes);
+    /// Pays back what the window owes with what the relay read since, as quinn does first with what it credits.
+    fn pay(&mut self, reads: &Reads) {
+        let paid = *reads.paid.lock().unwrap();
+        self.pay_up_to(paid);
+    }
+
+    fn pay_up_to(&mut self, paid: u64) {
+        self.owed = self.owed.saturating_sub(paid - self.paid);
+        self.paid = paid;
     }
 
     /// The window that `backlogged` streams and the session's other uploads need, from the small window up to the
@@ -331,11 +366,17 @@ impl Window {
     }
 
     /// Lowers the window to `to`, which leaves the client free to send what it was granted until reads pay it back.
-    fn lower(&mut self, to: u64, transport: &impl Transport) {
+    /// The reads counted before the carrier lowered pay what was owed before, and from then on only reads that began
+    /// after it count.
+    fn lower(&mut self, to: u64, transport: &impl Transport, reads: &Reads) {
         if to < self.now {
+            transport.set_upload_window(to);
+            let paid = reads.paid.lock().unwrap();
+            reads.lowerings.fetch_add(1, Ordering::SeqCst);
+            self.pay_up_to(*paid);
+            drop(paid);
             self.owed += self.now - to;
             self.now = to;
-            transport.set_upload_window(to);
         }
     }
 }
@@ -378,8 +419,8 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
     let mut holding = Holding { metrics, count: 0, waits: false };
     let mut window = transport.upload_windows().map(Window::new);
     let starts = window.as_ref().map_or(u64::MAX, |window| window.sizes.small / 4);
-    // what the readers had read at the last look, all of it and of the sockets' streams at the last period's end
-    let (mut read, mut uploaded) = (0, 0);
+    // what the readers had read of the sockets' streams at the last period's end
+    let mut uploaded = 0;
     // the streams not reset yet that were backlogged at the last period's end
     let mut backlogged = 0;
     // the looks in a row the session's uploads needed less than its window, and the ones it stayed over its share
@@ -435,14 +476,12 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
             }
             continue;
         };
-        let all = reads.all.load(Ordering::Relaxed);
-        window.read(all - read);
-        read = all;
+        window.pay(reads);
         let wanted = window.wanted(backlogged, uploading);
         if ticked {
             lowering = if wanted < window.now { lowering + 1 } else { 0 };
             if lowering >= LOWER_AFTER {
-                window.lower(wanted, transport);
+                window.lower(wanted, transport, reads);
             }
         }
         holding.set(window.counted() + queued);
@@ -471,7 +510,7 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
                 kept -= 1;
             }
             backlogged = kept;
-            window.lower(window.wanted(kept, uploading).min(window.sizes.small + share), transport);
+            window.lower(window.wanted(kept, uploading).min(window.sizes.small + share), transport, reads);
             over += 1;
             if over >= OVER_PERIODS {
                 uploads.over.cancel();
@@ -481,7 +520,7 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
         }
         reads.owing.store(window.owed > 0, Ordering::Relaxed);
         // quinn grants new credit in eighths of its window too
-        let repay = if window.owed > 0 { read.saturating_add(window.sizes.stream / 8) } else { u64::MAX };
+        let repay = if window.owed > 0 { window.paid.saturating_add(window.sizes.stream / 8) } else { u64::MAX };
         reads.repay_at.store(repay, Ordering::Relaxed);
     }
 }
@@ -553,9 +592,10 @@ mod tests {
         }
     }
 
-    /// A session over [`Windowed`] that holds one socket.
+    /// A session over [`Windowed`] that holds one socket, and no UDP packet queued.
     fn session_with_a_socket() -> Arc<SessionHandle<Windowed, BasicSession>> {
         let (session, _replies) = handle(Windowed(AtomicU64::new(MIB)), local(), Config::default());
+        session.upload_budget.add_permits(UDP_UPLOAD_QUEUED_BYTES_BUDGET);
         let taken = Arc::new(AtomicUsize::new(0));
         session.places.lock().unwrap().insert(1, (SocketKind::Tcp, Slot::take(&taken, 1).unwrap()));
         session
@@ -628,5 +668,61 @@ mod tests {
         // the debt is paid off within the same period, and each eighth of a stream window paid is granted back
         send(3 * MIB).await;
         assert!(at_once(|| window() >= 4 * MIB - MIB / 2).await, "the window stayed at {} bytes", window());
+    }
+
+    /// A stream whose reads the test hands out, one chunk of `bytes` at a time. A read given a `hold` takes its bytes,
+    /// as quinn credits a read, then blocks its thread until `hold` is released, before its count.
+    struct Handed(tokio::sync::mpsc::UnboundedReceiver<(usize, Option<std::sync::mpsc::Receiver<()>>)>);
+
+    impl AsyncRead for Handed {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            let Poll::Ready(handed) = self.0.poll_recv(cx) else { return Poll::Pending };
+            if let Some((bytes, hold)) = handed {
+                buf.put_slice(&vec![1; bytes]);
+                if let Some(hold) = hold {
+                    let _ = hold.recv();
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    // A read that quinn credited before a lowering, and that the relay counts after it, paid what was owed before the
+    // lowering, not the debt the lowering left: the session keeps all of that reserved. Here the read takes its bytes
+    // while the window is a stream window, and is counted once the window was lowered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_read_counted_after_a_lowering_it_began_before_pays_nothing_of_its_debt() {
+        const CHUNK: usize = 64 * 1024;
+        let session = session_with_a_socket();
+        let window = || session.transport.0.load(Ordering::Relaxed);
+        let looks = || session.uploads.looks.load(Ordering::Relaxed);
+        let (hand, handed) = tokio::sync::mpsc::unbounded_channel();
+        let mut stream = session.uploads.watch(Handed(handed));
+        let _reader = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = vec![0; CHUNK];
+            while let Ok(1..) = stream.read(&mut buf).await {}
+        }));
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        let until = async |done: &dyn Fn() -> bool| {
+            let waited = tokio::time::timeout((LOWER_AFTER + 4) * PERIOD, async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            waited.await.is_ok()
+        };
+
+        for _ in 0..32 {
+            hand.send((CHUNK, None)).unwrap();
+        }
+        assert!(until(&|| window() == 4 * MIB).await, "the upload was not granted a stream window");
+        let (release, hold) = std::sync::mpsc::channel();
+        hand.send((CHUNK, Some(hold))).unwrap();
+        assert!(until(&|| window() == MIB).await, "the window was not lowered");
+        release.send(()).unwrap();
+        let looked = looks();
+        assert!(until(&|| looks() >= looked + 2).await, "the watch took no look");
+        let counted = session.relay.metrics.held_upload_bytes();
+        assert_eq!(counted, 3 * MIB, "what the session reserved past its small window");
     }
 }
