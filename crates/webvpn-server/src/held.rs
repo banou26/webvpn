@@ -55,16 +55,27 @@ impl Uploads {
     }
 
     /// The sockets' streams that were backlogged during the period that ends now, the longest backlogged first and
-    /// the oldest first of those backlogged as long, and whether the control stream was. Starts the next period.
+    /// the oldest first of those backlogged as long, and whether the control stream was. Starts the next period. A
+    /// stream whose socket the session reset counts until its reader is dropped.
     fn backlogged(&self) -> (Vec<Arc<Mark>>, bool) {
         let mut streams = self.streams.lock().unwrap();
         streams.retain(|mark| mark.strong_count() > 0);
-        let live = streams.iter().filter_map(Weak::upgrade).filter(|mark| !mark.shed.is_cancelled());
+        let live = streams.iter().filter_map(Weak::upgrade);
         let backlogged = live.filter(|mark| mark.backlogged());
         let mut backlogged: Vec<_> = backlogged.collect();
         drop(streams);
         backlogged.sort_by_key(|mark| Reverse(mark.periods.load(Ordering::Relaxed)));
         (backlogged, self.control.backlogged())
+    }
+}
+
+#[cfg(test)]
+impl Uploads {
+    /// Has the session reset the socket of every stream it watches, as it does to hold less of the relay's budget.
+    pub(crate) fn shed_all(&self) {
+        for mark in self.streams.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            mark.shed.cancel();
+        }
     }
 }
 
@@ -184,23 +195,28 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
             continue;
         }
         let share = budget / metrics.held_upload_sessions().max(1);
-        let mut streams = streams.iter();
-        while holding.estimate > share {
+        // a socket's task counts its reset where it applies it, and its stream counts until then
+        let mut streams = streams.iter().filter(|stream| !stream.shed.is_cancelled());
+        let mut planned = holding.estimate;
+        while planned > share {
             match session.transport.reset_largest_holder() {
-                Some(true) => {}
+                Some(true) => {
+                    metrics.count(reset);
+                    holding.set(estimate(backlogged));
+                    planned = holding.estimate;
+                }
                 Some(false) => break,
                 None => match streams.next() {
                     Some(stream) => {
                         stream.shed.cancel();
                         backlogged -= 1;
+                        planned = estimate(backlogged);
                     }
                     None => break,
                 },
             }
-            metrics.count(reset);
-            holding.set(estimate(backlogged));
         }
-        if holding.estimate > share && control {
+        if planned > share && control {
             session.uploads.over.cancel();
         }
     }

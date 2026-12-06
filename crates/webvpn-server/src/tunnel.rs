@@ -188,7 +188,22 @@ pub(crate) async fn open<T: Transport, S: Session>(
         ports: end.ports,
     };
     session.relay.metrics.count(Counter::IpOpenGiven);
-    session.reply(opened).await;
+    // The session may reset the tunnel to hold less of the relay's budget while its answer waits on a client that
+    // reads nothing on its control stream: its stream is then dropped before the client is told anything more.
+    let (shed, mut owed) = (streams.1.shed(), Some(opened));
+    let shed_early = tokio::select! {
+        () = session.tell(&mut owed) => false,
+        () = shed.cancelled() => true,
+    };
+    if shed_early {
+        session.relay.metrics.count(Counter::HeldUploadResets);
+        drop((streams, end));
+        session.release(socket);
+        session.tell(&mut owed).await;
+        session.reply(RelayPacket::Closed { socket, code: ErrorCode::CAPACITY }).await;
+        session.answer_left(&mut requests).await;
+        return Ok(());
+    }
     run(&session, &*forwarder, socket, usize::from(mtu), (requests, ending), end, streams).await;
     Ok(())
 }
@@ -354,7 +369,10 @@ async fn run<T: Transport, S: Session>(
             },
             Some(code) = ending.recv() => break Some(code),
             // the session holds more than its share of the relay's budget
-            () = shed.cancelled() => break Some(ErrorCode::CAPACITY),
+            () = shed.cancelled() => {
+                metrics.count(Counter::HeldUploadResets);
+                break Some(ErrorCode::CAPACITY);
+            }
             () = &mut from_forwarder => break Some(ErrorCode::OTHER),
             () = &mut writer => break Some(ErrorCode::OTHER),
             () = &mut from_client => break Some(ErrorCode::OTHER),
@@ -698,6 +716,42 @@ mod tests {
     /// A UDP packet from `SITE` to the forwarder's tunnel `tunnel` at `port`.
     fn udp_toward(tunnel: usize, port: u16) -> Vec<u8> {
         v4(SITE, TestForwarder::addresses(tunnel).0, UDP, 0, &[], &ports(port))
+    }
+
+    // As a socket's: a tunnel the session resets while its answer waits on a client that reads nothing on its control
+    // stream lets its stream go at once, then is answered and told that it ended.
+    #[tokio::test]
+    async fn a_tunnel_the_session_resets_while_its_answer_waits_on_the_client_lets_its_stream_go_at_once() {
+        let forwarder = Arc::new(TestForwarder::new(MTU, 1)) as Arc<dyn Forwarder>;
+        let config = Config { forwarder: Some(forwarder), own_addresses: vec![OWN.into()], ..Config::default() };
+        let (transport, mut client) = testing::session(IpAddr::from([192, 0, 2, 1]));
+        let (session, mut replies) = crate::tcp::tests::handle(transport, Metered::default(), config);
+        while session.replies.try_send(RelayPacket::Draining).is_ok() {}
+        let (requests, queue) = mpsc::channel(10);
+        requests.try_send(ClientPacket::IpOpen { id: 1 }).unwrap();
+        let (_end, ending) = mpsc::channel(1);
+        let task = tokio::spawn(open(session.clone(), 7, queue, ending));
+        let stream = client.next_stream().await;
+        let (mut send, mut recv) = (stream.send.expect("a tunnel's stream goes both ways"), stream.recv);
+        timeout(WAIT, recv.read_exact(&mut [0; 4])).await.expect("the socket id in time").unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(session.relay.metrics.get(Counter::HeldUploadResets), 0);
+
+        session.uploads.shed_all();
+        assert_eq!(timeout(WAIT, recv.read(&mut [0; 16])).await.expect("the stream's end in time").unwrap(), 0);
+        let written = timeout(Duration::from_secs(1), send.write_all(&[0; 70_000])).await;
+        assert!(matches!(written, Ok(Err(_))), "the relay still holds the stream: {written:?}");
+        assert_eq!(session.relay.metrics.get(Counter::HeldUploadResets), 1);
+        assert!(!task.is_finished(), "the owed answer was dropped");
+
+        let mut told = Vec::new();
+        for _ in 0..session.replies.max_capacity() + 2 {
+            told.push(timeout(WAIT, replies.recv()).await.expect("a reply in time").expect("a reply"));
+        }
+        told.retain(|reply| *reply != RelayPacket::Draining);
+        assert!(matches!(told[0], RelayPacket::IpTunnel { id: 1, socket: 7, .. }), "{told:?}");
+        assert_eq!(told[1], RelayPacket::Closed { socket: 7, code: ErrorCode::CAPACITY });
+        timeout(WAIT, task).await.expect("the tunnel ends in time").unwrap().unwrap();
     }
 
     #[tokio::test]

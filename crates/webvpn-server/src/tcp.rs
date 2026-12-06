@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use socket2::{SockRef, Socket, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
@@ -17,6 +18,7 @@ use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket, TcpOption};
 
 use crate::dns::{check_query, first_a_record};
 use crate::hairpin;
+use crate::held::Watched;
 use crate::metrics::Counter;
 use crate::policy::{Direction, Proto, Refusal, Session};
 use crate::session::{answer_as_gone, error, SessionHandle};
@@ -157,6 +159,10 @@ enum Origin {
 }
 
 /// Announces the socket, then moves its bytes both ways until both ended or the client closed it.
+///
+/// The session may reset the socket to hold less of the relay's budget ([`Watched::shed`]) wherever its task waits,
+/// on a client that reads nothing on its control stream too: the reset reaches the peer as a reset and the client as
+/// the peer's, and the upload is dropped, which stops its stream, before anything more is said to the client.
 async fn run<T, S, W, R>(
     session: &SessionHandle<T, S>,
     socket: u32,
@@ -174,10 +180,14 @@ where
     let mut upload = session.uploads.watch(upload);
     let shed = upload.shed();
     let metrics = &session.relay.metrics;
-    // a peer reset after the connect fails getpeername (ENOTCONN), and a connect is still owed its reply
-    let (local, peer) = match connection.local_addr().and_then(|local| Ok((local, connection.peer_addr()?))) {
-        Ok((local, peer)) => {
-            (session.relay.hairpin.public_spelling(local), session.relay.hairpin.public_spelling(peer))
+    // A peer reset after the connect fails getpeername (ENOTCONN), and a connect is still owed its reply. The second
+    // descriptor of the connection's kernel socket is taken before the split, so options set on it apply to the
+    // connection, and it is the last one to close, so that its close with SO_LINGER 0 sends a reset.
+    let addresses = connection.local_addr().and_then(|local| Ok((local, connection.peer_addr()?)));
+    let ((local, peer), options) = match addresses.and_then(|at| Ok((at, SockRef::from(&connection).try_clone()?))) {
+        Ok(((local, peer), options)) => {
+            let hairpin = &session.relay.hairpin;
+            ((hairpin.public_spelling(local), hairpin.public_spelling(peer)), options)
         }
         Err(failure) => {
             drop(connection);
@@ -185,22 +195,77 @@ where
             if let Origin::Connect(id) = origin {
                 session.reply(error(id, Refusal::from_io(&failure))).await;
             }
-            bail!("the peer reset the connection before its announcement: {failure}");
+            bail!("the socket could not be announced: {failure}");
         }
     };
-    match origin {
-        Origin::Connect(id) => session.reply(RelayPacket::Socket { id, socket, local, remote: Some(peer) }).await,
-        Origin::Listener(listener) => {
-            session.reply(RelayPacket::Accepted { listener, socket, local, remote: peer }).await;
-            metrics.count(Counter::InboundAnnounced);
-        }
-    }
-
-    // a second descriptor of the connection's kernel socket, taken before the split, so options set on it apply to
-    // the connection
-    let options = SockRef::from(&connection).try_clone().context("the socket's descriptor could not be duplicated")?;
     let (mut peer_read, mut peer_write) = connection.into_split();
+    // what the client is owed and has not been told yet, also when a reset cuts a wait short
+    let mut owed = Some(match origin {
+        Origin::Connect(id) => RelayPacket::Socket { id, socket, local, remote: Some(peer) },
+        Origin::Listener(listener) => RelayPacket::Accepted { listener, socket, local, remote: peer },
+    });
+    let moved = tokio::select! {
+        moved = move_bytes(session, (socket, origin), &mut requests, (&mut peer_read, &mut peer_write), &options,
+            (&mut download, &mut upload), &mut owed) => Some(moved),
+        () = shed.cancelled() => None,
+    };
+    let (close, abort) = moved.unwrap_or((None, true));
+    // Set only when the client asked for this close. The reset comes after the drain, since Firefox 151 stopped sending
+    // a stream's upload once its download was reset (an app's end() then destroy() delivered 64 KiB of 4 MiB, measured
+    // 2026-11-10), and before the client's stream drops, whose STOP_SENDING must not come first (see
+    // SendHalf::abandon).
+    if close.is_some() {
+        download.abandon();
+    } else if moved.is_none() {
+        download.fail();
+        metrics.count(Counter::HeldUploadResets);
+    }
+    drop(upload);
+    if abort {
+        // No shutdown of the write side first, which would put a FIN ahead of the RST and read as a clean end to the
+        // peer. `options` stays the last descriptor of the kernel socket, so its close with SO_LINGER 0 sends the RST.
+        if let Err(failure) = options.set_linger(Some(Duration::ZERO)) {
+            debug!(socket, "a reset's linger was not applied: {failure}");
+        }
+        peer_write.forget();
+    }
+    drop(peer_read);
+    drop(options);
+    if moved.is_none() {
+        session.release(socket);
+        // an inbound connection reset before its announcement is never announced
+        if !matches!(owed, Some(RelayPacket::Accepted { .. })) {
+            session.tell(&mut owed).await;
+        }
+        session.answer_left(&mut requests).await;
+    }
+    Ok(())
+}
+
+/// The part of [`run`] that a reset of the session's cuts short: the announcement, the bytes both ways, and the
+/// replies and the drain after them. Returns the id of the client's `TcpClose` or `TcpReset`, and whether the peer
+/// is to be reset.
+async fn move_bytes<T, S, W, R>(
+    session: &SessionHandle<T, S>,
+    (socket, origin): (u32, Origin),
+    requests: &mut mpsc::Receiver<ClientPacket>,
+    (peer_read, peer_write): (&mut OwnedReadHalf, &mut OwnedWriteHalf),
+    options: &Socket,
+    (download, upload): (&mut W, &mut Watched<R>),
+    owed: &mut Option<RelayPacket>,
+) -> (Option<u32>, bool)
+where
+    T: Transport,
+    S: Session,
+    W: SendHalf,
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let metrics = &session.relay.metrics;
+    session.tell(owed).await;
     let inbound = matches!(origin, Origin::Listener(_));
+    if inbound {
+        metrics.count(Counter::InboundAnnounced);
+    }
     // Linux hands a reset's error to the first read or write that meets it, and later reads see an end, so a write
     // that met it first tells the read side that the end is a reset.
     let peer_failed = &AtomicBool::new(false);
@@ -209,7 +274,7 @@ where
 
     let (hold, mut upload_held) = oneshot::channel::<()>();
     let mut hold = Some(hold);
-    let to_client = &mut download;
+    let to_client = download;
     let mut down = Box::pin(async move {
         let mut buf = vec![0; 64 * 1024];
         // set once the upload is held: how long a write may wait for the client before the stream is reset
@@ -255,7 +320,7 @@ where
     });
 
     let (start_drain, mut drain_started) = oneshot::channel::<Duration>();
-    let to_peer = &mut peer_write;
+    let to_peer = peer_write;
     let mut up = Box::pin(async move {
         let mut buf = vec![0; 64 * 1024];
         // set once draining: how long a read may wait with nothing arriving before the drain ends
@@ -293,11 +358,7 @@ where
     // the id of the client's TcpClose or TcpReset
     let mut close: Option<u32> = None;
     let (mut drain, mut abort, mut download_failed) = (false, false, false);
-    // set when the session resets the socket to hold less of the relay's budget: a reset toward the peer, as the
-    // client's, and toward the client as the peer's, which drops what the stream holds
-    let mut held_over = false;
-    // the client's stream, held until the download has ended, whose reset must reach the client ahead of the
-    // STOP_SENDING that dropping this sends (see SendHalf::abandon)
+    // the client's stream once the upload ended
     let mut finished_upload = None;
     // Set while the stream is held after a failed write to the peer: what the client still sends on it is read and
     // dropped, so that the stream's credit goes on and a write of the client's does not wait on a peer that is gone,
@@ -318,7 +379,7 @@ where
                     break;
                 }
                 Some(ClientPacket::TcpSetOption { id, option, .. }) => {
-                    pending = Some(match apply(&options, option) {
+                    pending = Some(match apply(options, option) {
                         Ok(()) => RelayPacket::Ok { id },
                         Err(refusal) => error(id, refusal),
                     });
@@ -327,11 +388,6 @@ where
                 Some(_) => {}
                 None => requests_closed = true,
             },
-            () = shed.cancelled() => {
-                held_over = true;
-                abort = true;
-                break;
-            }
             permit = session.replies.reserve(), if pending.is_some() => match permit {
                 Ok(permit) => permit.send(pending.take().expect("an answer is pending")),
                 Err(_) => {
@@ -360,19 +416,17 @@ where
     }
 
     drop(down);
-    if let Some(answer) = pending {
-        session.reply(answer).await;
-    }
-    if download_failed && close.is_none() && !requests_closed && !held_over {
+    *owed = pending;
+    session.tell(owed).await;
+    if download_failed && close.is_none() && !requests_closed {
         let client_close = async {
             while let Some(request) = requests.recv().await {
                 match request {
                     ClientPacket::TcpClose { id, .. } | ClientPacket::TcpReset { id, .. } => return Some(id),
                     // the socket moves no more bytes, so it is answered as one that is gone
                     other => {
-                        if let Some(answer) = answer_as_gone(other) {
-                            session.reply(answer).await;
-                        }
+                        *owed = answer_as_gone(other);
+                        session.tell(owed).await;
                     }
                 }
             }
@@ -386,38 +440,22 @@ where
     if !drains {
         session.release(socket);
     }
-    if let Some(id) = close {
-        session.reply(RelayPacket::Ok { id }).await;
+    *owed = close.map(|id| RelayPacket::Ok { id });
+    session.tell(owed).await;
+    // as `SessionHandle::answer_left` does
+    requests.close();
+    while let Ok(request) = requests.try_recv() {
+        *owed = answer_as_gone(request);
+        session.tell(owed).await;
     }
-    session.answer_left(&mut requests).await;
     if drains {
         let first_quiet = (DRAIN_FIRST_QUIET + 2 * session.transport.rtt()).min(DRAIN_QUIET);
         let _ = start_drain.send(first_quiet);
-        match timeout(DRAIN_LIMIT, &mut up).await {
-            Ok(stream) => finished_upload = Some(stream),
-            Err(_) => abort = true,
+        if timeout(DRAIN_LIMIT, &mut up).await.is_err() {
+            abort = true;
         }
     }
-    // Set only when the client asked for this close. The reset comes after the drain, since Firefox 151 stopped sending
-    // a stream's upload once its download was reset (an app's end() then destroy() delivered 64 KiB of 4 MiB, measured
-    // 2026-11-10), and before the client's stream drops, whose STOP_SENDING must not come first (see
-    // SendHalf::abandon).
-    if close.is_some() {
-        download.abandon();
-    } else if held_over {
-        download.fail();
-    }
-    drop(up);
-    drop(finished_upload);
-    if abort {
-        // No shutdown of the write side first, which would put a FIN ahead of the RST and read as a clean end to the
-        // peer. `options` stays the last descriptor of the kernel socket, so its close with SO_LINGER 0 sends the RST.
-        if let Err(failure) = options.set_linger(Some(Duration::ZERO)) {
-            debug!(socket, "a reset's linger was not applied: {failure}");
-        }
-        peer_write.forget();
-    }
-    Ok(())
+    (close, abort)
 }
 
 /// Reads the client's stream and drops what it reads, until its end, an error, or [`PEER_RESET_DISCARD_BYTES`] in
@@ -1277,6 +1315,58 @@ pub(crate) mod tests {
         let end = within(peer).await.unwrap();
         assert_eq!(end.expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset);
         within(writer).await.unwrap();
+    }
+
+    // A client that reads nothing on its control stream holds the socket's task in its replies, where the reset still
+    // reaches it: the client's stream is reset as the peer's and let go, and the peer is reset, before the replies.
+    #[tokio::test]
+    async fn a_socket_the_session_resets_while_a_reply_waits_on_the_client_lets_its_upload_go_at_once() {
+        for waits in ["announcement", "close"] {
+            let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
+            let (requests, queue) = mpsc::channel(10);
+            let (mut upload, relay_upload) = duplex(64 * 1024);
+            let (relay_download, _download) = duplex(64 * 1024);
+            let events = Events::default();
+            let streams = (Download(relay_download, events.clone()), Upload(relay_upload, events.clone()));
+            let fill = |session: &SessionHandle<Distant, Probe>| {
+                while session.replies.try_send(RelayPacket::Draining).is_ok() {}
+            };
+            if waits == "announcement" {
+                fill(&session);
+            }
+            let (connection, peer) = pair(false).await;
+            let held = session.clone();
+            let task = tokio::spawn(async move { run(&held, 7, Origin::Connect(1), queue, connection, streams).await });
+            if waits == "close" {
+                assert!(matches!(within(replies.recv()).await, Some(RelayPacket::Socket { id: 1, .. })));
+                upload.write_all(&[1; 1024]).await.unwrap();
+                fill(&session);
+                requests.send(ClientPacket::TcpClose { id: 9, socket: 7 }).await.unwrap();
+            }
+            sleep(Duration::from_millis(100)).await;
+            assert!(events.lock().unwrap().is_empty(), "{waits}: the socket ended before its reset");
+
+            session.uploads.shed_all();
+            let end = within(count_until_end(peer)).await;
+            assert_eq!(end.expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset, "{waits}");
+            assert_eq!(*events.lock().unwrap(), ["download failed", "upload dropped"], "{waits}");
+            assert_eq!(session.relay.metrics.get(Counter::HeldUploadResets), 1, "{waits}");
+            assert!(upload.write_all(&[1; 64 * 1024]).await.is_err(), "{waits}: the upload was not let go");
+            assert!(!task.is_finished(), "{waits}: the owed reply was dropped");
+
+            // what was owed comes behind what filled the queue
+            let mut told = Vec::new();
+            for _ in 0..session.replies.max_capacity() + 1 {
+                told.push(within(replies.recv()).await.expect("a reply"));
+            }
+            told.retain(|reply| *reply != RelayPacket::Draining);
+            let owed = match waits {
+                "announcement" => matches!(told[..], [RelayPacket::Socket { id: 1, socket: 7, .. }]),
+                _ => told == [RelayPacket::Ok { id: 9 }],
+            };
+            assert!(owed, "{waits}: the client was told {told:?}");
+            ends(task, WAIT).await;
+        }
     }
 
     #[tokio::test]

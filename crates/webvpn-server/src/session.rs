@@ -445,6 +445,16 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
         let _ = self.replies.send(packet).await;
     }
 
+    /// Queues the frame `owed` holds, if any, which leaves it only once it is queued: a wait cut short, as when the
+    /// relay resets a socket whose task waits here, loses nothing.
+    pub(crate) async fn tell(&self, owed: &mut Option<RelayPacket>) {
+        if owed.is_some() {
+            if let Ok(permit) = self.replies.reserve().await {
+                permit.send(owed.take().expect("a frame is owed"));
+            }
+        }
+    }
+
     /// Whether the session's estimate has anything to look at: a socket, or a control stream it may have stopped
     /// reading, which it does while the replies wait for room.
     pub(crate) fn watched(&self) -> bool {
