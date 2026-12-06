@@ -145,22 +145,29 @@ impl Counter {
     }
 }
 
-/// A relay's counters, read one by one with [`get`](Self::get) or all at once with [`render`](Self::render). Each
-/// relay has its own.
+/// A relay's counters, read one by one with [`get`](Self::get) or all at once with [`render`](Self::render), and the
+/// client upload its sessions hold unread. Each relay has its own.
 #[derive(Debug)]
-pub struct Metrics([AtomicU64; COUNTERS]);
+pub struct Metrics {
+    counters: [AtomicU64; COUNTERS],
+    /// The sum of the sessions' estimates of the client upload they hold unread.
+    held: AtomicU64,
+    /// The sessions whose estimate is above zero.
+    holding: AtomicU64,
+}
 
 // `Default` is derived for arrays of at most 32.
 impl Default for Metrics {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| AtomicU64::new(0)))
+        let counters = std::array::from_fn(|_| AtomicU64::new(0));
+        Self { counters, held: AtomicU64::new(0), holding: AtomicU64::new(0) }
     }
 }
 
 impl Metrics {
     /// Adds `amount` to `counter`.
     pub fn add(&self, counter: Counter, amount: u64) {
-        self.0[counter as usize].fetch_add(amount, Ordering::Relaxed);
+        self.counters[counter as usize].fetch_add(amount, Ordering::Relaxed);
     }
 
     /// Adds one to `counter`.
@@ -170,7 +177,32 @@ impl Metrics {
 
     /// What `counter` holds now.
     pub fn get(&self, counter: Counter) -> u64 {
-        self.0[counter as usize].load(Ordering::Relaxed)
+        self.counters[counter as usize].load(Ordering::Relaxed)
+    }
+
+    /// The client upload the relay's sessions hold unread, in bytes: the sum of their upper estimates, which
+    /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) bounds.
+    pub fn held_upload_bytes(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// The sessions whose estimate of the client upload they hold unread is above zero.
+    pub fn held_upload_sessions(&self) -> u64 {
+        self.holding.load(Ordering::Relaxed)
+    }
+
+    /// Moves one session's estimate from `before` to `now`.
+    pub(crate) fn hold(&self, before: u64, now: u64) {
+        match now.cmp(&before) {
+            std::cmp::Ordering::Greater => self.held.fetch_add(now - before, Ordering::Relaxed),
+            std::cmp::Ordering::Less => self.held.fetch_sub(before - now, Ordering::Relaxed),
+            std::cmp::Ordering::Equal => return,
+        };
+        match (before > 0, now > 0) {
+            (false, true) => self.holding.fetch_add(1, Ordering::Relaxed),
+            (true, false) => self.holding.fetch_sub(1, Ordering::Relaxed),
+            _ => 0,
+        };
     }
 
     /// Every counter in the Prometheus text format, with `sessions` as the gauge of open sessions, `forwarder_full` as

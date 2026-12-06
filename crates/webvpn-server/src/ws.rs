@@ -642,6 +642,8 @@ struct Inner {
     bulk_tx: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU32,
     inbound: StreamRegistry,
+    /// The session's pool, which the reader takes from.
+    pool: Arc<ByteBudget>,
     send_states: SendStates,
     terminals: Arc<Terminals>,
     datagram_in: AsyncMutex<mpsc::Receiver<InboundDatagram>>,
@@ -807,6 +809,12 @@ impl Transport for WsTransport {
         std::future::pending().await
     }
 
+    /// What the session's pool holds, and what its control stream holds outside it, both as the reader counts them.
+    fn held_upload(&self, _backlogged: usize) -> u64 {
+        let control = self.inner.inbound.lock().unwrap().get(&CONTROL_STREAM).map_or(0, |entry| entry.held());
+        (self.inner.pool.used.load(Ordering::Relaxed) + control) as u64
+    }
+
     /// A WebSocket close from the client is [`Ended::Closed`], and a connection that ended without one is
     /// [`Ended::Lost`].
     fn ended(&self) -> Ended {
@@ -866,7 +874,7 @@ where
         inbound.clone(),
         send_states.clone(),
         terminals.clone(),
-        session_budget,
+        session_budget.clone(),
         ByteBudget::new(DATAGRAM_IN_BYTES),
         datagram_in_tx,
         metrics,
@@ -881,6 +889,7 @@ where
             bulk_tx,
             next_id: AtomicU32::new(1),
             inbound,
+            pool: session_budget,
             send_states,
             terminals,
             datagram_in: AsyncMutex::new(datagram_in_rx),

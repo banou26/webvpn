@@ -20,6 +20,7 @@ use tracing::{debug, warn};
 use webvpn_proto::{close, ClientPacket, DecodeError, ErrorCode, Hello, RelayPacket, UdpPacket, MAX_RELAY_FRAME_BYTES};
 
 use crate::dns::{self, MAX_LOOKUPS_PER_SESSION};
+use crate::held::{self, Uploads};
 use crate::metrics::{Counter, Metrics};
 use crate::policy::{Auth, Direction, Refusal, Session, SocketKind};
 use crate::relay::{Shared, STOPPING};
@@ -64,6 +65,8 @@ pub(crate) struct SessionHandle<T: Transport, S: Session> {
     pub lookup_slots: Option<Arc<Semaphore>>,
     /// The places the session's sockets hold, which a socket's task gives back with [`release`](Self::release).
     pub places: Places<S::Permit>,
+    /// What the session's estimate of the client upload it holds reads.
+    pub uploads: Uploads,
 }
 
 /// The places a session's sockets hold toward its ceilings, by socket id: each socket's kind, which the ceiling on
@@ -124,7 +127,7 @@ pub(crate) const UPLOAD_HOLD: Duration = Duration::from_millis(25);
 /// alone; nothing waits or closes. A packet keeps its bytes while the policy paces it, so a session paced below what
 /// its client sends keeps the whole budget queued: 1 MiB is about 0.1 s at 80 Mbit/s. Bursts of 5000 and 20000 packets
 /// a second from a page lost none to it at 60 and 200 ms (Chromium 156, measured 2026-12-06).
-const UDP_UPLOAD_QUEUED_BYTES_BUDGET: usize = 1024 * 1024;
+pub(crate) const UDP_UPLOAD_QUEUED_BYTES_BUDGET: usize = 1024 * 1024;
 
 const NOT_TAKEN: &str = "the relay does not take this request";
 
@@ -198,6 +201,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
             upload_budget: Arc::new(Semaphore::new(UDP_UPLOAD_QUEUED_BYTES_BUDGET)),
             lookup_slots,
             places: sockets.places.clone(),
+            uploads: Uploads::default(),
         }),
         sockets,
         auth,
@@ -207,6 +211,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
     };
     let (upload_sender, mut upload_queue) = mpsc::channel(UPLOAD_CHANNEL_BUFFER);
     let accepting = AbortOnDropHandle::new(tokio::spawn(accept_upload_streams(state.handle.clone(), upload_sender)));
+    let watching = AbortOnDropHandle::new(tokio::spawn(held::watch(state.handle.clone())));
 
     let mut writer_done = false;
     let serving = async {
@@ -223,8 +228,11 @@ pub(crate) async fn run<T: Transport, S: Session>(
                     state.handle.reply(RelayPacket::Draining).await;
                 }
                 Some(registered) = register_queue.recv() => {
-                    if let Err(refusal) = state.sockets.register(&*state.handle.policy, registered) {
-                        debug!(code = refusal.code.0, "the session did not take in a listener's connection");
+                    match state.sockets.register(&*state.handle.policy, registered) {
+                        Ok(_) => state.handle.uploads.wake(),
+                        Err(refusal) => {
+                            debug!(code = refusal.code.0, "the session did not take in a listener's connection");
+                        }
                     }
                 }
                 Some(_) = state.lookups.join_next(), if !state.lookups.is_empty() => {}
@@ -287,6 +295,9 @@ pub(crate) async fn run<T: Transport, S: Session>(
     while register_queue.try_recv().is_ok() {}
     accepting.abort();
     let _ = accepting.await;
+    // its estimate goes back as it is dropped, which the wait makes happen before the session ends
+    watching.abort();
+    let _ = watching.await;
     state.lookups.shutdown().await;
     if !writer_done {
         writer.abort();
@@ -417,7 +428,17 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
     /// Queues a frame for the control stream. The writer task drains the queue, so this waits only on the client
     /// reading its control stream.
     pub(crate) async fn reply(&self, packet: RelayPacket) {
+        // the session's loop waits here, and reads no more of the control stream until the client reads
+        if self.replies.capacity() == 0 {
+            self.uploads.wake();
+        }
         let _ = self.replies.send(packet).await;
+    }
+
+    /// Whether the session's estimate has anything to look at: a socket, or a control stream it may have stopped
+    /// reading, which it does while the replies wait for room.
+    pub(crate) fn watched(&self) -> bool {
+        !self.places.lock().unwrap().is_empty() || self.replies.capacity() == 0
     }
 
     /// Gives back the place `socket` holds among the session's sockets, and its permit with it. A socket's task calls
@@ -595,7 +616,11 @@ impl<T: Transport, S: Session> State<T, S> {
         };
         // The session answers a refused request itself, under the request's id.
         let register = RegisterSocket { kind, requests, datagrams, end, run, refused: Box::new(|_| {}) };
-        self.sockets.register(&*self.handle.policy, register).err().map(|refusal| error(id, refusal))
+        let registered = self.sockets.register(&*self.handle.policy, register);
+        if registered.is_ok() {
+            self.handle.uploads.wake();
+        }
+        registered.err().map(|refusal| error(id, refusal))
     }
 
     /// Starts a lookup, which answers itself. Gives the session's own answer when it may not start.
@@ -1987,6 +2012,7 @@ mod tests {
             upload_budget: Arc::new(Semaphore::new(UDP_UPLOAD_QUEUED_BYTES_BUDGET)),
             lookup_slots: None,
             places: Places::default(),
+            uploads: Uploads::default(),
         });
         let taken = Arc::new(AtomicUsize::new(0));
         handle.places.lock().unwrap().insert(SOCKET, (SocketKind::Udp, Slot::take(&taken, 1).unwrap()));

@@ -685,6 +685,7 @@ mod tests {
                 upload_budget: Arc::new(Semaphore::new(self.budget)),
                 lookup_slots: None,
                 places: Arc::default(),
+                uploads: Default::default(),
             });
             let (requests, request_queue) = mpsc::channel(16);
             let (datagrams, datagram_queue) = mpsc::channel(16);

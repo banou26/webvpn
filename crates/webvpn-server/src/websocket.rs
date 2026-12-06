@@ -356,7 +356,7 @@ mod tests {
     use crate::relay::STOPPING;
     use crate::tcp::tests::{answer, answers_then_resets};
     use crate::tcp::{PEER_RESET_DISCARD_BYTES, PEER_RESET_MUX_WAIT};
-    use crate::testing::{TestForwarder, WAIT};
+    use crate::testing::{settled, TestForwarder, WAIT};
     use crate::{Basic, BasicSession, Config, Counter, Direction, Proto, Refusal, Session, Slot, SocketKind};
 
     async fn within<F: Future>(future: F) -> F::Output {
@@ -1287,6 +1287,49 @@ mod tests {
             drop(client);
             counted(expected).await;
         }
+    }
+
+    /// A listener that takes every connection and reads nothing from it: its address.
+    async fn holds_connections() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut peers = Vec::new();
+            while let Ok((peer, _)) = listener.accept().await {
+                peers.push(peer);
+            }
+        });
+        address
+    }
+
+    // However the client's side ends a session, the relay's sum gives back what the session's pool held.
+    #[tokio::test]
+    async fn a_session_s_held_upload_goes_back_when_its_client_closes_or_is_lost() {
+        let policy = HoldingLongUploads(Basic { allow_private_targets: true, ..Basic::default() });
+        let relay = Relay::new(policy, Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let destination = holds_connections().await;
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let mut client = connect(address).await;
+            client.hello().await;
+            let (_, stream, _, _) = client.tcp_connect(destination).await;
+            for _ in 0..4 {
+                client.frame(kind::DATA, stream, &[7; 16 * 1024]).await;
+            }
+            clients.push(client);
+        }
+        let holding = || relay.metrics().held_upload_sessions();
+        settled("every session holding", || holding() == 2).await;
+
+        let mut closing = clients.remove(0);
+        within(closing.ws.close(None)).await.unwrap();
+        settled("a session its client closed", || holding() == 1).await;
+        drop(clients);
+        settled("a session whose client was lost", || holding() == 0).await;
+        assert_eq!(relay.metrics().held_upload_bytes(), 0);
+        let ends = [Counter::SessionsEndedClosed, Counter::SessionsEndedLost];
+        assert_eq!(ends.map(|end| relay.metrics().get(end)), [1, 1]);
     }
 
     #[tokio::test]

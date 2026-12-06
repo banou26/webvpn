@@ -151,6 +151,17 @@ pub trait Transport: Send + Sync + 'static {
     /// little flow credit until then grants the rest here. The default does nothing.
     fn admitted(&self) {}
 
+    /// An upper estimate, in bytes, of the client's upload the carrier holds that the relay has not read, which the
+    /// relay counts toward [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) about once a
+    /// second. `backlogged` is the number of the session's streams whose reader did not wait for data during the last
+    /// second: a stream whose destination stopped reading, or whose upload the policy paces, has data waiting all the
+    /// time, and one whose client is the slow side has almost none. The default counts nothing, for a carrier that
+    /// holds no upload of its own.
+    fn held_upload(&self, backlogged: usize) -> u64 {
+        let _ = backlogged;
+        0
+    }
+
     /// How the client's side ended the session, which the relay asks once the client's control stream, its datagrams
     /// or its connection ended, before it closes the session, and counts in the relay's metrics. The default, for a
     /// carrier that cannot tell, is [`Ended::Closed`].

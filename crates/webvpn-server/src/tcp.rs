@@ -496,6 +496,7 @@ pub(crate) mod tests {
             upload_budget: Arc::new(Semaphore::new(0)),
             lookup_slots,
             places: Arc::default(),
+            uploads: Default::default(),
         };
         (Arc::new(handle), replied)
     }

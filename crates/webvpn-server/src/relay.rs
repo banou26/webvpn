@@ -75,6 +75,19 @@ pub struct Config {
     /// The packets one IP tunnel takes from its client each second, past which they are dropped. A packet costs the
     /// relay as much to check and send whatever its size, so bytes alone do not bound it. `None` lifts the ceiling.
     pub max_tunnel_packets_per_second: Option<u32>,
+    /// The most client upload, in bytes, the relay keeps unread across all its sessions: what clients sent that the
+    /// relay has not passed on yet, as a socket whose destination stopped reading or whose upload the policy paces
+    /// leaves it. 1 GiB by default. It cannot be turned off, only set high.
+    ///
+    /// What counts is each session's upper estimate of what its carrier holds, refreshed about once a second: over
+    /// WebTransport a stream window for each stream whose reader did not wait for data during the last second, at most
+    /// the connection window, and over the WebSocket mux what the session's pool and control stream hold; and over
+    /// both, the UDP packets the session holds queued.
+    ///
+    /// The process holds more memory than the bytes counted: 1.1 to 1.4 times as much at one WebTransport session
+    /// (Chromium 156, measured 2026-12-06), and per connection what the count leaves out, such as datagrams not read
+    /// yet. Leave room for both.
+    pub max_held_upload_bytes: u64,
 }
 
 impl fmt::Debug for Config {
@@ -91,6 +104,7 @@ impl fmt::Debug for Config {
             .field("other_public_ports", &self.other_public_ports)
             .field("max_tunnels_per_session", &self.max_tunnels_per_session)
             .field("max_tunnel_packets_per_second", &self.max_tunnel_packets_per_second)
+            .field("max_held_upload_bytes", &self.max_held_upload_bytes)
             .finish()
     }
 }
@@ -112,6 +126,7 @@ impl Default for Config {
             // 20000 packets of 1500 bytes are 240 Mbit/s, more than one client's network stack sends, while 20000
             // tiny ones are a few Mbit/s whose checks and sends one core does in a few milliseconds
             max_tunnel_packets_per_second: Some(20_000),
+            max_held_upload_bytes: 1 << 30,
         }
     }
 }
@@ -359,13 +374,13 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
-    use webvpn_proto::{ClientPacket, ErrorCode, Hello, RelayPacket, MAX_RELAY_FRAME_BYTES};
+    use webvpn_proto::{ClientPacket, ErrorCode, Hello, RelayPacket, UdpPacket, MAX_RELAY_FRAME_BYTES};
 
     use super::*;
     use crate::metrics::Counter;
-    use crate::policy::{Basic, BasicSession, Refusal};
+    use crate::policy::{Basic, BasicSession, Direction, Proto, Refusal, Session, SocketKind};
     use crate::session::BYE_WAIT;
-    use crate::testing::{self, Client, Control, Opened, WAIT};
+    use crate::testing::{self, settled, Client, Control, Opened, WAIT};
 
     const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
     const GRACE: Duration = Duration::from_secs(1);
@@ -612,6 +627,115 @@ mod tests {
         within(long).await.unwrap();
         assert_eq!(start.elapsed(), GRACE + CLOSE_WAIT);
         drop(never_ends);
+    }
+
+    /// A policy that takes credentials, whose sessions hold every UDP packet a client sends, as a pace far behind it,
+    /// and fail on a credential and on a packet from a peer.
+    struct HoldsUdp;
+
+    struct HoldingUdp;
+
+    impl Policy for HoldsUdp {
+        type Session = HoldingUdp;
+
+        fn auth(&self) -> Auth {
+            Auth::Optional
+        }
+
+        fn admit(&self, _: IpAddr) -> Result<HoldingUdp, Refusal> {
+            Ok(HoldingUdp)
+        }
+    }
+
+    impl Session for HoldingUdp {
+        type Permit = ();
+
+        fn authenticate(&self, _credential: &[u8]) -> Result<(), Refusal> {
+            panic!("the test's policy fails on a credential")
+        }
+
+        fn open_socket(&self, _kind: SocketKind) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        fn check_egress(&self, _proto: Proto, _target: SocketAddr) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        fn check_bind(&self, _proto: Proto, _local: SocketAddr) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        fn relayed(&self, direction: Direction, _bytes: usize) -> impl Future<Output = ()> + Send {
+            assert_eq!(direction, Direction::Up, "the test's policy fails on a packet from a peer");
+            std::future::pending()
+        }
+    }
+
+    // A session's estimate counts in the relay's sum until it ends, however it ends, and the sessions that hold
+    // anything are counted right on the way.
+    #[tokio::test]
+    async fn a_session_s_held_upload_goes_back_however_the_session_ends() {
+        const SESSIONS: u64 = 6;
+        let relay = Relay::new(HoldsUdp, Config::default());
+        let holding = |relay: &Relay<HoldsUdp>| relay.metrics().held_upload_sessions();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut sessions = Vec::new();
+        for _ in 0..SESSIONS {
+            let mut open = open(&relay).await;
+            let local = open.bind().await;
+            for _ in 0..20 {
+                let mut datagram = Vec::new();
+                UdpPacket { socket: 0, remote: Some(peer.local_addr().unwrap()), data: &[0; 60_000] }
+                    .encode(&mut datagram);
+                open.client.send_datagram(datagram);
+            }
+            sessions.push((open, local));
+        }
+        settled("every session holding", || holding(&relay) == SESSIONS).await;
+        assert!(relay.metrics().held_upload_bytes() > SESSIONS * 60_000, "{}", relay.metrics().held_upload_bytes());
+
+        let (mut closed, _) = sessions.pop().unwrap();
+        closed.control.finish().await;
+        assert_eq!(testing::bye(&mut closed.control, &mut closed.client).await.0, close::NORMAL);
+        settled("a session the client ended", || holding(&relay) == SESSIONS - 1).await;
+
+        let (mut broken, _) = sessions.pop().unwrap();
+        broken.control.send(ClientPacket::Hello(Hello::new(0, "client under test"))).await;
+        assert_eq!(testing::bye(&mut broken.control, &mut broken.client).await.0, close::PROTOCOL_ERROR);
+        settled("a session the relay closed", || holding(&relay) == SESSIONS - 2).await;
+
+        // the session keeps going with nothing held
+        let (mut failed_socket, local) = sessions.pop().unwrap();
+        peer.send_to(b"answer", local).unwrap();
+        settled("a session whose socket's task failed", || holding(&relay) == SESSIONS - 3).await;
+        let closed = RelayPacket::Closed { socket: 0, code: ErrorCode::OTHER };
+        assert_eq!(within(failed_socket.control.next()).await, Some(closed));
+        assert_eq!(failed_socket.ask(ClientPacket::AuthClear { id: 2 }).await, RelayPacket::Ok { id: 2 });
+
+        let (mut failed, _) = sessions.pop().unwrap();
+        failed.control.send(ClientPacket::Auth { id: 3, credential: b"credential".to_vec() }).await;
+        assert!(within(failed.serving).await.unwrap_err().is_panic());
+        settled("a session whose task failed", || holding(&relay) == SESSIONS - 4).await;
+
+        // as a carrier drops a session's task
+        let (dropped, _) = sessions.pop().unwrap();
+        dropped.serving.abort();
+        settled("a session whose task was dropped", || holding(&relay) == SESSIONS - 5).await;
+
+        let (stopped, _) = sessions.pop().unwrap();
+        within(relay.stop(GRACE)).await;
+        within(stopped.serving).await.unwrap();
+        within(failed_socket.serving).await.unwrap();
+        settled("the stopped relay", || holding(&relay) == 0 && relay.metrics().held_upload_bytes() == 0).await;
+
+        // one turned away is never counted
+        let refusing = Relay::new(Refusing("full".into()), Config::default());
+        let (mut client, serving) = arrive(&refusing);
+        let mut control = client.control().await;
+        assert_eq!(testing::bye(&mut control, &mut client).await.0, close::SESSION_LIMIT);
+        within(serving).await.unwrap();
+        assert_eq!((refusing.metrics().held_upload_sessions(), refusing.metrics().held_upload_bytes()), (0, 0));
     }
 
     #[tokio::test]

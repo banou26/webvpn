@@ -9,6 +9,7 @@ mod e2e;
 pub mod egress;
 mod flow;
 mod hairpin;
+mod held;
 mod listener;
 mod metrics;
 mod packet;

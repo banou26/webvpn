@@ -303,6 +303,12 @@ impl Transport for WtTransport {
         self.connection.quic_connection().set_receive_window(quinn::VarInt::from_u32(CONNECTION_WINDOW));
     }
 
+    /// A stream window for each backlogged stream, and the connection window at most: what quinn lets the client send
+    /// past what the relay read. quinn tells neither what each stream holds nor what the connection does.
+    fn held_upload(&self, backlogged: usize) -> u64 {
+        (u64::from(STREAM_WINDOW) * backlogged as u64).min(u64::from(CONNECTION_WINDOW))
+    }
+
     /// Reads the QUIC connection's close. A close with no error, as a browser's close of its session, is
     /// [`Ended::Closed`], and so is a connection still open, whose client ended only its streams. A close with an error
     /// is [`Ended::Failed`], and its code and reason are logged at debug level. Any other end, a timeout or a reset, is
@@ -402,6 +408,7 @@ mod tests {
     use crate::relay::{Config, STOPPING};
     use crate::tcp::tests::{answer, answers_then_resets, code};
     use crate::tcp::{DRAIN_QUIET, PEER_RESET_CLOSE_LIMIT, PEER_RESET_DISCARD_BYTES};
+    use crate::testing::settled;
     use crate::transport::{with_prefix, SOCKET_STREAM_SETUP_TIMEOUT};
 
     /// How long a client waits on the relay before the test fails.
@@ -1737,6 +1744,49 @@ mod tests {
             assert_eq!(reset_code(&mut recv).await, 0x52e4_a40f_a8db);
         }
         assert_eq!(control.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
+    }
+
+    /// Binds a UDP socket and sends `packets` datagrams of 1000 bytes on it, which a policy that holds uploads keeps
+    /// queued as far as the socket's queue holds them.
+    async fn queue_udp(connection: &Connection, control: &mut Control<SendStream, RecvStream>, packets: usize) {
+        let RelayPacket::Socket { socket, .. } = control.ask(ClientPacket::UdpBind { id: 1, local: loopback() }).await
+        else {
+            panic!("the bind was not answered with its socket");
+        };
+        let remote = Some((Ipv4Addr::LOCALHOST, 9).into());
+        for _ in 0..packets {
+            let mut datagram = Vec::new();
+            UdpPacket { socket, remote, data: &[0; 1000] }.encode(&mut datagram);
+            connection.send_datagram(datagram).unwrap();
+        }
+    }
+
+    // However the client's side ends a session, the relay's sum gives back what the session held.
+    #[tokio::test]
+    async fn a_session_s_held_upload_goes_back_when_its_client_closes_fails_or_is_lost() {
+        let served = served(HoldingUploads, Config::default());
+        let holding = || served.relay.metrics().held_upload_sessions();
+        let (closing, mut closing_control) = served.open().await;
+        queue_udp(&closing, &mut closing_control, 120).await;
+        let (failing, mut failing_control) = served.open().await;
+        queue_udp(&failing, &mut failing_control, 120).await;
+        let (through, cut) = path(served.address, Duration::ZERO).await;
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(quinn::VarInt::from_u32(1000).into()));
+        transport.keep_alive_interval(Some(Duration::from_millis(100)));
+        let (lost, mut lost_control) = open_at(&served, through, transport).await;
+        queue_udp(&lost, &mut lost_control, 120).await;
+        settled("every session holding", || holding() == 3).await;
+
+        closing.close(VarInt::from_u32(0), b"");
+        settled("a session its client closed", || holding() == 2).await;
+        failing.close(VarInt::from_u32(0x105), b"");
+        settled("a session its client closed with an error", || holding() == 1).await;
+        cut.store(true, Ordering::Relaxed);
+        settled("a session whose client was lost", || holding() == 0).await;
+        assert_eq!(served.relay.metrics().held_upload_bytes(), 0);
+        let ends = [Counter::SessionsEndedClosed, Counter::SessionsEndedFailed, Counter::SessionsEndedLost];
+        assert_eq!(ends.map(|end| served.relay.metrics().get(end)), [1, 1, 1]);
     }
 
     #[tokio::test]

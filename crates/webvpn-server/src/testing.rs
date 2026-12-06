@@ -20,6 +20,16 @@ pub(crate) const WAIT: Duration = Duration::from_secs(5);
 /// The bytes each direction of a stream holds unread before its writer waits.
 pub(crate) const STREAM_BUFFER: usize = 64 * 1024;
 
+/// Resolves once `done` holds, and fails the test, naming `what`, if it does not within [`WAIT`].
+pub(crate) async fn settled(what: &str, done: impl Fn() -> bool) {
+    let settled = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    assert!(timeout(WAIT, settled).await.is_ok(), "{what} did not settle in time");
+}
+
 impl SendHalf for DuplexStream {}
 
 /// Which [`Transport`] method opened a stream.
