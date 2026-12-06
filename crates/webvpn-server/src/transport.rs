@@ -59,10 +59,11 @@ pub enum Ended {
 /// [`Transport::upload_windows`] gives them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UploadWindows {
-    /// What every session may send across its streams past what the relay read, outside the relay's budget: what a
-    /// session keeps until its uploads need more.
+    /// What every session may send across its streams past what the relay read: what a session keeps until its
+    /// uploads need more.
     pub small: u64,
-    /// What a client may send on one stream past what the relay read of it.
+    /// What a client may send on one stream past what the relay read of it, and how much of a session's window is
+    /// outside the relay's budget.
     pub stream: u64,
     /// The most a session's window grows to.
     pub most: u64,
@@ -163,7 +164,7 @@ pub trait Transport: Send + Sync + 'static {
     /// The windows of the carrier's flow control for the client's upload, for a carrier that lets its client send what
     /// it was granted however long the relay leaves it unread, and never takes credit back, as QUIC does. The relay
     /// then sizes each session's window itself with [`set_upload_window`](Transport::set_upload_window), from `small`
-    /// as its uploads need, and counts what it granted above `small` toward
+    /// as its uploads need, and counts what it reserved above `stream` toward
     /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes). The default, `None`, is a carrier that
     /// holds no more than [`held_upload`](Transport::held_upload) says.
     fn upload_windows(&self) -> Option<UploadWindows> {

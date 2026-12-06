@@ -137,8 +137,7 @@ pub enum Counter {
     WsPoolResets,
     /// Streams a client opened that the protocol has no use for, which the relay stopped at once.
     ClientStreamsStopped,
-    /// WebTransport sessions the relay closed with `SESSION_LIMIT` because they kept more than 4 MiB of window, one
-    /// stream window, and stayed over their share of
+    /// WebTransport sessions the relay closed with `SESSION_LIMIT` because they kept more window than their share of
     /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) for about 3 seconds while it was short
     /// of it. They count in [`SessionsEndedRelay`](Counter::SessionsEndedRelay) too.
     HeldUploadCloses,
@@ -442,8 +441,8 @@ impl Metrics {
             "webvpn_held_upload_bytes",
             "gauge",
             "Client upload the relay may hold unread, as it counts it toward its budget: for each WebTransport session \
-             the window granted above the 1 MiB every session keeps, for each WebSocket session what it holds, and the \
-             UDP packets queued.",
+             the window reserved above its first 4 MiB, for each WebSocket session what it holds, and the UDP packets \
+             queued.",
             &[("", self.held_upload_bytes())],
         );
         family(
@@ -471,8 +470,8 @@ impl Metrics {
         family(
             "webvpn_held_upload_closed_sessions_total",
             "counter",
-            "WebTransport sessions closed since start because they kept more than 4 MiB of window and stayed over \
-             their share of the budget for held upload for about 3 seconds while the relay was short of it.",
+            "WebTransport sessions closed since start because they kept more window than their share of the budget for \
+             held upload for about 3 seconds while the relay was short of it.",
             &[("", get(HeldUploadCloses))],
         );
         family(

@@ -80,15 +80,19 @@ pub struct Config {
     /// the policy slows in [`Session::relayed`](crate::Session::relayed) counts the same way, since the relay holds its
     /// data meanwhile. 1 GiB by default. It cannot be turned off, only set high.
     ///
-    /// Over WebTransport, what counts is the flow-control window each session was granted above the 1 MiB every session
-    /// keeps: its client may send that much past what the relay read, whatever it sends, and no more. This holds only
-    /// for an endpoint made from `webtransport::server_config`, which grants that 1 MiB at the handshake. A session
-    /// keeps its 1 MiB until its uploads need more. It is then granted a stream window, 4 MiB, for an upload, and for
-    /// sockets whose upload waits unread 9.1 MiB for the first and about 4.6 MiB more for each one after it, up to
-    /// 64 MiB. Each raise is taken from the budget, and a raise that does not fit in what is left waits. A lowered
-    /// window stays granted until the client has uploaded that much again, so it counts until then: a session that has
-    /// uploaded keeps about 3 MiB of the budget until it ends or uploads that much again, also while it is idle. The
-    /// 1 MiB of each session, as the 1 MiB of each connection still setting up, is outside the budget.
+    /// Over WebTransport, what counts is the flow-control window each session reserved above its first 4 MiB: its
+    /// client may send its window past what the relay read, whatever it sends, and no more. A session's first 4 MiB is
+    /// outside the budget: it keeps 1 MiB until it uploads, and is then granted a stream window, 4 MiB. Past that, it
+    /// is granted window for sockets whose upload waits unread, as when their destination stopped reading or the
+    /// policy slows their upload: 9.1 MiB for the first and about 4.6 MiB more for each one after it, up to 64 MiB.
+    /// That takes about 5 MiB of the budget for one such socket, and 60 MiB for 13 or more. Each raise takes from the
+    /// budget what it adds above 4 MiB, and a raise that does not fit in what is left waits. A lowered window stays
+    /// granted until the client has uploaded that much again, so a session keeps what it was granted above 4 MiB until
+    /// then, or until it ends.
+    ///
+    /// So the WebTransport stream data clients may leave unread is at most this budget, plus 4 MiB for each admitted
+    /// session, plus 1 MiB for each connection still setting up. This holds only for an endpoint made from
+    /// `webtransport::server_config`, which grants that 1 MiB at the handshake.
     ///
     /// While no socket of a WebTransport session waits unread, its uploads share its one stream window: two uploads at
     /// once move 4 MiB a round trip between them. A browser sends less than that. A client faster than a browser that
@@ -98,40 +102,38 @@ pub struct Config {
     /// up to 72 MiB, its 64 MiB pool, 4 MiB on its control stream and 4 MiB of datagrams. Over both carriers, the UDP
     /// packets a session holds queued count too, up to 1 MiB. Those are counted after the fact, at each look of the
     /// session, about every 300 ms. So the count can pass the budget by what the WebSocket sessions hold, up to 72 MiB
-    /// each, until each of them has its next look over its share, where it resets streams down to its share, and by the
-    /// UDP packets queued, up to 1 MiB a session.
+    /// each, until each of them has its next look over its share, where it resets socket streams down to its share, and
+    /// by the UDP packets queued, up to 1 MiB a session. A WebSocket session at or under its share keeps what it holds,
+    /// and only socket streams are reset, never its control stream or its datagrams, so the count can stay over the
+    /// budget for as long as they hold it.
     ///
     /// The relay is short of its budget while a raise waits or the count is over it. A session that counts more than
     /// its share then loses sockets. The share is this divided by the sessions that count anything or wait for a raise.
     /// Over WebTransport the session resets its sockets backlogged the longest, one for each stream window it is over,
-    /// and its window is lowered toward its share. Over the WebSocket mux it resets the stream that holds the most,
-    /// until it is at or under its share. Since a raise waits rather than pass the budget, these resets can come while
-    /// the count sits at the budget. A session that waits is granted what fits of its own share. A session at or under
-    /// its share loses nothing, and no session is refused for it.
+    /// and its window is lowered toward 4 MiB and its share. Over the WebSocket mux it resets the socket stream that
+    /// holds the most, until it is at or under its share. Since a raise waits rather than pass the budget, these resets
+    /// can come while the count sits at the budget. A session that waits is granted what fits of 4 MiB and its share. A
+    /// session at or under its share loses nothing, and no session is refused for it.
     ///
-    /// A WebTransport session is closed with `SESSION_LIMIT` only when its window is more than one stream window,
-    /// 4 MiB, so more than 3 MiB of the budget, and it stays over its share for about 3 seconds, as when its client
-    /// does not upload enough to give the window back. What counts is the window the relay granted, not what the
-    /// client sent, so this holds also when its sockets were already reset. A session whose window is 4 MiB or less,
-    /// as one that has uploaded and gone idle, has its window lowered and is never closed for it.
+    /// A WebTransport session over its share that does not give its window back within about 3 seconds, as when its
+    /// client does not upload enough, is closed with `SESSION_LIMIT`. What counts is the window the relay granted, not
+    /// what the client sent, so this holds also when its sockets were already reset. A session that reserved no more
+    /// than its first 4 MiB, as one that has uploaded and gone idle, counts nothing and is never closed for it.
     ///
-    /// Size it at about 3 MiB for each open session that has uploaded, not only for those that upload at once, plus up
-    /// to 64 MiB for each session expected to keep 13 or more sockets backlogged. When it is spent, later uploads are
-    /// not refused: their sessions keep the 1 MiB window while their raise waits. Their uploads then move about 1 MiB a
-    /// round trip, which is slower on a long path, and a socket whose destination stopped reading holds up the
-    /// session's other uploads sooner. At 0, every WebSocket session's streams are reset whenever they hold anything.
+    /// Size it as what all sessions together may keep waiting in backlogged sockets: about 5 MiB for a session with one
+    /// such socket, up to 60 MiB for one with 13 or more. When it is spent, later uploads are not refused and keep
+    /// their speed, since a session's first 4 MiB takes nothing from it. A session whose backlogged sockets need more
+    /// keeps the window it has while its raise waits, and its other uploads and requests can then wait behind those
+    /// sockets until they drain, its client resets them or room comes back. At 0, every WebSocket session's socket
+    /// streams are reset whenever they hold anything.
     ///
     /// [`Metrics::held_upload_waiting`](crate::Metrics::held_upload_waiting) counts the sessions whose raise waits.
-    /// Above 0 for long, the budget is small for the load, and
-    /// [`Metrics::held_upload_bytes`](crate::Metrics::held_upload_bytes) is near it. When
-    /// [`Counter::HeldUploadResets`](crate::Counter::HeldUploadResets) rises too, sessions over their share lose
-    /// backlogged sockets. When it does not, no session over its share has a backlogged socket to reset: the budget is
-    /// held by sessions at or under their share, and by windows that only their clients' uploads give back, such as the
-    /// 3 MiB of each session that has uploaded. A larger budget lets the waiting sessions' windows grow.
+    /// Above 0 for long, with [`Metrics::held_upload_bytes`](crate::Metrics::held_upload_bytes) near the budget, the
+    /// budget is small for the load: a larger one lets their windows grow.
     ///
-    /// The process holds more memory than the bytes counted: 1.1 to 1.4 times as much at one WebTransport session
-    /// (Chromium 156, measured 2026-12-06), and per connection what the count leaves out, such as the datagrams a
-    /// WebTransport connection has not read yet. Leave room for both.
+    /// The process holds more memory than the count, which leaves out the first 4 MiB of each WebTransport session, the
+    /// 1 MiB of each connection in setup, and what a connection holds outside its streams, such as the datagrams a
+    /// WebTransport connection has not read yet. Leave room for it.
     pub max_held_upload_bytes: u64,
 }
 
@@ -318,8 +320,9 @@ impl<P: Policy> Relay<P> {
     ///
     /// The session is closed with:
     /// - `RESTARTING` once [`stop`](Self::stop) was called, before the policy is asked;
-    /// - `SESSION_LIMIT` when [`Config::max_pending_sessions`] sessions are setting up already, and with the policy's
-    ///   message when [`Policy::admit`] refuses it;
+    /// - `SESSION_LIMIT` when [`Config::max_pending_sessions`] sessions are setting up already, with the policy's
+    ///   message when [`Policy::admit`] refuses it, and over WebTransport when the session kept more window than its
+    ///   share of [`Config::max_held_upload_bytes`] for about 3 seconds;
     /// - `PROTOCOL_ERROR` when its setup, from this call to the client's hello, takes longer than
     ///   [`Config::setup_timeout`] or the client breaks the protocol, and `VERSION_MISMATCH` when the client's
     ///   version does not suit;
