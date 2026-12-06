@@ -30,11 +30,11 @@ pub(crate) const PERIOD: Duration = Duration::from_millis(300);
 /// pauses between two bursts keeps its window.
 pub(crate) const LOWER_AFTER: u32 = 4;
 
-/// The periods in a row a session that reserved more than one stream window may stay over its share of the budget
-/// while the relay is short of it, before it is closed. The sockets it resets are read off as they go, which counts at
-/// its next look, and what its window still owes its client is paid back as the client sends more: 3 seconds let a
-/// client that sends at least that much in that time keep its session, and close one that sends nothing more, whose
-/// window the relay can never take back.
+/// The periods in a row a session may stay over its share of the budget while the relay is short of it, before it is
+/// closed. Over a carrier with windows, a session over its share has reserved more than one stream window. The sockets
+/// it resets are read off as they go, which counts at its next look, and what its window still owes its client is paid
+/// back as the client sends more: 3 seconds let a client that sends at least that much in that time keep its session,
+/// and close one that sends nothing more, whose window the relay can never take back.
 pub(crate) const OVER_PERIODS: u32 = 10;
 
 /// The look after one due at `next` that came at `now`, and the periods from `next` to it. Looks keep to one grid of
@@ -53,8 +53,8 @@ pub(crate) struct Uploads {
     reads: Arc<Reads>,
     /// The marks of the streams of the session's TCP sockets and IP tunnels, one for each reader still there.
     streams: Mutex<Vec<Weak<Mark>>>,
-    /// Cancelled when the session stayed over its share of the budget, with more than one stream window reserved, for
-    /// [`OVER_PERIODS`] periods in a row, which closes it.
+    /// Cancelled when the session stayed over its share of the budget for [`OVER_PERIODS`] periods in a row, which
+    /// closes it.
     pub over: CancellationToken,
     /// The looks the watch took, which a test reads to tell that it rests.
     #[cfg(test)]
@@ -422,10 +422,10 @@ fn short(metrics: &Metrics, budget: u64) -> bool {
 /// While the relay is short of its budget, a session over its share, the budget divided by the sessions that count
 /// anything or wait for room, loses sockets and window, and a session at or under its share loses nothing. Over a
 /// carrier with windows, it resets the sockets backlogged the longest, one for each stream window it is over, lowers
-/// its window toward one stream window and its share, and is closed after [`OVER_PERIODS`] periods still over it with
-/// more than one stream window reserved; a session that waits takes what fits of one stream window and its share. Over
-/// another carrier, it resets the stream that holds the most until it is at or under its share, or, where the carrier
-/// cannot tell, one socket backlogged the longest at each look.
+/// its window toward one stream window and its share, and is closed after [`OVER_PERIODS`] periods still over it; a
+/// session that waits takes what fits of one stream window and its share. Over another carrier, it resets the stream
+/// that holds the most until it is at or under its share, or, where the carrier cannot tell, one socket backlogged the
+/// longest at each look.
 ///
 /// It runs in a task of its own: the session's loop waits on its client to read the control stream before it reads
 /// the next request, so a client that reads nothing there would hold the loop, and with it anything done there.
@@ -534,9 +534,7 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
             }
             backlogged = kept;
             window.lower(window.wanted(kept, uploading).min(window.sizes.stream + share), transport, reads);
-            // one upload reserves a stream window, which a client that uploads nothing more never gives back: a session
-            // that reserved no more than that is lowered, never closed, so that it keeps its downloads
-            over = if window.reserved() > window.sizes.stream { over + periods } else { 0 };
+            over += periods;
             if over >= OVER_PERIODS {
                 uploads.over.cancel();
             }
