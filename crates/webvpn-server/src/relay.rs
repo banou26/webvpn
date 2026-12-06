@@ -76,35 +76,41 @@ pub struct Config {
     /// relay as much to check and send whatever its size, so bytes alone do not bound it. `None` lifts the ceiling.
     pub max_tunnel_packets_per_second: Option<u32>,
     /// The most client upload, in bytes, the relay lets its sessions leave unread, across all of them: what clients
-    /// sent that the relay has not passed on yet, as a socket whose destination stopped reading or whose upload the
-    /// policy paces leaves it. 1 GiB by default. It cannot be turned off, only set high.
+    /// sent that the relay has not passed on yet, as a socket whose destination stopped reading leaves it. An upload
+    /// the policy slows in [`Session::relayed`](crate::Session::relayed) counts the same way, since the relay holds its
+    /// data meanwhile. 1 GiB by default. It cannot be turned off, only set high.
     ///
     /// Over WebTransport, what counts is the flow-control window each session was granted above the 1 MiB every session
-    /// keeps: its client may send that much past what the relay read, whatever it sends, and no more. A session keeps
-    /// its 1 MiB until its uploads need more, and is then granted a stream window, 4 MiB, for an upload, and one more
-    /// for each socket whose upload waits unread, up to 64 MiB. A raise that does not fit in what is left of the budget
-    /// waits. A lowered window stays granted until the client sent that much more, so it counts until then. The 1 MiB
-    /// of each session, as the 1 MiB of each connection still setting up, is outside the budget. Over the WebSocket
-    /// mux, what counts is what the session's pool, control stream and datagrams not read yet hold. Over both, the UDP
-    /// packets a session holds queued count too.
+    /// keeps: its client may send that much past what the relay read, whatever it sends, and no more. This holds only
+    /// for an endpoint made from `webtransport::server_config`, which grants that 1 MiB at the handshake. A session
+    /// keeps its 1 MiB until its uploads need more. It is then granted a stream window, 4 MiB, for an upload, and for
+    /// sockets whose upload waits unread 9.1 MiB for the first and about 4.6 MiB more for each one after it, up to
+    /// 64 MiB. Each raise is taken from the budget, and a raise that does not fit in what is left waits. A lowered
+    /// window stays granted until the client has uploaded that much again, so it counts until then. The 1 MiB of each
+    /// session, as the 1 MiB of each connection still setting up, is outside the budget.
     ///
     /// While no socket of a WebTransport session waits unread, its uploads share its one stream window: two uploads at
     /// once move 4 MiB a round trip between them. A browser sends less than that. A client faster than a browser that
     /// uploads on several sockets at once moves no more.
     ///
-    /// While a raise waits or the sessions count more than this, a session that counts more than its share, this
-    /// divided by the sessions that count anything or wait for a raise, resets sockets: over WebTransport the ones
-    /// backlogged the longest, one for each stream window it is over, and its window is lowered toward its share; over
-    /// the WebSocket mux the stream that holds the most, until the session is at or under its share. A WebTransport
-    /// session still over its share 3 seconds later, whose client did not send what its lowered window still owes, is
-    /// closed with `SESSION_LIMIT`. A session that waits is granted what fits of its own share. A session at or under
-    /// its share loses nothing, and no session is refused for it.
+    /// Over the WebSocket mux, what counts is what the session's pool, control stream and datagrams not read yet hold.
+    /// Over both carriers, the UDP packets a session holds queued count too. Those are counted after the fact, at the
+    /// session's next look, about every 300 ms, so the count can pass the budget until then.
     ///
-    /// Each WebTransport session that uploads takes about 3 MiB of it, so a budget of 3 MiB for each session that
-    /// uploads at once lets them all keep their speed. With a very small budget, a WebTransport session keeps little
-    /// more than its 1 MiB: its uploads move about that much a round trip, and a socket whose destination stopped
-    /// reading can hold up its other uploads. At 0, every WebSocket session's streams are reset whenever they hold
-    /// anything.
+    /// The relay is short of its budget while a raise waits or the count is over it. A session that counts more than
+    /// its share then loses sockets. The share is this divided by the sessions that count anything or wait for a raise.
+    /// Over WebTransport the session resets its sockets backlogged the longest, one for each stream window it is over,
+    /// and its window is lowered toward its share. Over the WebSocket mux it resets the stream that holds the most,
+    /// until it is at or under its share. Since a raise waits rather than pass the budget, these resets can come while
+    /// the count sits at the budget. A WebTransport session still over its share after about 3 seconds is closed with
+    /// `SESSION_LIMIT`. Its window stays granted until its client uploads that much again, so a session that went idle
+    /// after a large backlog can be closed this way. A session that waits is granted what fits of its own share. A
+    /// session at or under its share loses nothing, and no session is refused for it.
+    ///
+    /// Size it at about 3 MiB for each session that uploads at once, and up to 64 MiB for each session expected to keep
+    /// 13 or more sockets backlogged. With a very small budget, a WebTransport session keeps little more than its
+    /// 1 MiB: its uploads move about that much a round trip, and a socket whose destination stopped reading can hold
+    /// up its other uploads. At 0, every WebSocket session's streams are reset whenever they hold anything.
     ///
     /// The process holds more memory than the bytes counted: 1.1 to 1.4 times as much at one WebTransport session
     /// (Chromium 156, measured 2026-12-06), and per connection what the count leaves out, such as the datagrams a

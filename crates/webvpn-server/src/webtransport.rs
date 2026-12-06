@@ -345,6 +345,10 @@ impl Transport for WtTransport {
 /// reports at once, while every place is taken and from the moment [`Relay::stop`] is called. Every accepted session
 /// goes to the relay, which admits it or closes it with its code: see [`Relay::serve`].
 ///
+/// Make `endpoint` from [`server_config`]. The relay bounds what each client may send it unread, toward
+/// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes), from the window that config grants at the
+/// handshake, so the budget holds for such an endpoint only: quinn's own default puts no bound on a connection.
+///
 /// Returns once the stop began, every connection it took ended and the relay holds no session of any carrier (or
 /// its stop gave up waiting for them), after giving the endpoint up to 2 seconds to send the closes still owed
 /// (`Endpoint::wait_idle`). So a relay that still holds another carrier's sessions through its grace keeps refusing
