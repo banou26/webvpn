@@ -1644,7 +1644,7 @@ mod tests {
     // The client's own flow control says what the relay holds: a client may send a stream window on a stream and a
     // connection window in all past what the relay read, which is one pump read on each socket here.
     #[tokio::test]
-    async fn uploads_held_toward_destinations_that_never_read_take_a_stream_window_each_and_a_connection_window_in_all() {
+    async fn uploads_toward_destinations_that_never_read_take_a_stream_window_each_and_a_connection_window_in_all() {
         const SOCKETS: usize = 32;
         let (stream, connection) = (STREAM_WINDOW as usize, CONNECTION_WINDOW as usize);
         let destination = holds_connections().await;

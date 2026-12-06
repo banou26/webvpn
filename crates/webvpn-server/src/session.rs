@@ -997,9 +997,9 @@ pub(crate) async fn read_upload_stream(
     read_upload_frames(stream, queue, budget, metrics).await
 }
 
-/// Reads `[u32 length][UdpPacket]` from a UDP socket's upload, past its socket id, until the client finishes it. A frame
-/// over the limit ends this stream only; a packet that cannot be read, or that the budget cannot hold, is dropped
-/// alone.
+/// Reads `[u32 length][UdpPacket]` from a UDP socket's upload, past its socket id, until the client finishes it. A
+/// frame over the limit ends this stream only; a packet that cannot be read, or that the budget cannot hold, is
+/// dropped alone.
 async fn read_upload_frames(
     stream: &mut (impl AsyncRead + Unpin),
     queue: &mpsc::Sender<QueuedDatagram>,
