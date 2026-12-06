@@ -32,9 +32,6 @@ pub(crate) struct Uploads {
     /// The marks of the streams that carry the upload of the session's sockets, one for each reader still there.
     streams: Mutex<Vec<Weak<Mark>>>,
     control: Arc<Mark>,
-    /// Cancelled when the session holds more than its share with only its control stream left backlogged, which ends
-    /// the session: its loop waits on a client that reads nothing there.
-    pub over: CancellationToken,
 }
 
 impl Uploads {
@@ -169,7 +166,7 @@ impl Drop for Holding<'_> {
 /// While the relay's sum is over its budget and the estimate over the budget divided by the sessions that hold
 /// anything, it resets sockets until the estimate is at or under that share: the stream the carrier says holds the
 /// most, or else the socket backlogged the longest. The shares add up to the budget, so a session at or under its
-/// share is never the one reset. A session left over its share with only its control stream backlogged is ended.
+/// share is never the one reset.
 ///
 /// It runs in a task of its own: the session's loop waits on its client to read the control stream before it reads
 /// the next request, so a client that reads nothing there would hold the loop, and with it an estimate refreshed there.
@@ -215,9 +212,6 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
                     None => break,
                 },
             }
-        }
-        if planned > share && control {
-            session.uploads.over.cancel();
         }
     }
 }

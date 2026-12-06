@@ -86,8 +86,8 @@ pub struct Config {
     ///
     /// While the sum is over this, a session whose estimate is over this divided by the sessions that hold anything
     /// resets sockets, the longest backlogged first and over the WebSocket mux the one that holds the most, until it is
-    /// at or under that share, and is closed with `SESSION_LIMIT` when only its control stream is left backlogged. A
-    /// session at or under its share loses nothing, and no session is refused for it.
+    /// at or under that share or has no socket left to reset. A session at or under its share loses nothing, and no
+    /// session is refused for it.
     ///
     /// The process holds more memory than the bytes counted: 1.1 to 1.4 times as much at one WebTransport session
     /// (Chromium 156, measured 2026-12-06), and per connection what the count leaves out, such as the datagrams a

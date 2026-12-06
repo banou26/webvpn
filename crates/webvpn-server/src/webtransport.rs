@@ -409,7 +409,6 @@ mod tests {
     use crate::metrics::{Counter, Metrics};
     use crate::policy::{Basic, BasicSession, Direction, Proto, Refusal, Session, Slot, SocketKind};
     use crate::relay::{Config, STOPPING};
-    use crate::session::HELD_OVER;
     use crate::tcp::tests::{answer, answers_then_resets, code};
     use crate::tcp::{DRAIN_QUIET, PEER_RESET_CLOSE_LIMIT, PEER_RESET_DISCARD_BYTES};
     use crate::testing::settled;
@@ -2017,21 +2016,25 @@ mod tests {
     }
 
     // A client that sends requests and reads no answer holds the session's loop, and its requests wait unread on the
-    // control stream: over the budget, a session left over its share with nothing to reset but that stream is closed.
+    // control stream, which the relay cannot reset: the session is not closed for them, and answers them all once its
+    // client reads.
     #[tokio::test]
-    async fn a_session_over_its_share_with_only_its_control_stream_backlogged_is_closed_with_session_limit() {
+    async fn a_session_whose_client_reads_no_answer_is_not_closed_for_the_requests_it_left_unread() {
+        const REQUESTS: u32 = 5000;
         let served = served(local(), Config { max_held_upload_bytes: 1 << 20, ..Config::default() });
         let mut narrow = quinn::TransportConfig::default();
         narrow.stream_receive_window(quinn::VarInt::from_u32(4096));
         let (client, mut control) = open_with(&served, narrow).await;
         let mut requests = Vec::new();
-        for id in 0..5000 {
+        for id in 0..REQUESTS {
             ClientPacket::AuthClear { id }.encode(&mut requests);
         }
         within(control.send.write_all(&requests)).await.unwrap();
-        let (code, reason) = closed(Ok(client)).await;
-        assert_eq!((code, reason.as_str()), (u64::from(close::SESSION_LIMIT), HELD_OVER));
-        assert_eq!(served.relay.metrics().get(Counter::SessionsEndedRelay), 1);
+        assert!(timeout(WAIT, client.closed()).await.is_err(), "the session was closed");
+        for id in 0..REQUESTS {
+            assert_eq!(control.next().await, RelayPacket::Ok { id });
+        }
+        assert_eq!(served.relay.metrics().get(Counter::SessionsEndedRelay), 0);
     }
 
     /// Binds a UDP socket and sends `packets` datagrams of 1000 bytes on it, which a policy that holds uploads keeps
