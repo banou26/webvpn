@@ -30,11 +30,12 @@ pub(crate) const PERIOD: Duration = Duration::from_millis(300);
 /// pauses between two bursts keeps its window.
 pub(crate) const LOWER_AFTER: u32 = 4;
 
-/// The periods in a row a session may stay over its share of the budget while the relay is short of it, before it is
-/// closed. The sockets it resets are read off as they go, which counts at its next look, and what its window still
-/// owes its client is paid back as the client sends more: 3 seconds let a client that sends at least that much in
-/// that time keep its session, and close one that sends nothing more, whose window the relay can never take back.
-const OVER_PERIODS: u32 = 10;
+/// The periods in a row a session that reserved more than one stream window may stay over its share of the budget
+/// while the relay is short of it, before it is closed. The sockets it resets are read off as they go, which counts at
+/// its next look, and what its window still owes its client is paid back as the client sends more: 3 seconds let a
+/// client that sends at least that much in that time keep its session, and close one that sends nothing more, whose
+/// window the relay can never take back.
+pub(crate) const OVER_PERIODS: u32 = 10;
 
 /// The look after one due at `next` that came at `now`, and the periods from `next` to it. Looks keep to one grid of
 /// periods however late each comes, so that a busy relay stretches no session's periods, and a look more than a period
@@ -52,8 +53,8 @@ pub(crate) struct Uploads {
     reads: Arc<Reads>,
     /// The marks of the streams of the session's TCP sockets and IP tunnels, one for each reader still there.
     streams: Mutex<Vec<Weak<Mark>>>,
-    /// Cancelled when the session stayed over its share of the budget for [`OVER_PERIODS`] periods in a row, which
-    /// closes it.
+    /// Cancelled when the session stayed over its share of the budget, with more than one stream window reserved, for
+    /// [`OVER_PERIODS`] periods in a row, which closes it.
     pub over: CancellationToken,
     /// The looks the watch took, which a test reads to tell that it rests.
     #[cfg(test)]
@@ -411,9 +412,10 @@ fn short(metrics: &Metrics, budget: u64) -> bool {
 /// While the relay is short of its budget, a session over its share, the budget divided by the sessions that count
 /// anything or wait for room, loses sockets and window, and a session at or under its share loses nothing. Over a
 /// carrier with windows, it resets the sockets backlogged the longest, one for each stream window it is over, lowers
-/// its window toward its share, and is closed after [`OVER_PERIODS`] periods still over it; a session that waits takes
-/// what fits of its own share. Over another carrier, it resets the stream that holds the most until it is at or under
-/// its share, or, where the carrier cannot tell, one socket backlogged the longest at each look.
+/// its window toward its share, and is closed after [`OVER_PERIODS`] periods still over it with more than one stream
+/// window reserved; a session that waits takes what fits of its own share. Over another carrier, it resets the stream
+/// that holds the most until it is at or under its share, or, where the carrier cannot tell, one socket backlogged the
+/// longest at each look.
 ///
 /// It runs in a task of its own: the session's loop waits on its client to read the control stream before it reads
 /// the next request, so a client that reads nothing there would hold the loop, and with it anything done there.
@@ -522,7 +524,9 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
             }
             backlogged = kept;
             window.lower(window.wanted(kept, uploading).min(window.sizes.small + share), transport, reads);
-            over += periods;
+            // one upload reserves a stream window, which a client that uploads nothing more never gives back: a session
+            // that reserved no more than that is lowered, never closed, so that it keeps its downloads
+            over = if window.reserved() > window.sizes.stream { over + periods } else { 0 };
             if over >= OVER_PERIODS {
                 uploads.over.cancel();
             }
@@ -753,22 +757,44 @@ mod tests {
         assert_eq!(counted, 3 * MIB, "what the session reserved past its small window");
     }
 
-    // A session over its share while the relay is short of its budget is closed once it stayed over it for 3 seconds of
-    // its periods, however late its looks come: here each comes 100 ms late, as on a busy relay.
+    // A session over its share while the relay is short of its budget is lowered, and one that reserved no more than a
+    // stream window, as one upload leaves it, is never closed for it, however long the relay stays short.
     #[tokio::test(start_paused = true)]
-    async fn a_session_over_its_share_is_closed_after_3_seconds_however_late_its_looks_come() {
+    async fn a_session_over_its_share_with_a_stream_window_reserved_is_lowered_and_never_closed() {
         let session = session_with_a_socket(Config { max_held_upload_bytes: 4 * MIB, ..Config::default() });
         let window = || session.transport.0.load(Ordering::Relaxed);
         let (mut send, _reading) = reading(&session);
         let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
-        // an upload, granted a stream window, which stays reserved once lowered: 3 MiB of the budget
         send.all(2 * MIB).await;
         assert!(at_once(|| window() == 4 * MIB).await, "the upload was granted a stream window");
-        tokio::time::sleep((LOWER_AFTER + 2) * PERIOD).await;
-        let metrics = &session.relay.metrics;
-        assert_eq!((window(), metrics.held_upload_bytes()), (MIB, 3 * MIB));
 
         // another session waits for room: the relay is short of its budget, and the share is 2 MiB
+        let metrics = &session.relay.metrics;
+        metrics.hold((0, false), (0, true), None);
+        tokio::time::sleep(2 * OVER_PERIODS * PERIOD).await;
+        assert!(!session.uploads.over.is_cancelled(), "the session was closed");
+        assert_eq!((window(), metrics.held_upload_bytes()), (MIB, 3 * MIB));
+        metrics.hold((0, true), (0, false), None);
+    }
+
+    // A session over its share while the relay is short of its budget, with more than a stream window reserved, is
+    // closed once it stayed over it for 3 seconds of its periods, however late its looks come: here each comes 100 ms
+    // late, as on a busy relay. Its window was granted for a backlogged stream, whose socket it resets first, and the
+    // relay cannot take it back.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_over_its_share_is_closed_after_3_seconds_however_late_its_looks_come() {
+        let session = session_with_a_socket(Config { max_held_upload_bytes: 12 * MIB, ..Config::default() });
+        let window = || session.transport.0.load(Ordering::Relaxed);
+        // a stream that nothing reads, backlogged from the second look on
+        let (_client, stream) = tokio::io::duplex(64 * 1024);
+        let held = session.uploads.watch(stream);
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        let granted = (8 * 2 * 4 * MIB).div_ceil(7);
+        tokio::time::sleep(3 * PERIOD).await;
+        let metrics = &session.relay.metrics;
+        assert_eq!((window(), metrics.held_upload_bytes()), (granted, granted - MIB));
+
+        // another session waits for room: the relay is short of its budget, and the share is 6 MiB
         metrics.hold((0, false), (0, true), None);
         let short = Instant::now();
         while !session.uploads.over.is_cancelled() {
@@ -780,6 +806,8 @@ mod tests {
         let soonest = (OVER_PERIODS - 1) * PERIOD;
         let latest = OVER_PERIODS * PERIOD + PERIOD + Duration::from_millis(100);
         assert!((soonest..=latest).contains(&took), "the session was closed {took:?} after the relay was short");
+        assert!(held.shed().is_cancelled(), "the backlogged stream's socket was not reset");
+        assert_eq!((window(), metrics.held_upload_bytes()), (MIB, granted - MIB));
         metrics.hold((0, true), (0, false), None);
     }
 }

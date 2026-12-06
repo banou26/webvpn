@@ -414,7 +414,7 @@ mod tests {
     use wtransport::ClientConfig;
 
     use super::*;
-    use crate::held::{LOWER_AFTER, PERIOD};
+    use crate::held::{LOWER_AFTER, OVER_PERIODS, PERIOD};
     use crate::metrics::{Counter, Metrics};
     use crate::policy::{Basic, BasicSession, Direction, Proto, Refusal, Session, Slot, SocketKind};
     use crate::relay::{Config, STOPPING};
@@ -2241,6 +2241,75 @@ mod tests {
         assert_eq!(metrics.get(Counter::SessionsEndedRelay), 1);
         assert_eq!(metrics.get(Counter::HeldUploadCloses), 1);
         assert!(served.relay.render_metrics().lines().any(|line| line == "webvpn_held_upload_closed_sessions_total 1"));
+    }
+
+    // A session that uploaded once keeps a stream window reserved until it uploads that much again, which the relay
+    // cannot take back. While the relay is short of its budget, such a session over its share keeps its session: here
+    // three of them hold the whole budget and none is closed, while a fourth's raise waits for longer than a session
+    // over its share is given. The fourth uploads at its small window, all that fits, and moves on all along.
+    #[tokio::test]
+    async fn sessions_that_uploaded_once_are_not_closed_while_another_session_s_raise_waits() {
+        let reserved = u64::from(STREAM_WINDOW - SMALL_WINDOW);
+        let budget = 3 * reserved;
+        let served = served(local(), Config { max_held_upload_bytes: budget, ..Config::default() });
+        let metrics = served.relay.metrics();
+        let (sink, read) = counts_connections().await;
+        let mut idle = Vec::new();
+        for id in 0..3 {
+            let (client, mut control) = served.open().await;
+            let socket = tcp_connect(&mut control, id, sink).await;
+            let (mut upload, download) = socket_stream(&client, socket).await;
+            within(upload.write_all(&vec![1; 512 * 1024])).await.unwrap();
+            idle.push((client, control, upload, download));
+        }
+        until(|| metrics.held_upload_bytes() == budget && read.load(Ordering::Relaxed) == 3 * 512 * 1024).await;
+        // their uploads stopped, so their windows are lowered, and still count
+        tokio::time::sleep((LOWER_AFTER + 1) * PERIOD + LATE).await;
+        assert_eq!(metrics.held_upload_bytes(), budget);
+
+        // a fourth session's raise does not fit: the relay is short of its budget, and the share is 2.25 MiB, under the
+        // 3 MiB each of them reserved
+        let (client, mut control) = served.open().await;
+        let socket = tcp_connect(&mut control, 0, sink).await;
+        let (mut upload, _download) = socket_stream(&client, socket).await;
+        let before = read.load(Ordering::Relaxed);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let uploading = AbortOnDropHandle::new(tokio::spawn(async move {
+            let (chunk, mut wrote) = (vec![2; 64 * 1024], 0);
+            while !stopping.load(Ordering::Relaxed) {
+                within(upload.write_all(&chunk)).await.unwrap();
+                wrote += chunk.len();
+            }
+            within(upload.finish()).await.unwrap();
+            wrote
+        }));
+        until(|| metrics.held_upload_waiting() == 1).await;
+        let short = Instant::now();
+        let mut second = (Instant::now(), read.load(Ordering::Relaxed));
+        while short.elapsed() < OVER_PERIODS * PERIOD + 2 * PERIOD + LATE {
+            assert_eq!(metrics.get(Counter::HeldUploadCloses), 0, "{:?} after the relay was short", short.elapsed());
+            assert_eq!(metrics.held_upload_waiting(), 1, "{:?} after the relay was short", short.elapsed());
+            assert_eq!(metrics.held_upload_bytes(), budget);
+            if second.0.elapsed() >= Duration::from_secs(1) {
+                let moved = read.load(Ordering::Relaxed);
+                assert!(moved > second.1, "the waiting session's upload stood still for a second");
+                second = (Instant::now(), moved);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+        let wrote = within(uploading).await.unwrap();
+        until(|| read.load(Ordering::Relaxed) == before + wrote).await;
+        until(|| metrics.held_upload_waiting() == 0).await;
+        assert_eq!(metrics.held_upload_bytes(), budget);
+        let ends = [Counter::HeldUploadCloses, Counter::SessionsEndedRelay, Counter::HeldUploadResets];
+        assert_eq!(ends.map(|counter| metrics.get(counter)), [0, 0, 0]);
+        // what the relay reads of their control streams pays a few bytes of what they reserved back
+        for (id, (_client, control, _upload, _download)) in idle.iter_mut().enumerate() {
+            let id = 10 + id as u32;
+            assert_eq!(control.ask(ClientPacket::AuthClear { id }).await, RelayPacket::Ok { id });
+        }
     }
 
     // A lowered window takes effect only as the relay reads, so the session keeps what it granted reserved, and what it
