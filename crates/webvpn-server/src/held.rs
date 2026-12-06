@@ -30,11 +30,20 @@ pub(crate) const PERIOD: Duration = Duration::from_millis(300);
 /// pauses between two bursts keeps its window.
 pub(crate) const LOWER_AFTER: u32 = 4;
 
-/// The looks in a row a session may stay over its share of the budget while the relay is short of it, before it is
+/// The periods in a row a session may stay over its share of the budget while the relay is short of it, before it is
 /// closed. The sockets it resets are read off as they go, which counts at its next look, and what its window still
 /// owes its client is paid back as the client sends more: 3 seconds let a client that sends at least that much in
 /// that time keep its session, and close one that sends nothing more, whose window the relay can never take back.
 const OVER_PERIODS: u32 = 10;
+
+/// The look after one due at `next` that came at `now`, and the periods from `next` to it. Looks keep to one grid of
+/// periods however late each comes, so that a busy relay stretches no session's periods, and a look more than a period
+/// late skips the ones it missed rather than taking them all at once.
+fn following(next: Instant, now: Instant) -> (Instant, u32) {
+    let late = now.saturating_duration_since(next).as_nanos() / PERIOD.as_nanos();
+    let periods = u32::try_from(late).unwrap_or(u32::MAX - 1) + 1;
+    (next + PERIOD * periods, periods)
+}
 
 /// What a session's watch shares with the session.
 #[derive(Default)]
@@ -43,7 +52,7 @@ pub(crate) struct Uploads {
     reads: Arc<Reads>,
     /// The marks of the streams of the session's TCP sockets and IP tunnels, one for each reader still there.
     streams: Mutex<Vec<Weak<Mark>>>,
-    /// Cancelled when the session stayed over its share of the budget for [`OVER_PERIODS`] looks in a row, which
+    /// Cancelled when the session stayed over its share of the budget for [`OVER_PERIODS`] periods in a row, which
     /// closes it.
     pub over: CancellationToken,
     /// The looks the watch took, which a test reads to tell that it rests.
@@ -402,7 +411,7 @@ fn short(metrics: &Metrics, budget: u64) -> bool {
 /// While the relay is short of its budget, a session over its share, the budget divided by the sessions that count
 /// anything or wait for room, loses sockets and window, and a session at or under its share loses nothing. Over a
 /// carrier with windows, it resets the sockets backlogged the longest, one for each stream window it is over, lowers
-/// its window toward its share, and is closed after [`OVER_PERIODS`] looks still over it; a session that waits takes
+/// its window toward its share, and is closed after [`OVER_PERIODS`] periods still over it; a session that waits takes
 /// what fits of its own share. Over another carrier, it resets the stream that holds the most until it is at or under
 /// its share, or, where the carrier cannot tell, one socket backlogged the longest at each look.
 ///
@@ -423,7 +432,7 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
     let mut uploaded = 0;
     // the streams not reset yet that were backlogged at the last period's end
     let mut backlogged = 0;
-    // the looks in a row the session's uploads needed less than its window, and the ones it stayed over its share
+    // the looks in a row the session's uploads needed less than its window, and the periods it stayed over its share
     let (mut next, mut lowering, mut over) = (Instant::now() + PERIOD, 0, 0);
     loop {
         let started = reads.uploaded.load(Ordering::Relaxed) - uploaded >= starts;
@@ -442,13 +451,15 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
         }
         #[cfg(test)]
         uploads.looks.fetch_add(1, Ordering::Relaxed);
-        let ticked = Instant::now() >= next;
+        let now = Instant::now();
+        let ticked = now >= next;
         let streams = if ticked { uploads.backlogged() } else { Vec::new() };
         let mut live = streams.iter().filter(|mark| !mark.shed.is_cancelled());
         let total = reads.uploaded.load(Ordering::Relaxed);
         let uploading = total - uploaded >= starts;
+        let mut periods = 0;
         if ticked {
-            next = Instant::now() + PERIOD;
+            (next, periods) = following(next, now);
             backlogged = live.clone().count();
             uploaded = total;
         }
@@ -511,7 +522,7 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
             }
             backlogged = kept;
             window.lower(window.wanted(kept, uploading).min(window.sizes.small + share), transport, reads);
-            over += 1;
+            over += periods;
             if over >= OVER_PERIODS {
                 uploads.over.cancel();
             }
@@ -593,12 +604,44 @@ mod tests {
     }
 
     /// A session over [`Windowed`] that holds one socket, and no UDP packet queued.
-    fn session_with_a_socket() -> Arc<SessionHandle<Windowed, BasicSession>> {
-        let (session, _replies) = handle(Windowed(AtomicU64::new(MIB)), local(), Config::default());
+    fn session_with_a_socket(config: Config) -> Arc<SessionHandle<Windowed, BasicSession>> {
+        let (session, _replies) = handle(Windowed(AtomicU64::new(MIB)), local(), config);
         session.upload_budget.add_permits(UDP_UPLOAD_QUEUED_BYTES_BUDGET);
         let taken = Arc::new(AtomicUsize::new(0));
         session.places.lock().unwrap().insert(1, (SocketKind::Tcp, Slot::take(&taken, 1).unwrap()));
         session
+    }
+
+    /// The client's side of a socket's stream, and what the relay read of it.
+    struct Sending {
+        client: DuplexStream,
+        read: Arc<AtomicU64>,
+        sent: u64,
+    }
+
+    impl Sending {
+        /// Sends `bytes`, and lets the relay read them all, with no time passing.
+        async fn all(&mut self, bytes: u64) {
+            self.client.write_all(&vec![1; bytes as usize]).await.unwrap();
+            self.sent += bytes;
+            let (read, sent) = (&self.read, self.sent);
+            assert!(at_once(|| read.load(Ordering::Relaxed) == sent).await, "the reader read what was sent");
+        }
+    }
+
+    /// A stream of `session`'s socket that the relay reads as it comes: the client's side, and the reader's task.
+    fn reading(session: &SessionHandle<Windowed, BasicSession>) -> (Sending, AbortOnDropHandle<()>) {
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let mut stream = session.uploads.watch(stream);
+        let read = Arc::new(AtomicU64::new(0));
+        let reading = read.clone();
+        let reader = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = vec![0; 64 * 1024];
+            while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                reading.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        }));
+        (Sending { client, read, sent: 0 }, reader)
     }
 
     /// Lets the other tasks run until `done` holds, with no time passing, for many turns at most: whether it held.
@@ -636,37 +679,21 @@ mod tests {
     // look. Time stands still here, so no look comes.
     #[tokio::test(start_paused = true)]
     async fn an_upload_that_resumes_on_a_lowered_window_is_raised_back_as_it_pays_it_off() {
-        let session = session_with_a_socket();
+        let session = session_with_a_socket(Config::default());
         let window = || session.transport.0.load(Ordering::Relaxed);
-        let (mut client, stream) = tokio::io::duplex(64 * 1024);
-        let mut stream = session.uploads.watch(stream);
-        let read = Arc::new(AtomicU64::new(0));
-        let reading = read.clone();
-        let _reader = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut buf = vec![0; 64 * 1024];
-            while let Ok(n @ 1..) = stream.read(&mut buf).await {
-                reading.fetch_add(n as u64, Ordering::Relaxed);
-            }
-        }));
+        let (mut send, _reading) = reading(&session);
         let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
-        let mut sent = 0;
-        let mut send = async |bytes: u64| {
-            client.write_all(&vec![1; bytes as usize]).await.unwrap();
-            sent += bytes;
-            let sent = sent;
-            assert!(at_once(|| read.load(Ordering::Relaxed) == sent).await, "the reader read what was sent");
-        };
 
-        send(2 * MIB).await;
+        send.all(2 * MIB).await;
         assert!(at_once(|| window() == 4 * MIB).await, "the upload was granted a stream window");
         tokio::time::sleep((LOWER_AFTER + 2) * PERIOD).await;
         assert_eq!(window(), MIB, "the window of an upload that stopped");
 
         // past a quarter of the small window an upload starts, which the watch raises for
-        send(MIB / 4 + 64 * 1024).await;
+        send.all(MIB / 4 + 64 * 1024).await;
         assert!(at_once(|| window() > MIB).await, "the upload that resumed was raised");
         // the debt is paid off within the same period, and each eighth of a stream window paid is granted back
-        send(3 * MIB).await;
+        send.all(3 * MIB).await;
         assert!(at_once(|| window() >= 4 * MIB - MIB / 2).await, "the window stayed at {} bytes", window());
     }
 
@@ -693,7 +720,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn a_read_counted_after_a_lowering_it_began_before_pays_nothing_of_its_debt() {
         const CHUNK: usize = 64 * 1024;
-        let session = session_with_a_socket();
+        let session = session_with_a_socket(Config::default());
         let window = || session.transport.0.load(Ordering::Relaxed);
         let looks = || session.uploads.looks.load(Ordering::Relaxed);
         let (hand, handed) = tokio::sync::mpsc::unbounded_channel();
@@ -724,5 +751,35 @@ mod tests {
         assert!(until(&|| looks() >= looked + 2).await, "the watch took no look");
         let counted = session.relay.metrics.held_upload_bytes();
         assert_eq!(counted, 3 * MIB, "what the session reserved past its small window");
+    }
+
+    // A session over its share while the relay is short of its budget is closed once it stayed over it for 3 seconds of
+    // its periods, however late its looks come: here each comes 100 ms late, as on a busy relay.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_over_its_share_is_closed_after_3_seconds_however_late_its_looks_come() {
+        let session = session_with_a_socket(Config { max_held_upload_bytes: 4 * MIB, ..Config::default() });
+        let window = || session.transport.0.load(Ordering::Relaxed);
+        let (mut send, _reading) = reading(&session);
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        // an upload, granted a stream window, which stays reserved once lowered: 3 MiB of the budget
+        send.all(2 * MIB).await;
+        assert!(at_once(|| window() == 4 * MIB).await, "the upload was granted a stream window");
+        tokio::time::sleep((LOWER_AFTER + 2) * PERIOD).await;
+        let metrics = &session.relay.metrics;
+        assert_eq!((window(), metrics.held_upload_bytes()), (MIB, 3 * MIB));
+
+        // another session waits for room: the relay is short of its budget, and the share is 2 MiB
+        metrics.hold((0, false), (0, true), None);
+        let short = Instant::now();
+        while !session.uploads.over.is_cancelled() {
+            assert!(short.elapsed() < 2 * OVER_PERIODS * PERIOD, "the session was not closed");
+            tokio::time::advance(PERIOD + Duration::from_millis(100)).await;
+            at_once(|| false).await;
+        }
+        let took = short.elapsed();
+        let soonest = (OVER_PERIODS - 1) * PERIOD;
+        let latest = OVER_PERIODS * PERIOD + PERIOD + Duration::from_millis(100);
+        assert!((soonest..=latest).contains(&took), "the session was closed {took:?} after the relay was short");
+        metrics.hold((0, true), (0, false), None);
     }
 }
