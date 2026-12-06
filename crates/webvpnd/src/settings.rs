@@ -88,7 +88,7 @@ impl Settings {
             // names of the host's network
             dns: vars.get("WEBVPN_DNS_UPSTREAM")?.filter(|url| !url.trim().is_empty()).map(Dns::Https),
             max_sockets_per_session: vars.or("WEBVPN_MAX_SOCKETS_PER_SESSION", defaults.max_sockets_per_session)?,
-            max_held_upload_bytes: vars.or("WEBVPN_MAX_HELD_UPLOAD_BYTES", defaults.max_held_upload_bytes)?,
+            max_held_upload_bytes: vars.held_upload(defaults.max_held_upload_bytes)?,
             own_addresses: vars.list("WEBVPN_OWN_ADDRESSES")?,
             #[cfg(target_os = "linux")]
             max_tunnel_packets_per_second: vars.tunnel_packets(defaults.max_tunnel_packets_per_second)?,
@@ -192,6 +192,16 @@ impl<F: Fn(&str) -> Result<String, VarError>> Vars<F> {
         T::Err: Display,
     {
         Ok(self.parsed(name)?.unwrap_or(default))
+    }
+
+    /// The relay's budget for held upload, above 0: at 0, a WebTransport session's uploads would never be granted
+    /// more than their small window, and a WebSocket session's streams would be reset whenever they held anything.
+    fn held_upload(&self, default: u64) -> Result<u64> {
+        let name = "WEBVPN_MAX_HELD_UPLOAD_BYTES";
+        match self.or(name, default)? {
+            0 => bail!("{name} is 0, which would reset uploads that wait at all: set the bytes the host can spare"),
+            budget => Ok(budget),
+        }
     }
 
     /// The ceiling on a tunnel's packets a second, where 0 lifts it.
@@ -434,6 +444,13 @@ mod tests {
             _ => Err(VarError::NotPresent),
         });
         assert_eq!(refusal.err().unwrap().to_string(), "WEBVPN_CREDENTIALS is not valid text");
+    }
+
+    #[test]
+    fn a_budget_of_0_for_held_upload_is_refused_by_its_name() {
+        let refusal = refusal(&[("WEBVPN_MAX_HELD_UPLOAD_BYTES", "0")]);
+        assert!(refusal.starts_with("WEBVPN_MAX_HELD_UPLOAD_BYTES is 0"), "{refusal}");
+        assert_eq!(parse(&[("WEBVPN_MAX_HELD_UPLOAD_BYTES", "1")]).unwrap().config.max_held_upload_bytes, 1);
     }
 
     #[test]
