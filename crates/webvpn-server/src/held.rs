@@ -300,17 +300,17 @@ impl Window {
     }
 
     /// The window that `backlogged` streams and the session's other uploads need, from the small window up to the
-    /// most: one stream window for an upload, and for each backlogged stream one more. quinn grants new credit only
-    /// once an eighth of the window came back (streams/state.rs:994-995), and a backlogged stream gives back none, so
-    /// the rest of the window must stay at least an eighth of it, or the other uploads stop: with stream windows of
-    /// 4 MiB that takes 36.6 MiB from 8 such streams on, and at 64 MiB a session keeps its uploads going past 14.
+    /// most: one stream window for an upload, and for k backlogged streams 8 (k + 1) / 7 stream windows. A backlogged
+    /// stream gives back no credit, and quinn holds back the credit the others give back until it is an eighth of the
+    /// window (streams/state.rs:994-995), so the rest past the k stream windows, less that eighth, is still one whole
+    /// stream window for the other uploads: with stream windows of 4 MiB, 9.1 MiB for one such stream, and at the most,
+    /// 64 MiB, the other uploads keep their speed beside 13.
     fn wanted(&self, backlogged: usize, uploading: bool) -> u64 {
         let UploadWindows { small, stream, most } = self.sizes;
-        let backlogged = backlogged as u64;
-        let wanted = match (backlogged, uploading) {
+        let wanted = match (backlogged as u64, uploading) {
             (0, false) => small,
             (0, true) => stream,
-            _ => ((backlogged + 1) * stream).max((8 * backlogged * stream).div_ceil(7)),
+            (backlogged, _) => (8 * (backlogged + 1) * stream).div_ceil(7),
         };
         wanted.clamp(small, most)
     }

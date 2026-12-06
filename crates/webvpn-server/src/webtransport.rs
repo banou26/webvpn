@@ -1923,7 +1923,7 @@ mod tests {
             }
         })
         .await;
-        let granted = u64::from(2 * STREAM_WINDOW - SMALL_WINDOW);
+        let granted = window_for(1) - u64::from(SMALL_WINDOW);
         until(|| held() == granted).await;
         let took = paced.elapsed();
         assert!(took <= 2 * PERIOD + LATE, "the paced stream was granted its window after {took:?}");
@@ -2011,19 +2011,18 @@ mod tests {
 
     /// The window the relay grants a session for `backlogged` streams whose destination stopped reading.
     fn window_for(backlogged: u64) -> u64 {
-        let stream = u64::from(STREAM_WINDOW);
-        ((backlogged + 1) * stream).max((8 * backlogged * stream).div_ceil(7)).min(u64::from(CONNECTION_WINDOW))
+        (8 * (backlogged + 1) * u64::from(STREAM_WINDOW)).div_ceil(7).min(u64::from(CONNECTION_WINDOW))
     }
 
-    // A session's window grows by a stream window for each backlogged stream, and keeps at least one more stream window
-    // and an eighth of itself free: another socket of the session may have a whole stream window in flight, and an
-    // upload to a destination that reads moves on, since quinn grants new credit once an eighth of the window came
-    // back.
+    // A session's window grows by a stream window for each backlogged stream, and keeps one whole stream window more
+    // free past the eighth of itself that quinn holds back until it came back: another socket of the session may have a
+    // whole stream window in flight, and an upload to a destination that reads moves on, up to 13 such streams at the
+    // most.
     #[tokio::test]
     async fn with_backlogged_sockets_another_socket_of_the_session_has_a_whole_stream_window_and_moves_on() {
         let small = u64::from(SMALL_WINDOW);
         let stream = STREAM_WINDOW as usize;
-        for backlogged_sockets in [1, 8, 14] {
+        for backlogged_sockets in [1, 8, 13] {
             // a policy that holds every socket's upload past its first chunk, so that nothing the session holds goes on
             let gated = served(Gated(Arc::new(tokio::sync::Semaphore::new(0))), Config::default());
             let destination = holds_connections().await;
@@ -2151,7 +2150,7 @@ mod tests {
     // loses nothing.
     #[tokio::test]
     async fn a_raise_that_does_not_fit_waits_and_is_granted_once_room_comes_back() {
-        let budget = 20 << 20;
+        let budget = 24 << 20;
         let served = served(HoldingUploads, Config { max_held_upload_bytes: budget, ..Config::default() });
         let held = || served.relay.metrics().held_upload_bytes();
         let destination = holds_connections().await;
@@ -2159,7 +2158,7 @@ mod tests {
         let (_first, mut first_control, first_writers, _first_downloads) = writing(&served, 1, destination).await;
         until(|| held() == window_for(1) - small).await;
 
-        // 4 sockets want 20 MiB, 19 of it from the budget, where 13 MiB are left: the session waits at its share
+        // 4 sockets want 22.9 MiB, 21.9 of it from the budget, where 15.9 MiB are left: the session waits at its share
         let (_second, _second_control, writers, _downloads) = writing(&served, 4, destination).await;
         let share = budget / 2;
         until(|| held() == window_for(1) - small + share).await;
@@ -2186,7 +2185,7 @@ mod tests {
     // its window back, and is closed after 10 periods. One under its share loses nothing, and gets its raise.
     #[tokio::test]
     async fn over_the_budget_a_session_over_its_share_drains_or_is_closed_and_one_under_it_loses_nothing() {
-        let budget = 31 << 20;
+        let budget = 37 << 20;
         let served = served(HoldingUploads, Config { max_held_upload_bytes: budget, ..Config::default() });
         let metrics = served.relay.metrics();
         let held = || metrics.held_upload_bytes();
@@ -2207,16 +2206,16 @@ mod tests {
         until(|| held() == window_for(2) - small + window_for(3) - small).await;
         assert_eq!(metrics.get(Counter::HeldUploadResets), 0);
 
-        // one more, with 5, which fits in none of it: the relay is short of its budget, and the share is 10.3 MiB
+        // one more, with 5, which fits in none of it: the relay is short of its budget, and the share is 12.3 MiB
         let (_waiting, _waiting_control, waiting_writers, _waiting_downloads) = writing(&served, 5, destination).await;
         until(|| metrics.held_upload_waiting() == 1).await;
         let short = Instant::now();
-        // the session with 3 sockets, at 15 MiB, resets its 2 oldest
+        // the session with 3 sockets, at 17.3 MiB, resets its 2 oldest
         for download in &mut draining_downloads[..2] {
             assert_eq!(reset_code(download).await, http3_code(reset::PEER_RESET).into_inner());
         }
         until(|| metrics.get(Counter::HeldUploadResets) == 2).await;
-        // the idle one, at 11 MiB, has nothing to reset and is closed, from its first look after the relay was short
+        // the idle one, at 12.7 MiB, has nothing to reset and is closed, from its first look after the relay was short
         until(|| metrics.get(Counter::SessionsEndedRelay) == 1).await;
         let took = short.elapsed();
         let (soonest, latest) = (9 * PERIOD, 11 * PERIOD + LATE);
@@ -2225,9 +2224,10 @@ mod tests {
         assert_eq!(idle_control.next().await, bye);
         drop(idle);
 
-        // the session that drained keeps its last socket, and the one that waited gets its window; what the first chunk
-        // each pump of the drained session read gave its client before the lowering still counts
-        let drained = window_for(1) - small;
+        // the session that drained keeps its last socket and what it reserved, less what its two reset streams held,
+        // which the relay read off; what the first chunk each of its pumps read gave its client before the lowering
+        // still counts. The one that waited gets its window
+        let drained = window_for(3) - 2 * u64::from(STREAM_WINDOW) - small;
         let rest = || held().checked_sub(window_for(5) - small);
         until(|| rest().is_some_and(|rest| (drained..drained + 3 * PUMP_READ as u64).contains(&rest))).await;
         until(|| written_open(&waiting_writers).0 >= 5 * STREAM_WINDOW as usize).await;
