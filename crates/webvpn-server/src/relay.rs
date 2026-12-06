@@ -81,8 +81,8 @@ pub struct Config {
     ///
     /// What counts is each session's upper estimate of what its carrier holds, refreshed about once a second: over
     /// WebTransport a stream window for each stream whose reader did not wait for data during the last second, at most
-    /// the connection window, and over the WebSocket mux what the session's pool and control stream hold; and over
-    /// both, the UDP packets the session holds queued.
+    /// the connection window, and over the WebSocket mux what the session's pool, control stream and datagrams not read
+    /// yet hold; and over both, the UDP packets the session holds queued.
     ///
     /// While the sum is over this, a session whose estimate is over this divided by the sessions that hold anything
     /// resets sockets, the longest backlogged first and over the WebSocket mux the one that holds the most, until it is
@@ -90,8 +90,8 @@ pub struct Config {
     /// session at or under its share loses nothing, and no session is refused for it.
     ///
     /// The process holds more memory than the bytes counted: 1.1 to 1.4 times as much at one WebTransport session
-    /// (Chromium 156, measured 2026-12-06), and per connection what the count leaves out, such as datagrams not read
-    /// yet. Leave room for both.
+    /// (Chromium 156, measured 2026-12-06), and per connection what the count leaves out, such as the datagrams a
+    /// WebTransport connection has not read yet. Leave room for both.
     pub max_held_upload_bytes: u64,
 }
 

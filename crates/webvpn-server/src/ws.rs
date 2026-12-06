@@ -644,6 +644,8 @@ struct Inner {
     inbound: StreamRegistry,
     /// The session's pool, which the reader takes from.
     pool: Arc<ByteBudget>,
+    /// What the datagrams waiting for the session take.
+    datagram_pool: Arc<ByteBudget>,
     send_states: SendStates,
     terminals: Arc<Terminals>,
     datagram_in: AsyncMutex<mpsc::Receiver<InboundDatagram>>,
@@ -809,10 +811,12 @@ impl Transport for WsTransport {
         std::future::pending().await
     }
 
-    /// What the session's pool holds, and what its control stream holds outside it, both as the reader counts them.
+    /// What the session's pool holds, and what its control stream and the datagrams waiting for it hold outside it,
+    /// all as the reader counts them.
     fn held_upload(&self, _backlogged: usize) -> u64 {
         let control = self.inner.inbound.lock().unwrap().get(&CONTROL_STREAM).map_or(0, |entry| entry.held());
-        (self.inner.pool.used.load(Ordering::Relaxed) + control) as u64
+        let pools = [&self.inner.pool, &self.inner.datagram_pool].map(|pool| pool.used.load(Ordering::Relaxed));
+        (pools.iter().sum::<usize>() + control) as u64
     }
 
     /// Resets the stream of the pool that holds the most, the oldest of those that hold as much, as the pool resets one
@@ -872,6 +876,7 @@ where
     let cancel = CancellationToken::new();
     let written = CancellationToken::new();
     let closed_by_client = Arc::new(AtomicBool::new(false));
+    let datagram_pool = ByteBudget::new(DATAGRAM_IN_BYTES);
 
     let writer = tokio::spawn(writer_task(
         ws_sink,
@@ -889,7 +894,7 @@ where
         send_states.clone(),
         terminals.clone(),
         session_budget.clone(),
-        ByteBudget::new(DATAGRAM_IN_BYTES),
+        datagram_pool.clone(),
         datagram_in_tx,
         metrics,
         cancel.clone(),
@@ -904,6 +909,7 @@ where
             next_id: AtomicU32::new(1),
             inbound,
             pool: session_budget,
+            datagram_pool,
             send_states,
             terminals,
             datagram_in: AsyncMutex::new(datagram_in_rx),
@@ -2353,6 +2359,37 @@ mod tests {
         })
         .await
         .expect("datagram overflow stalled the session");
+    }
+
+    // What the session has not read counts, each as the reader counts it: in the pool, on the control stream and in
+    // the datagrams waiting for it. What it read counts no more.
+    #[tokio::test]
+    async fn the_estimate_counts_what_the_pool_the_control_stream_and_the_datagrams_hold_unread() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (transport, mut client) = ws_pair().await;
+            let (_control_send, mut control_recv) = transport.control_stream().await.unwrap();
+            let (_send, mut recv) = transport.open_bi().await.unwrap();
+            let stream = next_open(&mut client).await;
+            send_frame(&mut client, kind::DATA, stream, &[1; 1000]).await;
+            send_frame(&mut client, kind::DATA, CONTROL_STREAM, &[2; 700]).await;
+            for _ in 0..3 {
+                send_frame(&mut client, kind::DATAGRAM, 0, &[3; 600]).await;
+            }
+            while transport.held_upload(0) < 1000 + 700 + 3 * 600 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(transport.held_upload(0), 1000 + 700 + 3 * 600);
+            recv.read_exact(&mut [0; 1000]).await.unwrap();
+            assert_eq!(transport.held_upload(0), 700 + 3 * 600);
+            control_recv.read_exact(&mut [0; 700]).await.unwrap();
+            assert_eq!(transport.held_upload(0), 3 * 600);
+            for _ in 0..3 {
+                transport.recv_datagram().await.unwrap();
+            }
+            assert_eq!(transport.held_upload(0), 0);
+        })
+        .await
+        .expect("the session took its frames in time");
     }
 
     #[tokio::test]
