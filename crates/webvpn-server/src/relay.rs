@@ -88,6 +88,10 @@ pub struct Config {
     /// mux, what counts is what the session's pool, control stream and datagrams not read yet hold. Over both, the UDP
     /// packets a session holds queued count too.
     ///
+    /// While no socket of a WebTransport session waits unread, its uploads share its one stream window: two uploads at
+    /// once move 4 MiB a round trip between them. A browser sends less than that. A client faster than a browser that
+    /// uploads on several sockets at once moves no more.
+    ///
     /// While a raise waits or the sessions count more than this, a session that counts more than its share, this
     /// divided by the sessions that count anything or wait for a raise, resets sockets: over WebTransport the ones
     /// backlogged the longest, one for each stream window it is over, and its window is lowered toward its share; over
