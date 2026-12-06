@@ -121,8 +121,10 @@ pub(crate) const UPLOAD_HOLD: Duration = Duration::from_millis(25);
 
 /// The client UDP payload bytes one session holds queued, across the upload queue and every socket's queue, so that
 /// the queues' item limits alone cannot hold gigabytes across sockets. A packet the budget cannot hold is dropped
-/// alone; nothing waits or closes.
-const UDP_UPLOAD_QUEUED_BYTES_BUDGET: usize = 32 * 1024 * 1024;
+/// alone; nothing waits or closes. A packet keeps its bytes while the policy paces it, so a session paced below what
+/// its client sends keeps the whole budget queued: 1 MiB is about 0.1 s at 80 Mbit/s. Bursts of 5000 and 20000 packets
+/// a second from a page lost none to it at 60 and 200 ms (Chromium 156, measured 2026-12-06).
+const UDP_UPLOAD_QUEUED_BYTES_BUDGET: usize = 1024 * 1024;
 
 const NOT_TAKEN: &str = "the relay does not take this request";
 
@@ -1802,6 +1804,38 @@ mod tests {
         assert!(dropped(&mut upload).await, "the relay kept a stream with a frame over the limit");
 
         assert_eq!(harness.ask(ClientPacket::AuthClear { id: 2 }).await, RelayPacket::Ok { id: 2 });
+    }
+
+    // A policy that holds a socket's upload, as a pace far behind its client: the session keeps no more of the packets
+    // queued than its budget, and drops the rest one by one.
+    #[tokio::test]
+    async fn a_session_keeps_no_more_udp_upload_queued_than_its_budget() {
+        const MOST_QUEUED: usize = 1 << 20;
+        const PAYLOAD: usize = 60_000;
+        const SENT: usize = 100;
+        let policy = Probe { up_gate: Some(Arc::new(Semaphore::new(0))), ..Probe::opening(1) };
+        let mut harness = Harness::start_with(policy, Config::default(), Auth::None, UdpCarrier::Bidi).await;
+        harness.control.send(client_hello()).await;
+        let (socket, _) = bind_on_loopback(&mut harness, 1).await;
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..SENT {
+            let mut datagram = Vec::new();
+            UdpPacket { socket, remote: Some(peer.local_addr().unwrap()), data: &[0; PAYLOAD] }.encode(&mut datagram);
+            harness.client.send_datagram(datagram);
+        }
+
+        let metrics = harness.relay.metrics.clone();
+        let dropped = move || (metrics.get(Counter::UdpUploadShed) + metrics.get(Counter::UdpDroppedChannel)) as usize;
+        let most = MOST_QUEUED / PAYLOAD;
+        let shed = async {
+            while dropped() < SENT - most {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        assert!(timeout(WAIT, shed).await.is_ok(), "{} of {SENT} packets are queued", SENT - dropped());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(SENT - dropped(), most, "packets of {PAYLOAD} bytes queued");
+        assert_eq!(harness.relay.metrics.get(Counter::UdpDroppedChannel), 0);
     }
 
     /// A UDP socket bound on loopback: its id and the address it took. Its own stream is left unread.
