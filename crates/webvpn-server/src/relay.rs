@@ -124,8 +124,8 @@ pub struct Config {
     /// such socket, up to 60 MiB for one with 13 or more. When it is spent, later uploads are not refused and keep
     /// their speed, since a session's first 4 MiB takes nothing from it. A session whose backlogged sockets need more
     /// keeps the window it has while its raise waits, and its other uploads and requests can then wait behind those
-    /// sockets until they drain, its client resets them or room comes back. At 0, every WebSocket session's socket
-    /// streams are reset whenever they hold anything.
+    /// sockets until they drain, its client resets them or the budget has room for its whole raise. At 0, every
+    /// WebSocket session's socket streams are reset whenever they hold anything.
     ///
     /// [`Metrics::held_upload_waiting`](crate::Metrics::held_upload_waiting) counts the sessions whose raise waits.
     /// Above 0 for long, with [`Metrics::held_upload_bytes`](crate::Metrics::held_upload_bytes) near the budget, the

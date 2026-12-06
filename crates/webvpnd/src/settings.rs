@@ -195,7 +195,8 @@ impl<F: Fn(&str) -> Result<String, VarError>> Vars<F> {
     }
 
     /// The relay's budget for held upload, above 0: at 0, a WebTransport session's uploads would never be granted
-    /// more than their small window, and a WebSocket session's streams would be reset whenever they held anything.
+    /// more than one stream window, and a WebSocket session's socket streams would be reset whenever they held
+    /// anything.
     fn held_upload(&self, default: u64) -> Result<u64> {
         let name = "WEBVPN_MAX_HELD_UPLOAD_BYTES";
         match self.or(name, default)? {
