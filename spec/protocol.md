@@ -11,7 +11,8 @@ big-endian. A boolean is one byte, 0 for false and any other value for true.
 ## Session
 
 A session is one WebTransport session, or one WebSocket connection carrying the [mux](#websocket-mux). The relay
-opens every stream. The first bidirectional stream it opens is the control stream.
+opens every stream. The first bidirectional stream it opens is the control stream. Over WebTransport, a relay stops,
+both ways, a bidirectional stream its client opens, since the relay opens every bidirectional stream.
 
 1. The relay writes `Hello`. A relay that turns the session away writes `Bye` instead, as its only frame.
 2. The client reads it. If the version does not suit it, it closes the session with `VERSION_MISMATCH`.
@@ -270,7 +271,10 @@ A stream that carries datagrams starts with the socket id and then repeats `[u32
 2. If the relay cannot open that stream, it sends each datagram as one WebTransport datagram holding one
    `UdpPacket`. It gives the stream up within 5 seconds, and sooner when the session has no room for one more stream.
 3. Until its stream arrives the client sends WebTransport datagrams. If no stream arrived after 8 seconds, the client
-   may open one unidirectional stream and write the socket id and its framed packets there.
+   may open one unidirectional stream and write the socket id and its framed packets there. The relay reads one such
+   stream for each UDP socket of the session, and stops any other stream a client opens: one whose first four bytes
+   are not the id of a UDP socket the session holds, one more for a socket it already reads one for, and one whose id
+   is not complete within 5 seconds.
 
 A reliable stream under UDP is deliberate: a browser paces and drops WebTransport datagrams, which a protocol on top
 reads as loss on the path.
@@ -427,6 +431,8 @@ For a client without WebTransport, one WebSocket carries the same streams. Every
 - An IP tunnel's stream carries packets both ways, and has no half close: the client's `FIN` ends the tunnel.
 - A receiver ignores a message shorter than five bytes, a kind it does not know, and a frame other than `OPEN` for a
   stream it does not hold: frames cross a stream's end in both directions.
+- A message toward the relay holds at most 1048581 bytes: a stream's window of 1048576 bytes and the five bytes before
+  it. The relay closes the connection on a longer one.
 
 ## Limits
 
@@ -434,6 +440,7 @@ For a client without WebTransport, one WebSocket carries the same streams. Every
 | --- | --- |
 | A frame's body toward the relay | 4096 bytes |
 | A frame's body toward the client | 131072 bytes |
+| A WebSocket message toward the relay | 1048581 bytes |
 | A DNS query | 512 bytes |
 | A UDP payload | 65536 bytes |
 | An IP packet | the tunnel's `mtu` |
