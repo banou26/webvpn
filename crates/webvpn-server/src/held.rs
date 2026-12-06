@@ -46,6 +46,9 @@ pub(crate) struct Uploads {
     /// Cancelled when the session stayed over its share of the budget for [`OVER_PERIODS`] looks in a row, which
     /// closes it.
     pub over: CancellationToken,
+    /// The looks the watch took, which a test reads to tell that it rests.
+    #[cfg(test)]
+    looks: AtomicU32,
 }
 
 /// What the readers of a session's upload read, and how they wake its watch.
@@ -329,7 +332,8 @@ fn short(metrics: &Metrics, budget: u64) -> bool {
 }
 
 /// Counts what the session may hold toward the relay's budget until it is dropped, which gives it back, and looks at
-/// its uploads every [`PERIOD`]. It rests, with no timer, while the session holds no socket and counts nothing.
+/// its uploads every [`PERIOD`]. It rests, with no timer, while the session holds no socket and counts nothing, until
+/// the session takes a socket in or what its carrier holds rises from nothing ([`Transport::held_upload_rose`]).
 ///
 /// Over a carrier with [`Transport::upload_windows`], the session holds its small window until its uploads need more:
 /// at once when its sockets' streams read a quarter of the small window within a period, and at each look for the
@@ -366,8 +370,11 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
     loop {
         let started = reads.uploaded.load(Ordering::Relaxed) - uploaded >= starts;
         reads.wake_at.store(if started { u64::MAX } else { uploaded.saturating_add(starts) }, Ordering::Relaxed);
-        if holding.count == 0 && !holding.waits && !session.watched() {
-            reads.wake.notified().await;
+        if holding.count == 0 && !holding.waits && !session.watched() && transport.held_upload() == 0 {
+            tokio::select! {
+                () = reads.wake.notified() => {}
+                () = transport.held_upload_rose() => {}
+            }
             next = Instant::now() + PERIOD;
             continue;
         }
@@ -375,6 +382,8 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
             () = tokio::time::sleep_until(next) => {}
             () = reads.wake.notified() => {}
         }
+        #[cfg(test)]
+        uploads.looks.fetch_add(1, Ordering::Relaxed);
         let ticked = Instant::now() >= next;
         let streams = if ticked { uploads.backlogged() } else { Vec::new() };
         let mut live = streams.iter().filter(|mark| !mark.shed.is_cancelled());
@@ -454,5 +463,85 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
             over = 0;
         }
         reads.owing.store(window.owed > 0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+    use std::sync::atomic::AtomicUsize;
+
+    use anyhow::{bail, Result};
+    use tokio::io::DuplexStream;
+    use tokio_util::task::AbortOnDropHandle;
+
+    use super::*;
+    use crate::policy::{Slot, SocketKind};
+    use crate::relay::Config;
+    use crate::tcp::tests::{handle, local, CLIENT};
+
+    /// A carrier with QUIC's windows and no stream, as the watch sees a WebTransport session.
+    struct Windowed;
+
+    impl Transport for Windowed {
+        type Send = DuplexStream;
+        type Recv = DuplexStream;
+
+        fn remote_ip(&self) -> IpAddr {
+            CLIENT
+        }
+
+        async fn close(&self, _code: u32, _reason: &str) {}
+
+        fn send_datagram(&self, _data: Vec<u8>) -> Result<()> {
+            bail!("no datagrams")
+        }
+
+        async fn control_stream(&self) -> Result<(DuplexStream, DuplexStream)> {
+            bail!("no stream")
+        }
+
+        async fn open_bi(&self) -> Result<(DuplexStream, DuplexStream)> {
+            bail!("no stream")
+        }
+
+        async fn open_uni(&self) -> Result<DuplexStream> {
+            bail!("no stream")
+        }
+
+        async fn open_udp_bi(&self) -> Result<(DuplexStream, DuplexStream)> {
+            bail!("no stream")
+        }
+
+        async fn recv_datagram(&self) -> Result<Vec<u8>> {
+            std::future::pending().await
+        }
+
+        async fn accept_uni(&self) -> Result<DuplexStream> {
+            std::future::pending().await
+        }
+
+        fn upload_windows(&self) -> Option<UploadWindows> {
+            Some(UploadWindows { small: 1 << 20, stream: 4 << 20, most: 64 << 20 })
+        }
+    }
+
+    // A WebTransport session that holds no socket costs the relay no timer, however long it lasts and whatever its
+    // client sends on the control stream. A socket wakes its watch, which looks each period from then on.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_with_windows_and_no_socket_takes_no_look_until_it_takes_a_socket() {
+        let (session, _replies) = handle(Windowed, local(), Config::default());
+        let looks = || session.uploads.looks.load(Ordering::Relaxed);
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        let mut control = session.uploads.count(&[1; 64 * 1024][..], false);
+        tokio::io::copy(&mut control, &mut tokio::io::sink()).await.unwrap();
+        tokio::time::sleep(20 * PERIOD).await;
+        assert_eq!(looks(), 0);
+
+        let taken = Arc::new(AtomicUsize::new(0));
+        session.places.lock().unwrap().insert(1, (SocketKind::Tcp, Slot::take(&taken, 1).unwrap()));
+        session.uploads.wake();
+        tokio::time::sleep(10 * PERIOD + PERIOD / 2).await;
+        assert_eq!(looks(), 10);
     }
 }

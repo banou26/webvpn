@@ -1385,6 +1385,30 @@ mod tests {
         }
     }
 
+    // A session with no socket whose client sends requests and reads no answer leaves them unread on its control
+    // stream once its answers wait on the client, and the relay counts what that stream holds toward its budget.
+    #[tokio::test]
+    async fn a_session_with_no_socket_counts_the_requests_its_client_left_unread() {
+        // 3.24 MB of requests of 9 bytes, under the 4 MiB the control stream may hold unread
+        const MESSAGES: u32 = 60;
+        const REQUESTS: u32 = 6000;
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        // a client that takes in little, so that the relay's answers soon wait on it
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut client = upgrade(within(socket.connect(address)).await.unwrap()).await;
+        client.hello().await;
+        for message in 0..MESSAGES {
+            let mut requests = Vec::new();
+            for id in message * REQUESTS..(message + 1) * REQUESTS {
+                ClientPacket::AuthClear { id }.encode(&mut requests);
+            }
+            client.frame(kind::DATA, CONTROL_STREAM, &requests).await;
+        }
+        settled("the requests left unread counted", || relay.metrics().held_upload_bytes() >= 1 << 20).await;
+    }
+
     #[tokio::test]
     async fn serve_ends_with_the_stop_and_a_connection_waiting_for_it_then_is_dropped() {
         let relay = relay(Config::default());

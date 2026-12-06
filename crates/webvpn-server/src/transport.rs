@@ -185,6 +185,14 @@ pub trait Transport: Send + Sync + 'static {
         0
     }
 
+    /// Resolves once what [`held_upload`](Transport::held_upload) counts rose from nothing, also when it rose before
+    /// the call and after the last time this resolved. The relay waits on it while the session holds no socket, so that
+    /// what a client leaves unread outside its sockets, as requests on the control stream, still counts. The default
+    /// never resolves, for a carrier whose `held_upload` counts nothing.
+    fn held_upload_rose(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+
     /// Resets the stream that holds the most of the client's upload the relay has not read, as the carrier's own bound
     /// on a session does, for a session over its share of
     /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes), and says whether one held anything.

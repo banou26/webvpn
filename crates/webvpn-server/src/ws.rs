@@ -140,6 +140,11 @@ impl ByteBudget {
     }
 
     fn try_charge(budget: &Arc<Self>, len: usize) -> Option<ByteReservation> {
+        Self::try_charge_noting(budget, len).map(|(charge, _)| charge)
+    }
+
+    /// [`try_charge`](Self::try_charge), and whether the budget held nothing before the charge.
+    fn try_charge_noting(budget: &Arc<Self>, len: usize) -> Option<(ByteReservation, bool)> {
         let amount = len.max(MIN_CHUNK_CHARGE);
         let mut used = budget.used.load(Ordering::Relaxed);
         loop {
@@ -148,7 +153,7 @@ impl ByteBudget {
                 Ok(_) => {
                     #[cfg(test)]
                     budget.peak.fetch_max(next, Ordering::Relaxed);
-                    return Some(ByteReservation { budget: budget.clone(), amount });
+                    return Some((ByteReservation { budget: budget.clone(), amount }, used == 0));
                 }
                 Err(actual) => used = actual,
             }
@@ -227,21 +232,23 @@ impl Inbound {
         state.chunks.len() < self.max_chunks && state.held + len.max(MIN_CHUNK_CHARGE) <= self.max_bytes
     }
 
-    /// Queues a chunk, unless the stream ended.
-    fn push(&self, data: Bytes, pool: Option<ByteReservation>) {
-        let waker = {
+    /// Queues a chunk, unless the stream ended, and says whether the stream held nothing before it.
+    fn push(&self, data: Bytes, pool: Option<ByteReservation>) -> bool {
+        let (first, waker) = {
             let mut state = self.state.lock().unwrap();
             if state.ended {
-                return;
+                return false;
             }
             let counted = data.len().max(MIN_CHUNK_CHARGE);
+            let first = state.held == 0;
             state.held += counted;
             state.chunks.push_back(InboundChunk { data, counted, _pool: pool });
-            state.waker.take()
+            (first, state.waker.take())
         };
         if let Some(waker) = waker {
             waker.wake();
         }
+        first
     }
 
     /// Takes no chunk from now on, and with `drop_held` drops what it holds, so its reader reads the end at once.
@@ -646,6 +653,8 @@ struct Inner {
     pool: Arc<ByteBudget>,
     /// What the datagrams waiting for the session take.
     datagram_pool: Arc<ByteBudget>,
+    /// Notified when the control stream or the datagrams' pool takes a chunk while it holds nothing.
+    held_rose: Arc<Notify>,
     send_states: SendStates,
     terminals: Arc<Terminals>,
     datagram_in: AsyncMutex<mpsc::Receiver<InboundDatagram>>,
@@ -819,6 +828,12 @@ impl Transport for WsTransport {
         (pools.iter().sum::<usize>() + control) as u64
     }
 
+    /// Resolves once the control stream or the datagrams' pool took a chunk while it held nothing. A socket's stream
+    /// does not wake it: the session looks at its uploads for as long as it holds a socket.
+    async fn held_upload_rose(&self) {
+        self.inner.held_rose.notified().await;
+    }
+
     /// Resets the stream of the pool that holds the most, the oldest of those that hold as much, as the pool resets one
     /// for a chunk that does not fit, which frees what it held at once.
     fn reset_largest_holder(&self) -> Option<bool> {
@@ -877,6 +892,7 @@ where
     let written = CancellationToken::new();
     let closed_by_client = Arc::new(AtomicBool::new(false));
     let datagram_pool = ByteBudget::new(DATAGRAM_IN_BYTES);
+    let held_rose = Arc::new(Notify::new());
 
     let writer = tokio::spawn(writer_task(
         ws_sink,
@@ -894,8 +910,8 @@ where
         send_states.clone(),
         terminals.clone(),
         session_budget.clone(),
-        datagram_pool.clone(),
-        datagram_in_tx,
+        (datagram_pool.clone(), datagram_in_tx),
+        held_rose.clone(),
         metrics,
         cancel.clone(),
         closed_by_client.clone(),
@@ -910,6 +926,7 @@ where
             inbound,
             pool: session_budget,
             datagram_pool,
+            held_rose,
             send_states,
             terminals,
             datagram_in: AsyncMutex::new(datagram_in_rx),
@@ -977,8 +994,8 @@ async fn reader_task<S>(
     send_states: SendStates,
     terminals: Arc<Terminals>,
     session_budget: Arc<ByteBudget>,
-    datagram_budget: Arc<ByteBudget>,
-    datagram_in_tx: mpsc::Sender<InboundDatagram>,
+    (datagram_budget, datagram_in_tx): (Arc<ByteBudget>, mpsc::Sender<InboundDatagram>),
+    held_rose: Arc<Notify>,
     metrics: Arc<Metrics>,
     cancel: CancellationToken,
     closed_by_client: Arc<AtomicBool>,
@@ -1036,7 +1053,9 @@ async fn reader_task<S>(
                         Some(charge)
                     }
                 };
-                entry.push(Bytes::copy_from_slice(payload), pool);
+                if entry.push(Bytes::copy_from_slice(payload), pool) && id == CONTROL_STREAM {
+                    held_rose.notify_one();
+                }
             }
             kind::FIN => {
                 // A half close: the download keeps flowing, and what the stream holds is still read.
@@ -1069,11 +1088,12 @@ async fn reader_task<S>(
                 if payload.is_empty() {
                     continue;
                 }
-                let Some(charge) = ByteBudget::try_charge(&datagram_budget, payload.len()) else {
+                let Some((charge, first)) = ByteBudget::try_charge_noting(&datagram_budget, payload.len()) else {
                     metrics.count(Counter::WsUdpIngressDroppedFull);
                     continue;
                 };
                 match datagram_in_tx.try_send((Bytes::copy_from_slice(payload), charge)) {
+                    Ok(()) if first => held_rose.notify_one(),
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => metrics.count(Counter::WsUdpIngressDroppedFull),
                     Err(mpsc::error::TrySendError::Closed(_)) => metrics.count(Counter::WsUdpIngressDroppedClosed),
