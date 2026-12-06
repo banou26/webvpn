@@ -1,0 +1,74 @@
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
+
+import { connect } from '../src'
+import { CONTROL_STREAM, encodeRelayPacket, hello, MuxKind } from '../src/protocol'
+import { FakeSocket } from './relay'
+
+const OPTION = 'anticipatedConcurrentIncomingBidirectionalStreams'
+
+const outcome = <T>(promise: Promise<T>) => promise.then((value) => value, (error: unknown) => error)
+
+/** The arguments of every `new` of the global `name` from now on. Each one throws, so `connect` stops there. */
+const made = (name: 'WebTransport' | 'WebSocket') => {
+  const calls: unknown[][] = []
+  vi.stubGlobal(name, function (...args: unknown[]) {
+    calls.push(args)
+    throw new Error(`no ${name} here`)
+  })
+  return calls
+}
+
+const asked = (calls: unknown[][]) => calls.map(([, init]) => (init as Record<string, unknown>)[OPTION])
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('connect with sockets', () => {
+  it('asks WebTransport for one stream more than `sockets`, for the control stream', async () => {
+    const webTransports = made('WebTransport')
+    await outcome(connect({ url: 'https://relay.test', transport: 'webtransport', sockets: 500 }))
+    expect(webTransports).toEqual([['https://relay.test', { congestionControl: 'throughput', [OPTION]: 501 }]])
+  })
+
+  it('gives WebTransport no such option when `sockets` is unset', async () => {
+    const webTransports = made('WebTransport')
+    await outcome(connect({ url: 'https://relay.test', transport: 'webtransport' }))
+    expect(webTransports).toHaveLength(1)
+    expect(OPTION in (webTransports[0]![1] as object)).toBe(false)
+  })
+
+  it('asks for 65535 streams at most', async () => {
+    const webTransports = made('WebTransport')
+    for (const sockets of [65533, 65534, 65535, 1_000_000]) {
+      await outcome(connect({ url: 'https://relay.test', transport: 'webtransport', sockets }))
+    }
+    expect(asked(webTransports)).toEqual([65534, 65535, 65535, 65535])
+  })
+
+  it('rejects with RangeError a value that is not a whole number of at least 1, making no carrier', async () => {
+    const [webTransports, webSockets] = [made('WebTransport'), made('WebSocket')]
+    for (const sockets of [0, -1, 0.5, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const refused = await outcome(connect({ url: 'https://relay.test', webSocketUrl: 'wss://relay.test', sockets }))
+      expect(refused, String(sockets)).toBeInstanceOf(RangeError)
+      expect((refused as Error).message).toBe(`\`sockets\` takes a whole number of at least 1, not ${sockets}`)
+    }
+    expect(webTransports).toEqual([])
+    expect(webSockets).toEqual([])
+  })
+
+  it('opens the WebSocket as without it', async () => {
+    const webSockets: unknown[][] = []
+    const socket = new FakeSocket()
+    vi.stubGlobal('WebSocket', function (...args: unknown[]) {
+      webSockets.push(args)
+      // once the carrier listens
+      setTimeout(() => socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket(hello(0, 'relay'))))
+      return socket
+    })
+    const session = await connect({ webSocketUrl: 'wss://relay.test', transport: 'websocket', sockets: 500 })
+    expect(session.carrier).toBe('websocket')
+    expect(webSockets).toEqual([['wss://relay.test']])
+    session.close()
+  })
+})

@@ -63,6 +63,15 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
     expect(session.features & (Feature.LISTEN | Feature.DNS)).toBe(Feature.LISTEN | Feature.DNS)
   })
 
+  it('opens a socket on a session that asks for more sockets, where the browser honours it or not', async () => {
+    const session = await connect({ ...options(open), sockets: 500 })
+    sessions.push(session)
+    const socket = await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })
+    await socket.writable.getWriter().write(encoder.encode('many'))
+    expect(await readText(socket.readable, 'many')).toBe('many')
+    await socket.close()
+  })
+
   it('echoes over TCP, half closes and reads the peer\'s end', async () => {
     const session = await opened()
     const socket = await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })
