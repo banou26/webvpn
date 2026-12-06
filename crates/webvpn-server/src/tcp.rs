@@ -172,6 +172,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let mut upload = session.uploads.watch(upload);
+    let shed = upload.shed();
     let metrics = &session.relay.metrics;
     // a peer reset after the connect fails getpeername (ENOTCONN), and a connect is still owed its reply
     let (local, peer) = match connection.local_addr().and_then(|local| Ok((local, connection.peer_addr()?))) {
@@ -292,6 +293,9 @@ where
     // the id of the client's TcpClose or TcpReset
     let mut close: Option<u32> = None;
     let (mut drain, mut abort, mut download_failed) = (false, false, false);
+    // set when the session resets the socket to hold less of the relay's budget: a reset toward the peer, as the
+    // client's, and toward the client as the peer's, which drops what the stream holds
+    let mut held_over = false;
     // the client's stream, held until the download has ended, whose reset must reach the client ahead of the
     // STOP_SENDING that dropping this sends (see SendHalf::abandon)
     let mut finished_upload = None;
@@ -323,6 +327,11 @@ where
                 Some(_) => {}
                 None => requests_closed = true,
             },
+            () = shed.cancelled() => {
+                held_over = true;
+                abort = true;
+                break;
+            }
             permit = session.replies.reserve(), if pending.is_some() => match permit {
                 Ok(permit) => permit.send(pending.take().expect("an answer is pending")),
                 Err(_) => {
@@ -354,7 +363,7 @@ where
     if let Some(answer) = pending {
         session.reply(answer).await;
     }
-    if download_failed && close.is_none() && !requests_closed {
+    if download_failed && close.is_none() && !requests_closed && !held_over {
         let client_close = async {
             while let Some(request) = requests.recv().await {
                 match request {
@@ -395,6 +404,8 @@ where
     // SendHalf::abandon).
     if close.is_some() {
         download.abandon();
+    } else if held_over {
+        download.fail();
     }
     drop(up);
     drop(finished_upload);

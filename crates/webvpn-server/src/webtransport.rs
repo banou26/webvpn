@@ -393,7 +393,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::{timeout, Instant};
     use tokio_util::task::AbortOnDropHandle;
-    use webvpn_proto::{close, ClientPacket, ErrorCode, Hello, RelayPacket, UdpPacket};
+    use webvpn_proto::{close, ClientPacket, ErrorCode, Hello, RelayPacket, TcpOption, UdpPacket};
     use wtransport::error::{ConnectingError, ConnectionError, StreamReadError, StreamWriteError};
     use wtransport::proto::frame::Frame;
     use wtransport::proto::headers::Headers;
@@ -409,6 +409,7 @@ mod tests {
     use crate::metrics::{Counter, Metrics};
     use crate::policy::{Basic, BasicSession, Direction, Proto, Refusal, Session, Slot, SocketKind};
     use crate::relay::{Config, STOPPING};
+    use crate::session::HELD_OVER;
     use crate::tcp::tests::{answer, answers_then_resets, code};
     use crate::tcp::{DRAIN_QUIET, PEER_RESET_CLOSE_LIMIT, PEER_RESET_DISCARD_BYTES};
     use crate::testing::settled;
@@ -1853,6 +1854,183 @@ mod tests {
             assert_eq!(held(), window, "what the sessions hold, {:?} into the slow upload", watched.elapsed());
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// A listener that takes every connection with a small receive buffer and reads nothing from it: its address.
+    async fn holds_connections_narrowly() -> SocketAddr {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind(loopback()).unwrap();
+        let listener = socket.listen(1024).unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((peer, _)) = listener.accept().await {
+                held.push(peer);
+            }
+        });
+        address
+    }
+
+    /// A listener that reads every connection it takes to its end: its address, and the bytes it read in all.
+    async fn counts_connections() -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let (address, read) = (listener.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+        let counting = read.clone();
+        tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let counting = counting.clone();
+                tokio::spawn(async move {
+                    while let Ok(n @ 1..) = peer.read(&mut [0; 64 * 1024]).await {
+                        counting.fetch_add(n, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        (address, read)
+    }
+
+    /// A session whose client opened `sockets` sockets to `destination`, each with the smallest send buffer, and wrote
+    /// on each until nothing more was taken: the connection, its control stream, and the sockets' downloads.
+    async fn backlogged(
+        served: &Served<impl Policy>,
+        sockets: u32,
+        destination: SocketAddr,
+    ) -> (Connection, Control<SendStream, RecvStream>, Vec<RecvStream>) {
+        let (client, mut control) = open_with(served, greedy()).await;
+        let (mut uploads, mut downloads) = (Vec::new(), Vec::new());
+        for id in 0..sockets {
+            let socket = tcp_connect(&mut control, 2 * id, destination).await;
+            let narrow = ClientPacket::TcpSetOption { id: 2 * id + 1, socket, option: TcpOption::SendBufferSize(1) };
+            assert_eq!(control.ask(narrow).await, RelayPacket::Ok { id: 2 * id + 1 });
+            let (send, recv) = socket_stream(&client, socket).await;
+            uploads.push(send);
+            downloads.push(recv);
+        }
+        written_until_held(uploads).await;
+        (client, control, downloads)
+    }
+
+    /// Resolves once `done` holds, and fails the test if it does not within `WAIT`.
+    async fn until(done: impl Fn() -> bool) {
+        within(async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
+
+    /// What a busy machine delays a period's timer by, at most, in these tests.
+    const LATE: Duration = Duration::from_millis(250);
+
+    // Two sessions each hold two stream windows toward destinations that read nothing, over a budget of two windows,
+    // while a third uploads to a destination that reads. Within two periods of going over, each of the two resets its
+    // socket backlogged the longest, the oldest of the two, and the relay holds its budget, while the third session's
+    // upload goes through untouched.
+    #[tokio::test]
+    async fn sessions_over_their_share_of_the_budget_reset_their_longest_backlogged_sockets_and_others_go_on() {
+        let window = u64::from(STREAM_WINDOW);
+        let budget = 2 * window;
+        let served = served(local(), Config { max_held_upload_bytes: budget, ..Config::default() });
+        let held = || served.relay.metrics().held_upload_bytes();
+        let resets = || served.relay.metrics().get(Counter::HeldUploadResets);
+        let destination = holds_connections_narrowly().await;
+        let (sink, read) = counts_connections().await;
+        let (_first, _first_control, mut first) = backlogged(&served, 2, destination).await;
+        let (_second, _second_control, mut second) = backlogged(&served, 2, destination).await;
+
+        let (third, mut control) = served.open().await;
+        let socket = tcp_connect(&mut control, 0, sink).await;
+        let (mut upload, _download) = socket_stream(&third, socket).await;
+        let uploading = tokio::spawn(async move {
+            for _ in 0..16 {
+                upload.write_all(&[3; 64 * 1024]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            upload.finish().await.unwrap();
+        });
+
+        until(|| held() > budget).await;
+        let over = Instant::now();
+        until(|| held() <= budget && resets() >= 2).await;
+        assert!(over.elapsed() <= 2 * PERIOD + LATE, "the relay held over its budget for {:?}", over.elapsed());
+        assert_eq!(resets(), 2);
+        for downloads in [&mut first, &mut second] {
+            assert_eq!(reset_code(&mut downloads[0]).await, http3_code(reset::PEER_RESET).into_inner());
+        }
+        within(uploading).await.unwrap();
+        settled("the third session's upload", || read.load(Ordering::Relaxed) == 16 * 64 * 1024).await;
+        // the socket each of the two kept counts its window
+        assert_eq!((held(), resets()), (budget, 2));
+    }
+
+    // A session that holds its whole connection window, over its share of the budget but with the relay under the
+    // budget, loses no socket.
+    #[tokio::test]
+    async fn a_session_over_its_share_loses_nothing_while_the_relay_is_under_its_budget() {
+        let (window, connection) = (u64::from(STREAM_WINDOW), u64::from(CONNECTION_WINDOW));
+        let budget = connection + 4 * window;
+        let served = served(local(), Config { max_held_upload_bytes: budget, ..Config::default() });
+        let held = || served.relay.metrics().held_upload_bytes();
+        let destination = holds_connections_narrowly().await;
+        // more stream windows than the connection window holds, then one more session with one
+        let _full = backlogged(&served, 20, destination).await;
+        let _other = backlogged(&served, 1, destination).await;
+        until(|| held() == connection + window).await;
+        assert!(connection > budget / 2, "the first session is over its share");
+        let watched = Instant::now();
+        while watched.elapsed() < 3 * PERIOD {
+            assert_eq!(held(), connection + window);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(served.relay.metrics().get(Counter::HeldUploadResets), 0);
+    }
+
+    // Over the budget, a session over its share resets sockets until it is at or under it, and one at or under its
+    // share loses none.
+    #[tokio::test]
+    async fn over_the_budget_a_session_at_or_under_its_share_loses_nothing_while_another_sheds() {
+        let window = u64::from(STREAM_WINDOW);
+        let budget = 5 * window;
+        let served = served(local(), Config { max_held_upload_bytes: budget, ..Config::default() });
+        let held = || served.relay.metrics().held_upload_bytes();
+        let resets = || served.relay.metrics().get(Counter::HeldUploadResets);
+        let destination = holds_connections_narrowly().await;
+        let (_under, _under_control, mut under) = backlogged(&served, 2, destination).await;
+        let (_over, _over_control, mut over) = backlogged(&served, 5, destination).await;
+        // 2 and 5 windows over a budget of 5, so a share of 2.5: the second resets 3 of its 5
+        until(|| resets() == 3 && held() == 4 * window).await;
+        for download in &mut over[..3] {
+            assert_eq!(reset_code(download).await, http3_code(reset::PEER_RESET).into_inner());
+        }
+        let watched = Instant::now();
+        while watched.elapsed() < 2 * PERIOD {
+            assert_eq!((held(), resets()), (4 * window, 3));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for download in under.iter_mut().chain(&mut over[3..]) {
+            let read = timeout(Duration::from_millis(10), download.read(&mut [0; 1])).await;
+            assert!(read.is_err(), "a socket at its session's share ended: {read:?}");
+        }
+    }
+
+    // A client that sends requests and reads no answer holds the session's loop, and its requests wait unread on the
+    // control stream: over the budget, a session left over its share with nothing to reset but that stream is closed.
+    #[tokio::test]
+    async fn a_session_over_its_share_with_only_its_control_stream_backlogged_is_closed_with_session_limit() {
+        let served = served(local(), Config { max_held_upload_bytes: 1 << 20, ..Config::default() });
+        let mut narrow = quinn::TransportConfig::default();
+        narrow.stream_receive_window(quinn::VarInt::from_u32(4096));
+        let (client, mut control) = open_with(&served, narrow).await;
+        let mut requests = Vec::new();
+        for id in 0..5000 {
+            ClientPacket::AuthClear { id }.encode(&mut requests);
+        }
+        within(control.send.write_all(&requests)).await.unwrap();
+        let (code, reason) = closed(Ok(client)).await;
+        assert_eq!((code, reason.as_str()), (u64::from(close::SESSION_LIMIT), HELD_OVER));
+        assert_eq!(served.relay.metrics().get(Counter::SessionsEndedRelay), 1);
     }
 
     /// Binds a UDP socket and sends `packets` datagrams of 1000 bytes on it, which a policy that holds uploads keeps

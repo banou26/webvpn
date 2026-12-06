@@ -131,6 +131,9 @@ pub(crate) const UDP_UPLOAD_QUEUED_BYTES_BUDGET: usize = 1024 * 1024;
 
 const NOT_TAKEN: &str = "the relay does not take this request";
 
+/// The reason a session closed for the relay's bound on held upload carries, for a person.
+pub(crate) const HELD_OVER: &str = "the session holds more upload unread than the relay keeps";
+
 /// How long the relay gives its `Bye` to reach the client before it closes the session anyway. It covers the wait for
 /// room in the reply queue, the write and [`SendHalf::deliver`] together, so a client that reads nothing, or that
 /// does not end the session once it read the `Bye`, holds a closing session no longer. A client that reads ends the
@@ -212,6 +215,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
     let (upload_sender, mut upload_queue) = mpsc::channel(UPLOAD_CHANNEL_BUFFER);
     let accepting = AbortOnDropHandle::new(tokio::spawn(accept_upload_streams(state.handle.clone(), upload_sender)));
     let watching = AbortOnDropHandle::new(tokio::spawn(held::watch(state.handle.clone())));
+    let held_over = state.handle.uploads.over.clone();
 
     let mut writer_done = false;
     let serving = async {
@@ -262,6 +266,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
     let closing = tokio::select! {
         closing = serving => closing,
         closing = cut(&relay) => closing,
+        () = held_over.cancelled() => Closing::HELD_OVER,
     };
     // asked before the relay closes the session, since a carrier could take that close for the client's
     relay.metrics.count(match closing.0 {
@@ -344,6 +349,7 @@ impl Closing {
     const RESTARTING: Self = Self(close::RESTARTING, STOPPING);
     const SETUP_FAILED: Self = Self(close::PROTOCOL_ERROR, "the session setup failed");
     const UNREADABLE: Self = Self(close::PROTOCOL_ERROR, "a control frame could not be read");
+    const HELD_OVER: Self = Self(close::SESSION_LIMIT, HELD_OVER);
 
     fn bye(&self) -> RelayPacket {
         RelayPacket::Bye { code: self.0, reason: self.1.to_owned() }

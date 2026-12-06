@@ -352,6 +352,7 @@ mod tests {
     use webvpn_proto::{close, features, ip, ClientPacket, Hello, RelayPacket};
 
     use super::*;
+    use crate::held;
     use crate::packet::tests::{ports, ports_back, v4, CLIENT_V4, CLIENT_V6};
     use crate::relay::STOPPING;
     use crate::tcp::tests::{answer, answers_then_resets};
@@ -1330,6 +1331,56 @@ mod tests {
         assert_eq!(relay.metrics().held_upload_bytes(), 0);
         let ends = [Counter::SessionsEndedClosed, Counter::SessionsEndedLost];
         assert_eq!(ends.map(|end| relay.metrics().get(end)), [1, 1]);
+    }
+
+    // Over the relay's budget, a session over its share resets the stream that holds the most of its pool, though it
+    // is the newest and as backlogged as the others, until the session is at or under its share, and a session at or
+    // under its share loses nothing.
+    #[tokio::test]
+    async fn a_session_over_its_share_of_the_budget_resets_the_stream_that_holds_the_most() {
+        const FRAME: usize = 16 * 1024;
+        let budget = 64 * FRAME as u64;
+        let policy = HoldingLongUploads(Basic { allow_private_targets: true, ..Basic::default() });
+        let relay = Relay::new(policy, Config { max_held_upload_bytes: budget, ..Config::default() });
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let destination = holds_connections().await;
+        // the policy holds the first frame a socket reads, and the session's pool what comes after it
+        let mut over = connect(address).await;
+        over.hello().await;
+        let (_, sockets) = tcp_connect_all(&mut over, 1..4, destination).await;
+        let mut streams: Vec<_> = sockets.into_keys().collect();
+        streams.sort();
+        for (&stream, frames) in streams.iter().zip([4, 12, 40]) {
+            for _ in 0..frames {
+                over.frame(kind::DATA, stream, &[7; FRAME]).await;
+            }
+        }
+        let mut under = connect(address).await;
+        under.hello().await;
+        let (_, sockets) = tcp_connect_all(&mut under, 1..2, destination).await;
+        let kept = *sockets.keys().next().unwrap();
+        for _ in 0..25 {
+            under.frame(kind::DATA, kept, &[7; FRAME]).await;
+        }
+
+        // 3 + 11 + 39 and 24 frames held, over a budget of 64: a share of 32, so the first resets its 39 frames
+        let held = || relay.metrics().held_upload_bytes();
+        let resets = || relay.metrics().get(Counter::WsHeldUploadResets);
+        let mut reset = Vec::new();
+        within(async {
+            while held() != (3 + 11 + 24) * FRAME as u64 || resets() == 0 {
+                if let Ok((kind::RESET, stream, _)) = timeout(Duration::from_millis(10), over.raw()).await {
+                    reset.push(stream);
+                }
+            }
+        })
+        .await;
+        assert_eq!((reset, resets()), (vec![streams[2]], 1));
+        let watched = Instant::now();
+        while watched.elapsed() < 2 * held::PERIOD {
+            assert_eq!((held(), resets()), ((3 + 11 + 24) * FRAME as u64, 1));
+            sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]

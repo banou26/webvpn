@@ -127,9 +127,15 @@ pub enum Counter {
     StreamsGivenUpNoRoom,
     /// Socket streams the relay gave up because their first bytes were not written in time.
     StreamsGivenUpLate,
+    /// Sockets the relay reset because it held more unread client upload than
+    /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) and their session more than its share,
+    /// on every carrier but the WebSocket mux.
+    HeldUploadResets,
+    /// Sockets reset for the same reason over the WebSocket mux.
+    WsHeldUploadResets,
 }
 
-const COUNTERS: usize = Counter::StreamsGivenUpLate as usize + 1;
+const COUNTERS: usize = Counter::WsHeldUploadResets as usize + 1;
 
 impl Counter {
     /// What counts an `IpOpen` refused with `code`.

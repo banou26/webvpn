@@ -815,6 +815,20 @@ impl Transport for WsTransport {
         (self.inner.pool.used.load(Ordering::Relaxed) + control) as u64
     }
 
+    /// Resets the stream of the pool that holds the most, the oldest of those that hold as much, as the pool resets one
+    /// for a chunk that does not fit, which frees what it held at once.
+    fn reset_largest_holder(&self) -> Option<bool> {
+        let inner = &self.inner;
+        let largest = largest_holder(&inner.inbound, CONTROL_STREAM);
+        let holds = inner.inbound.lock().unwrap().get(&largest).is_some_and(|entry| entry.held() > 0);
+        let reset = holds && largest != CONTROL_STREAM;
+        if reset {
+            reset_inbound_stream(&inner.inbound, &inner.send_states, &inner.terminals, largest);
+            debug!("WS stream {largest} reset for the relay's bound on held upload");
+        }
+        Some(reset)
+    }
+
     /// A WebSocket close from the client is [`Ended::Closed`], and a connection that ended without one is
     /// [`Ended::Lost`].
     fn ended(&self) -> Ended {

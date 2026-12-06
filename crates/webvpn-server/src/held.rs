@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
-use crate::metrics::Metrics;
+use crate::metrics::{Counter, Metrics};
 use crate::policy::Session;
-use crate::session::{SessionHandle, UDP_UPLOAD_QUEUED_BYTES_BUDGET};
+use crate::session::{SessionHandle, UdpCarrier, UDP_UPLOAD_QUEUED_BYTES_BUDGET};
 use crate::transport::Transport;
 
 /// How often a session refreshes its estimate.
@@ -28,6 +29,9 @@ pub(crate) struct Uploads {
     /// The marks of the streams that carry the upload of the session's sockets, one for each reader still there.
     streams: Mutex<Vec<Weak<Mark>>>,
     control: Arc<Mark>,
+    /// Cancelled when the session holds more than its share with only its control stream left backlogged, which ends
+    /// the session: its loop waits on a client that reads nothing there.
+    pub over: CancellationToken,
 }
 
 impl Uploads {
@@ -52,7 +56,8 @@ impl Uploads {
     fn backlogged(&self) -> (Vec<Arc<Mark>>, bool) {
         let mut streams = self.streams.lock().unwrap();
         streams.retain(|mark| mark.strong_count() > 0);
-        let backlogged = streams.iter().filter_map(Weak::upgrade).filter(|mark| mark.backlogged());
+        let live = streams.iter().filter_map(Weak::upgrade).filter(|mark| !mark.shed.is_cancelled());
+        let backlogged = live.filter(|mark| mark.backlogged());
         let mut backlogged: Vec<_> = backlogged.collect();
         drop(streams);
         backlogged.sort_by_key(|mark| Reverse(mark.periods.load(Ordering::Relaxed)));
@@ -71,13 +76,16 @@ struct Mark {
     ended: AtomicBool,
     /// The periods in a row the watch found the stream backlogged. Only the watch writes it.
     periods: AtomicU32,
+    /// Cancelled when the session resets the stream's socket to hold less.
+    shed: CancellationToken,
 }
 
 // A stream is not backlogged in the period it starts in.
 impl Default for Mark {
     fn default() -> Self {
         let no = || AtomicBool::new(false);
-        Self { waited: AtomicBool::new(true), waiting: no(), ended: no(), periods: AtomicU32::new(0) }
+        let periods = AtomicU32::new(0);
+        Self { waited: AtomicBool::new(true), waiting: no(), ended: no(), periods, shed: CancellationToken::new() }
     }
 }
 
@@ -99,6 +107,13 @@ impl Mark {
 pub(crate) struct Watched<R> {
     recv: R,
     mark: Arc<Mark>,
+}
+
+impl<R> Watched<R> {
+    /// Cancelled when the session resets the socket to hold less: its task then resets it.
+    pub(crate) fn shed(&self) -> CancellationToken {
+        self.mark.shed.clone()
+    }
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for Watched<R> {
@@ -137,10 +152,20 @@ impl Drop for Holding<'_> {
 /// Refreshes the session's estimate every [`PERIOD`] until it is dropped, which gives the estimate back. It rests,
 /// with no timer, while the session holds no socket, its control stream is read and its estimate is zero.
 ///
+/// While the relay's sum is over its budget and the estimate over the budget divided by the sessions that hold
+/// anything, it resets sockets until the estimate is at or under that share: the stream the carrier says holds the
+/// most, or else the socket backlogged the longest. The shares add up to the budget, so a session at or under its
+/// share is never the one reset. A session left over its share with only its control stream backlogged is ended.
+///
 /// It runs in a task of its own: the session's loop waits on its client to read the control stream before it reads
 /// the next request, so a client that reads nothing there would hold the loop, and with it an estimate refreshed there.
 pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T, S>>) {
-    let mut holding = Holding { metrics: &session.relay.metrics, estimate: 0 };
+    let (metrics, budget) = (&*session.relay.metrics, session.relay.config.max_held_upload_bytes);
+    let reset = match session.udp_carrier {
+        UdpCarrier::UniStreamRequired => Counter::WsHeldUploadResets,
+        _ => Counter::HeldUploadResets,
+    };
+    let mut holding = Holding { metrics, estimate: 0 };
     loop {
         if holding.estimate == 0 && !session.watched() {
             session.uploads.wake.notified().await;
@@ -148,8 +173,32 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
         }
         tokio::time::sleep(PERIOD).await;
         let (streams, control) = session.uploads.backlogged();
-        let queued = UDP_UPLOAD_QUEUED_BYTES_BUDGET - session.upload_budget.available_permits();
-        let held = session.transport.held_upload(streams.len() + usize::from(control));
-        holding.set(held.saturating_add(queued as u64));
+        let queued = (UDP_UPLOAD_QUEUED_BYTES_BUDGET - session.upload_budget.available_permits()) as u64;
+        let estimate = |backlogged: usize| session.transport.held_upload(backlogged).saturating_add(queued);
+        let mut backlogged = streams.len() + usize::from(control);
+        holding.set(estimate(backlogged));
+        if metrics.held_upload_bytes() <= budget {
+            continue;
+        }
+        let share = budget / metrics.held_upload_sessions().max(1);
+        let mut streams = streams.iter();
+        while holding.estimate > share {
+            match session.transport.reset_largest_holder() {
+                Some(true) => {}
+                Some(false) => break,
+                None => match streams.next() {
+                    Some(stream) => {
+                        stream.shed.cancel();
+                        backlogged -= 1;
+                    }
+                    None => break,
+                },
+            }
+            metrics.count(reset);
+            holding.set(estimate(backlogged));
+        }
+        if holding.estimate > share && control {
+            session.uploads.over.cancel();
+        }
     }
 }

@@ -162,6 +162,15 @@ pub trait Transport: Send + Sync + 'static {
         0
     }
 
+    /// Resets the stream that holds the most of the client's upload the relay has not read, as the carrier's own bound
+    /// on a session does, for a session over its share of
+    /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes), and says whether one held anything.
+    /// `None`, the default, is a carrier that cannot tell what each stream holds: the relay then resets the socket
+    /// whose stream has been backlogged the longest.
+    fn reset_largest_holder(&self) -> Option<bool> {
+        None
+    }
+
     /// How the client's side ended the session, which the relay asks once the client's control stream, its datagrams
     /// or its connection ended, before it closes the session, and counts in the relay's metrics. The default, for a
     /// carrier that cannot tell, is [`Ended::Closed`].

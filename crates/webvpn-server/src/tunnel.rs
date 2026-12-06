@@ -222,7 +222,7 @@ async fn run<T: Transport, S: Session>(
     mut end: TunnelEnd,
     (mut send, mut recv): (T::Send, Watched<T::Recv>),
 ) {
-    let metrics = &session.relay.metrics;
+    let (metrics, shed) = (&session.relay.metrics, recv.shed());
     let (ipv4, ipv6) = (end.ipv4, end.ipv6);
     let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
     let (queue, mut queued) = mpsc::unbounded_channel();
@@ -353,6 +353,8 @@ async fn run<T: Transport, S: Session>(
                 None => break None,
             },
             Some(code) = ending.recv() => break Some(code),
+            // the session holds more than its share of the relay's budget
+            () = shed.cancelled() => break Some(ErrorCode::CAPACITY),
             () = &mut from_forwarder => break Some(ErrorCode::OTHER),
             () = &mut writer => break Some(ErrorCode::OTHER),
             () = &mut from_client => break Some(ErrorCode::OTHER),
