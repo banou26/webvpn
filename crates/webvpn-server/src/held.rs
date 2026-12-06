@@ -313,7 +313,10 @@ impl Drop for Holding<'_> {
 ///   [`Reads::paid`], and only those counted since the last time it was paid. A read counts there only when no lowering
 ///   came between the start of its read and its count, so a read counted after a lowering began after it, and quinn,
 ///   which credits as the relay reads, paid that lowering's debt with it too. One counted before a lowering pays what
-///   was owed before it, wherever quinn put its credit.
+///   was owed before it, wherever quinn put its credit, since paying the older debt first leaves `owed` at least as
+///   large as quinn's debt: from `owed` at least quinn's debt d, a read of b and a lowering of s leave
+///   max(owed - b, 0) + s, which is at least quinn's max(d - b, 0) + s when it credited the read first and its
+///   max(d + s - b, 0) when it lowered first.
 /// - quinn also pays its debt with credits `owed` never sees: stops, resets and the reads of wtransport's own. That
 ///   leaves `owed` the larger, which only costs budget.
 struct Window {
