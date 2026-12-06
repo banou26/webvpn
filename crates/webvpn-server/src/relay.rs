@@ -878,6 +878,8 @@ mod tests {
             "webvpn_held_upload_bytes 0",
             "# TYPE webvpn_held_upload_sessions gauge",
             "webvpn_held_upload_sessions 0",
+            "# TYPE webvpn_held_upload_waiting_sessions gauge",
+            "webvpn_held_upload_waiting_sessions 0",
             r#"webvpn_held_upload_resets_total{carrier="webtransport"} 0"#,
             r#"webvpn_held_upload_resets_total{carrier="websocket"} 0"#,
             "webvpn_held_upload_closed_sessions_total 0",

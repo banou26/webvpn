@@ -213,8 +213,10 @@ impl Metrics {
         self.holding.load(Ordering::Relaxed)
     }
 
-    /// The sessions whose window waits for room in the budget.
-    pub(crate) fn held_upload_waiting(&self) -> u64 {
+    /// The WebTransport sessions whose window waits for a raise that does not fit in what is left of the budget. They
+    /// upload at the window they have, and the relay is short of its budget while any waits: above zero for long, the
+    /// budget is small for the load.
+    pub fn held_upload_waiting(&self) -> u64 {
         self.waiting.load(Ordering::Relaxed)
     }
 
@@ -449,6 +451,12 @@ impl Metrics {
             "gauge",
             "Sessions whose count toward the budget for held upload is above zero.",
             &[("", self.held_upload_sessions())],
+        );
+        family(
+            "webvpn_held_upload_waiting_sessions",
+            "gauge",
+            "WebTransport sessions whose window waits for a raise that the budget for held upload has no room for.",
+            &[("", self.held_upload_waiting())],
         );
         family(
             "webvpn_held_upload_resets_total",

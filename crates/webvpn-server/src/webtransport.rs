@@ -2151,12 +2151,16 @@ mod tests {
 
     // A raise that does not fit in the budget waits, and is granted once room comes back, here when a session that held
     // part of the budget ends. Until then the session waits at its share of the budget, and the other, under its share,
-    // loses nothing.
+    // loses nothing. The metrics page shows the session that waits.
     #[tokio::test]
     async fn a_raise_that_does_not_fit_waits_and_is_granted_once_room_comes_back() {
         let budget = 24 << 20;
         let served = served(HoldingUploads, Config { max_held_upload_bytes: budget, ..Config::default() });
         let held = || served.relay.metrics().held_upload_bytes();
+        let waiting = |sessions: u64| {
+            let line = format!("webvpn_held_upload_waiting_sessions {sessions}");
+            served.relay.render_metrics().lines().any(|rendered| rendered == line)
+        };
         let destination = holds_connections().await;
         let small = u64::from(SMALL_WINDOW);
         let (_first, mut first_control, first_writers, _first_downloads) = writing(&served, 1, destination).await;
@@ -2173,6 +2177,7 @@ mod tests {
             assert_eq!(served.relay.metrics().held_upload_waiting(), 1);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert!(waiting(1), "the metrics page does not show the session that waits");
         assert!(!first_writers[0].stopped.load(Ordering::Relaxed), "a session under its share lost its socket");
 
         // its client ends it, on its control stream, which a lost packet does not hold up
@@ -2180,6 +2185,7 @@ mod tests {
         until(|| held() == window_for(4) - small).await;
         until(|| written_open(&writers).0 >= 4 * STREAM_WINDOW as usize).await;
         assert_eq!(served.relay.metrics().held_upload_waiting(), 0);
+        assert!(waiting(0), "the metrics page still shows a session that waits");
         assert_eq!(served.relay.metrics().get(Counter::HeldUploadResets), 0);
     }
 
