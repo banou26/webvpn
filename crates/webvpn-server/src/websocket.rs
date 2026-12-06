@@ -18,7 +18,6 @@ pub use tokio_rustls::rustls;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::either::Either;
 use tracing::{debug, warn};
@@ -93,6 +92,8 @@ type Upgraded = WebSocketStream<Prefixed<Either<TlsStream<TcpStream>, TcpStream>
 ///   head, the WebSocket upgrade and the session's hello exchange, and is dropped past it, or closed with
 ///   `PROTOCOL_ERROR` once upgraded;
 /// - is dropped when its request head is longer than 8 KiB;
+/// - is closed on a WebSocket frame or message from the client longer than 1 MiB and 5 bytes, a DATA frame that fills
+///   a stream's whole window;
 /// - is answered by [`Options::http`] when it is not a WebSocket upgrade.
 ///
 /// The relay asks its policy about the session after the upgrade, so a refusal reaches the client as a `Bye` with
@@ -236,9 +237,9 @@ async fn handshake(tcp: TcpStream, tls: Option<Arc<ServerConfig>>, http: Option<
         answer(stream, &head, http).await?;
         return Ok(None);
     }
-    let config = WebSocketConfig::default().max_message_size(Some(ws::MAX_WS_MESSAGE_BYTES));
     let stream = Prefixed { head: head.into(), inner: stream };
-    let ws = tokio_tungstenite::accept_async_with_config(stream, Some(config)).await.context("the upgrade failed")?;
+    let config = Some(ws::websocket_config());
+    let ws = tokio_tungstenite::accept_async_with_config(stream, config).await.context("the upgrade failed")?;
     Ok(Some(ws))
 }
 
@@ -956,6 +957,31 @@ mod tests {
             while client.raw().await != (kind::CREDIT, stream, u32::MAX.to_be_bytes().to_vec()) {}
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_frame_header_over_the_cap_closes_the_connection_before_its_payload() {
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        // tungstenite's default frame cap, whose whole length it set aside on the header alone, and a byte over the cap
+        for declared in [16u64 << 20, ws::MAX_WS_MESSAGE_BYTES as u64 + 1] {
+            let mut client = connect(address).await;
+            client.hello().await;
+            // a final binary frame, masked as a client's are, with a 64-bit length and none of its payload
+            let mut header = vec![0x82, 0x80 | 127];
+            header.extend_from_slice(&declared.to_be_bytes());
+            header.extend_from_slice(&[1, 2, 3, 4]);
+            within(client.ws.get_mut().write_all(&header)).await.unwrap();
+            within(async {
+                loop {
+                    match client.ws.next().await {
+                        None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                        Some(Ok(_)) => {}
+                    }
+                }
+            })
+            .await;
+        }
     }
 
     #[tokio::test]

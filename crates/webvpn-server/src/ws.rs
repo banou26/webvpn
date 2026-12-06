@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::{CancellationToken, DropGuard, PollSender};
@@ -64,9 +64,13 @@ const BULK_LANE_CAP: usize = 64;
 /// After this many priority frames in a row with bulk frames waiting, the writer sends one bulk frame, so control
 /// traffic cannot starve downloads.
 const PRIORITY_QUANTUM: usize = 32;
-/// The largest WebSocket message the listener takes: the tungstenite default, pinned. A client may send a large DATA
-/// frame as one message, so it must not shrink; byte admission bounds what a session holds.
-pub(crate) const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// The bytes of a mux frame ahead of its payload: its kind and its stream.
+const FRAME_HEADER_BYTES: usize = 5;
+/// The largest WebSocket frame and message the listener takes: a DATA frame that carries a whole window toward the
+/// relay. tungstenite sets aside a frame's declared length, zero-filled, as soon as it has read the frame's header,
+/// before the payload arrives and before the session is admitted, so this also bounds what a header makes a connection
+/// hold. A larger frame or message ends the connection.
+pub(crate) const MAX_WS_MESSAGE_BYTES: usize = FRAME_HEADER_BYTES + UPLOAD_WINDOW as usize;
 /// Every queued inbound chunk is charged at least this many bytes, so the cost of each item stays bounded. The item
 /// caps derive from it so the byte bound refuses before a channel reports full: many tiny frames cannot force a false
 /// stream reset.
@@ -105,6 +109,11 @@ const MAX_CLOSE_REASON_BYTES: usize = 123;
 const WRITER_WAIT: Duration = Duration::from_secs(1);
 
 const PEER_RESET_PAYLOAD: [u8; 4] = webvpn_proto::reset::PEER_RESET.to_be_bytes();
+
+/// The WebSocket settings of a session's connection.
+pub(crate) fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default().max_frame_size(Some(MAX_WS_MESSAGE_BYTES)).max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+}
 
 fn broken_pipe() -> io::Error {
     io::Error::from(io::ErrorKind::BrokenPipe)
@@ -1125,7 +1134,9 @@ mod tests {
 
     use futures::FutureExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-    use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+    use tokio_tungstenite::tungstenite::protocol::Role;
     use webvpn_proto::close;
 
     type Client = WebSocketStream<DuplexStream>;
@@ -1140,8 +1151,7 @@ mod tests {
     /// The two ends of a connection that holds at most `unsent` bytes each way that the other end has not read.
     async fn ws_ends_holding(unsent: usize) -> (WebSocketStream<DuplexStream>, Client) {
         let (server_io, client_io) = tokio::io::duplex(unsent);
-        let config = WebSocketConfig::default().max_message_size(Some(MAX_WS_MESSAGE_BYTES));
-        let server = WebSocketStream::from_raw_socket(server_io, Role::Server, Some(config)).await;
+        let server = WebSocketStream::from_raw_socket(server_io, Role::Server, Some(websocket_config())).await;
         let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
         (server, client)
     }
@@ -1911,6 +1921,50 @@ mod tests {
         })
         .await
         .expect("an upload within its window stalled");
+    }
+
+    /// Waits for the session to end, as the relay's writer and the client see it.
+    async fn ended(transport: &WsTransport, client: &mut Client) {
+        transport.inner.written.cancelled().await;
+        loop {
+            match client.next().await {
+                None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_of_a_whole_window_passes_and_a_frame_or_message_a_byte_longer_ends_the_session() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let window = UPLOAD_WINDOW as usize;
+            let (transport, mut client) = ws_pair().await;
+            let (_send, mut recv) = transport.open_bi().await.unwrap();
+            let id = next_open(&mut client).await;
+            let frame = mux::encode(kind::DATA, id, &vec![9; window]);
+            assert_eq!(frame.len(), MAX_WS_MESSAGE_BYTES);
+            client.send(Message::Binary(frame.into())).await.unwrap();
+            let mut got = vec![0; window];
+            recv.read_exact(&mut got).await.unwrap();
+            assert!(got.iter().all(|byte| *byte == 9));
+            read_credit(&mut client, id, window as u64).await;
+
+            // The relay ends the connection at the frame's header, so the rest of the frame may not go out.
+            let _ = client.send(Message::Binary(mux::encode(kind::DATA, id, &vec![9; window + 1]).into())).await;
+            ended(&transport, &mut client).await;
+
+            // The same message in two frames, each under the cap.
+            let (transport, mut client) = ws_pair().await;
+            let (_send, _recv) = transport.open_bi().await.unwrap();
+            let id = next_open(&mut client).await;
+            let mut first = mux::encode(kind::DATA, id, &vec![9; window + 1]);
+            let rest = first.split_off(first.len() / 2);
+            client.send(Message::Frame(Frame::message(first, OpCode::Data(Data::Binary), false))).await.unwrap();
+            let _ = client.send(Message::Frame(Frame::message(rest, OpCode::Data(Data::Continue), true))).await;
+            ended(&transport, &mut client).await;
+        })
+        .await
+        .expect("the session outlived a frame or a message over the cap");
     }
 
     #[tokio::test]
