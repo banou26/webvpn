@@ -1,6 +1,6 @@
 //! One client's session: the hello exchange, the control stream, and the sockets the client holds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -890,7 +890,8 @@ async fn accept_upload_streams<T: Transport, S: Session>(
     // The streams belong to these sets rather than to detached tasks: each holds a QUIC receive stream, which keeps
     // the connection referenced, and QUIC sends its close promptly only once they are dropped.
     let (mut naming, mut readers) = (JoinSet::new(), JoinSet::new());
-    let mut read_for = HashSet::new();
+    // the socket each reader reads for, by its task, so that one that panicked frees its socket too
+    let mut read_for = HashMap::new();
     loop {
         tokio::select! {
             accepted = handle.transport.accept_uni() => {
@@ -907,22 +908,24 @@ async fn accept_upload_streams<T: Transport, S: Session>(
             }
             Some(Ok(Some((socket, mut stream)))) = naming.join_next(), if !naming.is_empty() => {
                 let udp = matches!(handle.places.lock().unwrap().get(&socket), Some((SocketKind::Udp, _)));
-                if !udp || !read_for.insert(socket) {
+                if !udp || read_for.values().any(|&read| read == socket) {
                     continue;
                 }
                 let (queue, budget) = (queue.clone(), handle.upload_budget.clone());
                 let metrics = handle.relay.metrics.clone();
-                readers.spawn(async move {
+                let reader = readers.spawn(async move {
                     if let Err(error) = read_upload_frames(&mut stream, &queue, &budget, &metrics).await {
                         debug!("a UDP upload stream ended: {error:#}");
                     }
-                    socket
                 });
+                read_for.insert(reader.id(), socket);
             }
-            Some(read) = readers.join_next(), if !readers.is_empty() => {
-                if let Ok(socket) = read {
-                    read_for.remove(&socket);
-                }
+            Some(read) = readers.join_next_with_id(), if !readers.is_empty() => {
+                let task = match read {
+                    Ok((task, ())) => task,
+                    Err(error) => error.id(),
+                };
+                read_for.remove(&task);
             }
         }
     }
@@ -1018,6 +1021,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for UploadStream<R> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::net::{IpAddr, Ipv4Addr};
     use std::pin::pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1904,6 +1908,105 @@ mod tests {
         let (n, _) = timeout(WAIT, peer.recv_from(&mut received)).await.unwrap().unwrap();
         assert_eq!(&received[..n], b"again");
         assert_eq!(harness.ask(ClientPacket::AuthClear { id: 3 }).await, RelayPacket::Ok { id: 3 });
+    }
+
+    /// A stream a client opened, as `accept_upload_streams` reads it: its bytes, then a panic, or nothing more.
+    struct Handed {
+        bytes: Vec<u8>,
+        read: usize,
+        panics: bool,
+    }
+
+    impl AsyncRead for Handed {
+        fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            let at = self.read;
+            let n = (self.bytes.len() - at).min(buf.remaining());
+            if n == 0 {
+                assert!(!self.panics, "the test's stream fails inside its reader");
+                return Poll::Pending;
+            }
+            buf.put_slice(&self.bytes[at..at + n]);
+            self.read += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A carrier whose client opens the streams a test hands it, and has no other use.
+    struct Handing(tokio::sync::Mutex<mpsc::UnboundedReceiver<Handed>>);
+
+    impl Transport for Handing {
+        type Send = tokio::io::DuplexStream;
+        type Recv = Handed;
+
+        fn remote_ip(&self) -> IpAddr {
+            IpAddr::from([192, 0, 2, 1])
+        }
+
+        async fn close(&self, _code: u32, _reason: &str) {}
+
+        fn send_datagram(&self, _data: Vec<u8>) -> Result<()> {
+            bail!("no datagrams")
+        }
+
+        async fn control_stream(&self) -> Result<(Self::Send, Handed)> {
+            bail!("no stream")
+        }
+
+        async fn open_bi(&self) -> Result<(Self::Send, Handed)> {
+            bail!("no stream")
+        }
+
+        async fn open_uni(&self) -> Result<Self::Send> {
+            bail!("no stream")
+        }
+
+        async fn open_udp_bi(&self) -> Result<(Self::Send, Handed)> {
+            bail!("no stream")
+        }
+
+        async fn recv_datagram(&self) -> Result<Vec<u8>> {
+            std::future::pending().await
+        }
+
+        async fn accept_uni(&self) -> Result<Handed> {
+            self.0.lock().await.recv().await.ok_or_else(|| anyhow!("the client is gone"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_udp_socket_whose_stream_s_reader_panicked_may_have_its_upload_read_from_another_stream() {
+        const SOCKET: u32 = 1;
+        let (hand, handed) = mpsc::unbounded_channel();
+        let (replies, _replied) = mpsc::channel(1);
+        let handle = Arc::new(SessionHandle {
+            transport: Arc::new(Handing(tokio::sync::Mutex::new(handed))),
+            policy: Arc::new(Probe::default()),
+            relay: Shared::new(Config::default()),
+            replies,
+            udp_carrier: UdpCarrier::Bidi,
+            upload_budget: Arc::new(Semaphore::new(UDP_UPLOAD_QUEUED_BYTES_BUDGET)),
+            lookup_slots: None,
+            places: Places::default(),
+        });
+        let taken = Arc::new(AtomicUsize::new(0));
+        handle.places.lock().unwrap().insert(SOCKET, (SocketKind::Udp, Slot::take(&taken, 1).unwrap()));
+        let (queue, mut queued) = mpsc::channel(8);
+        let _accepting = AbortOnDropHandle::new(tokio::spawn(accept_upload_streams(handle, queue)));
+
+        hand.send(Handed { bytes: SOCKET.to_be_bytes().to_vec(), read: 0, panics: true }).unwrap();
+        // a stream named while the panicked reader is not reaped yet is dropped, so the client tries again
+        let read_again = async {
+            loop {
+                let mut bytes = SOCKET.to_be_bytes().to_vec();
+                bytes.extend(framed(SOCKET, b"again"));
+                hand.send(Handed { bytes, read: 0, panics: false }).unwrap();
+                if let Ok(Some(packet)) = timeout(Duration::from_millis(100), queued.recv()).await {
+                    return packet;
+                }
+            }
+        };
+        let packet = timeout(WAIT, read_again).await.expect("a stream for the socket is read again");
+        assert_eq!((packet.socket, &packet.data[..]), (SOCKET, &b"again"[..]));
     }
 
     fn framed(socket: u32, data: &[u8]) -> Vec<u8> {
