@@ -192,6 +192,9 @@ where
         }
         Err(failure) => {
             drop(connection);
+            // let go before the reply, which may wait on the client
+            download.fail();
+            drop(upload);
             session.release(socket);
             if let Origin::Connect(id) = origin {
                 session.reply(error(id, Refusal::from_io(&failure))).await;
@@ -1723,6 +1726,43 @@ pub(crate) mod tests {
             }
             assert_eq!(session.relay.metrics.get(Counter::InboundAnnounced), 0);
         }
+    }
+
+    // A connect whose peer reset before its announcement lets its stream go before its answer, which waits here on a
+    // client that reads nothing on its control stream: the stream holds nothing of the client's upload meanwhile.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_reset_before_the_announcement_lets_the_stream_go_before_the_answer_waits_on_the_client() {
+        let (mut connection, peer) = pair(false).await;
+        reset(peer);
+        let read = within(connection.read(&mut [0; 16])).await;
+        assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionReset);
+        let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
+        let mut filled = 0;
+        while session.replies.try_send(RelayPacket::Draining).is_ok() {
+            filled += 1;
+        }
+        let events = Events::default();
+        let streams = (Download(duplex(1024).0, events.clone()), Upload(duplex(1024).0, events.clone()));
+        let (_requests, queue) = mpsc::channel(1);
+        let held = session.clone();
+        let task = tokio::spawn(async move { run(&held, 7, Origin::Connect(3), queue, connection, streams).await });
+
+        let let_go = timeout(WAIT, async {
+            while events.lock().unwrap().len() < 2 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let let_go = let_go.await.is_ok();
+        let seen = events.lock().unwrap().clone();
+        assert!(let_go, "the stream was held while the answer waited: {seen:?}");
+        assert_eq!(seen, ["download failed", "upload dropped"]);
+        assert!(!task.is_finished(), "the answer did not wait on the client");
+        for _ in 0..filled {
+            assert_eq!(within(replies.recv()).await, Some(RelayPacket::Draining));
+        }
+        assert_eq!(code(&within(replies.recv()).await.unwrap()).0, 3);
+        assert!(within(task).await.unwrap().is_err(), "a reset connection is not relayed");
     }
 
     #[tokio::test]
