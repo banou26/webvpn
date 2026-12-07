@@ -87,20 +87,24 @@ pub struct Config {
     /// keeps 4 MiB free beside what those sockets hold, so 9.1 MiB for the first and about 4.6 MiB more for each one
     /// after it when each holds a full stream window, up to 64 MiB. That takes up to about 5 MiB of the budget for one
     /// such socket, and 60 MiB for 13 or more. Each raise takes from the budget what it adds above 4 MiB, and a session
-    /// waits for room while the window its backlogged sockets need does not fit in what is left. The relay cannot take
-    /// back a window it granted, but it lowers the window as what the sockets hold drains, and its reads of what they
-    /// held pay the lowering back: a session's count falls as its backlog drains. Data that reaches the relay behind a
-    /// lost packet and waits more than about 3 seconds for it, as on a long path that loses the packet's retransmission
-    /// too, is taken as read: until the session's sockets are all read empty again, its window then stays lower by up
-    /// to that much, never under 4 MiB, and beside a backlog its other uploads have that much less room.
+    /// waits for room while the window those sockets would need if each held a full stream window does not fit in what
+    /// is left. The relay cannot take back a window it granted, but it lowers the window as what the sockets hold
+    /// drains, and its reads of what they held pay the lowering back: a session's count falls as its backlog drains.
+    /// Data that reaches the relay behind a lost packet and waits more than about 3 seconds for it, as on a long path
+    /// that loses the packet's retransmission too, is taken as read: until the session's sockets are all read empty
+    /// again, its window then stays lower by up to that much, never under 4 MiB, and beside a backlog its other uploads
+    /// have that much less room.
     ///
     /// What can stay counted once a backlog drained, until the client uploads that much again or the session ends:
-    /// - for k sockets that held a full stream window each and whose client stopped at once, (k + 1) x 4/7 MiB, and
-    ///   what the relay read of them before its next look, at most 0.3 s of their drain: 1.1, 2.3 and 8 MiB and those
-    ///   reads for 1, 3 and 13 such sockets, where the whole window stayed counted before, 5.1, 14.3 and 60 MiB;
+    /// - for k sockets that held a full stream window each and whose client stopped at once, a seventh of a stream
+    ///   window for each and one more, (k + 1) x 4/7 MiB, and what the relay read of them before its first lowering
+    ///   after the stop, which bursts can make up to about 1 MiB a socket. Measured in Chromium, about 2, 3.5 and 12
+    ///   MiB stay counted once a backlog of 1, 3 and 13 such sockets drained, where 0.6.0 kept the whole window, 5.1,
+    ///   14.3 and 60 MiB;
     /// - for such sockets whose client stopped one after the other, about 1.1 MiB, and that last look's reads;
-    /// - for sockets that held little, 4/7 MiB and 8/7 of what they held;
-    /// - after a long upload, up to about 4/7 MiB more for each such socket;
+    /// - for sockets that held little, 4/7 MiB and 8/7 of what they held, and up to the whole window granted for them,
+    ///   as in 0.6.0, when they held it beside other uploads or a download;
+    /// - after a long upload, up to about 4/7 MiB more for each socket that stayed full;
     /// - the whole window granted for a socket whose stream its client resets while it holds a backlog, 5.1 MiB for
     ///   one: the client gets back what the stream held at once, and the relay reads none of it;
     /// - beside a download, upload in small writes counts the datagrams that carry it, the download's

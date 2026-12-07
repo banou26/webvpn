@@ -2514,8 +2514,8 @@ mod tests {
     // 15 sockets whose upload the policy holds, and the client side counts what the streams the relay did not stop
     // took, every 50 ms for 20 periods. A sample over the bound counts only when the next one is too, since a client
     // learns that a stream was stopped about when the credit its stop gave back reaches it. Each session's first stream
-    // window is outside the budget, so the clients hold more than the budget and their small windows, two samples in a
-    // row.
+    // window, granted at admission, is outside the budget, so the clients hold more than the budget and the 1 MiB each
+    // connection is granted at the handshake, two samples in a row.
     #[tokio::test]
     async fn sessions_that_backlog_15_sockets_each_may_send_no_more_than_the_budget_and_a_stream_window_each() {
         const SESSIONS: u64 = 8;
@@ -2550,7 +2550,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // the clients sent as much as they were let, and the relay reset sockets to let each session its share
-        assert!(past_small, "the clients held at most {most} bytes, within the budget and their small windows");
+        assert!(past_small, "the clients held at most {most} bytes, within the budget and 1 MiB a session");
         assert!(served.relay.metrics().get(Counter::HeldUploadResets) > 0);
     }
 
@@ -2659,8 +2659,8 @@ mod tests {
     }
 
     /// The sessions of three clients that each uploaded 512 KiB to `sink`, which counts what it reads in `read`, and
-    /// went idle, once the relay read it all and lowered their windows: each keeps the stream window it was granted
-    /// reserved until it uploads that much again, which the relay cannot take back.
+    /// went idle, once the relay read it all: each keeps the stream window it was granted at admission, which is
+    /// outside the budget.
     async fn uploaded_once(
         served: &Served<impl Policy>,
         sink: SocketAddr,
@@ -2786,8 +2786,8 @@ mod tests {
         assert_eq!(ends.map(|counter| metrics.get(counter)), [0, 0, 0]);
     }
 
-    // A session that uploaded once keeps a stream window reserved until it uploads that much again, which the relay
-    // cannot take back and which is outside the budget. While the relay is short of its budget, such sessions count
+    // A session that uploaded once keeps the stream window it was granted at admission, under which its window is
+    // never lowered and which is outside the budget. While the relay is short of its budget, such sessions count
     // nothing and are never over their share: here three of them stay open while a fourth's raise for a socket whose
     // destination never reads waits for longer than a session over its share is given. The fourth's upload on another
     // socket moves on all along, in the window it was granted.

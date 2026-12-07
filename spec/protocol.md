@@ -196,7 +196,8 @@ relay has delivered to the peer what the client sent, at most 5 seconds after th
 next socket at once sends `TcpReset`.
 
 A relay may reset a socket's stream when it holds more of its clients' upload unread than it allows, and close the
-session with `HELD_UPLOAD` when the session keeps more room for unread upload than its share.
+session with `HELD_UPLOAD` when the session keeps more room for unread upload than its share while the relay is short
+of it.
 
 For every TCP socket the relay opens one bidirectional stream whose first four bytes are the socket id. The stream and
 the reply that names the socket may arrive in either order, so a client holds a stream whose socket it does not know
