@@ -50,7 +50,7 @@ describe('connect with sockets', () => {
     for (const sockets of [1, 98, 499, 70_000]) {
       await outcome(connect({ url: 'https://relay.test', transport: 'webtransport', sockets }))
     }
-    expect(asked(webTransports)).toEqual([[2, 100], [99, 100], [500, 500], [65535, 65535]])
+    expect(asked(webTransports)).toEqual([[100, 100], [100, 100], [500, 500], [65535, 65535]])
   })
 
   it('asks for 65535 streams at most', async () => {
