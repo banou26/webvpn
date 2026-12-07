@@ -2267,6 +2267,79 @@ mod tests {
         }
     }
 
+    /// A session's socket to `destination`, which reads nothing, with the smallest send buffer, whose client wrote on
+    /// it until nothing more was taken: the socket and its stream's sending side.
+    async fn stuck_socket(
+        connection: &Connection,
+        control: &mut Control<SendStream, RecvStream>,
+        id: u32,
+        destination: SocketAddr,
+    ) -> (u32, SendStream) {
+        let socket = tcp_connect(control, id, destination).await;
+        let narrow = ClientPacket::TcpSetOption { id: id + 1, socket, option: TcpOption::SendBufferSize(1) };
+        assert_eq!(control.ask(narrow).await, RelayPacket::Ok { id: id + 1 });
+        let send = socket_stream(connection, socket).await.0;
+        let (send, wrote) = written_until_held(vec![send]).await.pop().unwrap();
+        assert!(wrote >= STREAM_WINDOW as usize, "the socket took {wrote} bytes");
+        (socket, send)
+    }
+
+    // A socket that ends while its stream holds a backlog, behind a destination that stopped reading, gives its window
+    // back: the relay lowers the window by what the stream needed before it reads the stream off, so that the read pays
+    // the lowering back. What stays counted is 2/7 of a stream window and what the socket's pump read before, where the
+    // window granted for it stayed counted whole before, 5.1 MiB. Here its client resets it, and closes another one,
+    // whose upload the relay gives up on after 5 seconds.
+    #[tokio::test]
+    async fn a_socket_that_ends_behind_a_destination_that_stopped_gives_its_window_back() {
+        let served = served(local(), Config::default());
+        let metrics = served.relay.metrics();
+        let destination = holds_connections_narrowly().await;
+        for close in [false, true] {
+            let (client, mut control) = open_with(&served, greedy()).await;
+            let (socket, _send) = stuck_socket(&client, &mut control, 0, destination).await;
+            until(|| granted_for(metrics.held_upload_bytes(), &[1])).await;
+            let request = match close {
+                true => ClientPacket::TcpClose { id: 10, socket },
+                false => ClientPacket::TcpReset { id: 10, socket },
+            };
+            assert_eq!(control.ask(request).await, RelayPacket::Ok { id: 10 });
+            let stays = 2 * u64::from(STREAM_WINDOW) / 7 + 2 * PUMP_READ as u64;
+            let ended = async {
+                while metrics.held_upload_bytes() > stays {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let ended = timeout(Duration::from_secs(10), ended).await.is_ok();
+            let counted = metrics.held_upload_bytes();
+            println!("close {close}: {counted} bytes stay counted once the socket ended, at most {stays}");
+            assert!(ended, "close {close}: {counted} bytes stay counted, over {stays}");
+            drop(client);
+            settled("the session's end", || metrics.held_upload_bytes() == 0).await;
+        }
+    }
+
+    // When the client resets the stream of a socket that holds a full stream window behind a destination that stopped
+    // reading, quinn gives it back what the stream held at once, and the relay reads nothing of it: the window granted
+    // for it stays counted whole, 5.1 MiB, until the client uploads that much again. The socket's pump never reads the
+    // reset while its destination takes nothing, so the socket still counts as backlogged, and a later backlog on the
+    // same session still gets its window: another such socket takes its stream window.
+    #[tokio::test]
+    async fn a_stream_its_client_resets_on_a_full_socket_stays_counted_and_a_later_backlog_gets_its_window() {
+        let served = served(local(), Config::default());
+        let metrics = served.relay.metrics();
+        let destination = holds_connections_narrowly().await;
+        let (client, mut control) = open_with(&served, greedy()).await;
+        let (_socket, mut send) = stuck_socket(&client, &mut control, 0, destination).await;
+        until(|| granted_for(metrics.held_upload_bytes(), &[1])).await;
+        let granted = metrics.held_upload_bytes();
+        send.reset(VarInt::from_u32(0)).unwrap();
+        tokio::time::sleep((LOWER_AFTER + crate::held::SHED_AFTER as u32 + 2) * PERIOD).await;
+        assert_eq!(metrics.held_upload_bytes(), granted, "what the reset stream's window counts");
+
+        let (_later, _send) = stuck_socket(&client, &mut control, 2, destination).await;
+        until(|| granted_for(metrics.held_upload_bytes(), &[2])).await;
+    }
+
     /// A listener that takes every connection with a small receive buffer and reads nothing from it: its address.
     async fn holds_connections_narrowly() -> SocketAddr {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -2524,7 +2597,10 @@ mod tests {
     // While the relay is short of its budget, a session over its share resets its sockets backlogged the longest, one
     // for each stream window it is over, and its window is lowered: it drains, since its resets are read off as they
     // go, and keeps its session. One over its share that sends nothing more cannot drain, since the relay cannot take
-    // its window back, and is closed after 10 periods. One under its share loses nothing, and gets its raise.
+    // its window back, and is closed after 10 periods: here its client reset its streams, which gives it back what they
+    // held at once, so the relay reads nothing of them. Its sockets, whose pumps the policy holds and which never read
+    // the resets, still count as backlogged, and it resets them first, one a look. One under its share loses nothing,
+    // and gets its raise.
     #[tokio::test]
     async fn over_the_budget_a_session_over_its_share_drains_or_is_closed_and_one_under_it_loses_nothing() {
         let budget = 27 << 20;
@@ -2534,14 +2610,14 @@ mod tests {
         let destination = holds_connections().await;
         let first = u64::from(STREAM_WINDOW);
 
-        // a session granted a window for 2 backlogged sockets, then idle once its client reset them
-        let (idle, mut idle_control, idle_writers, _idle_downloads) = writing(&served, 2, destination).await;
+        // a session granted a window for 2 backlogged sockets, then idle once its client reset their streams
+        let (idle, mut idle_control) = open_with(&served, greedy()).await;
+        let streams = connected_streams(&idle, &mut idle_control, 2, destination).await;
+        let idle_streams = written_until_held(streams).await;
         until(|| granted_for(held(), &[2])).await;
-        for socket in 0..2 {
-            let reset = ClientPacket::TcpReset { id: 10 + socket, socket };
-            assert_eq!(idle_control.ask(reset).await, RelayPacket::Ok { id: 10 + socket });
+        for (mut send, _) in idle_streams {
+            send.reset(VarInt::from_u32(0)).unwrap();
         }
-        until(|| idle_writers.iter().all(|writer| writer.stopped.load(Ordering::Relaxed))).await;
         // a session with 3 backlogged sockets
         let (_draining, _draining_control, draining_writers, mut draining_downloads) =
             writing(&served, 3, destination).await;
@@ -2556,8 +2632,8 @@ mod tests {
         for download in &mut draining_downloads[..2] {
             assert_eq!(reset_code(download).await, http3_code(reset::PEER_RESET).into_inner());
         }
-        until(|| metrics.get(Counter::HeldUploadResets) == 2).await;
-        // the idle one, at 9.7 MiB, has nothing to reset and is closed, from its first look after the relay was short
+        // the idle one, at 9.7 MiB, resets its two sockets and is closed, from its first look after the relay was short
+        until(|| metrics.get(Counter::HeldUploadResets) == 4).await;
         until(|| metrics.get(Counter::SessionsEndedRelay) == 1).await;
         let took = short.elapsed();
         let (soonest, latest) = (9 * PERIOD, 11 * PERIOD + LATE);
@@ -2576,7 +2652,7 @@ mod tests {
         until(|| written_open(&waiting_writers).0 >= 4 * STREAM_WINDOW as usize).await;
         assert!(waiting_writers.iter().all(|writer| !writer.stopped.load(Ordering::Relaxed)));
         assert!(!draining_writers[2].stopped.load(Ordering::Relaxed), "the session that drained lost its last socket");
-        assert_eq!(metrics.get(Counter::HeldUploadResets), 2);
+        assert_eq!(metrics.get(Counter::HeldUploadResets), 4);
         assert_eq!(metrics.get(Counter::SessionsEndedRelay), 1);
         assert_eq!(metrics.get(Counter::HeldUploadCloses), 1);
         assert!(served.relay.render_metrics().lines().any(|line| line == "webvpn_held_upload_closed_sessions_total 1"));
@@ -2762,10 +2838,10 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let wrote = within(uploading).await.unwrap();
         until(|| read.load(Ordering::Relaxed) == before + wrote).await;
-        // its client resets the backlogged socket: its raise no longer waits, and what it reserved still counts
+        // its client resets the backlogged socket: its raise no longer waits, and the relay lowers the window before it
+        // reads off what the socket held, which pays the whole count back
         assert_eq!(control.ask(ClientPacket::TcpReset { id: 3, socket: held }).await, RelayPacket::Ok { id: 3 });
-        until(|| metrics.held_upload_waiting() == 0).await;
-        assert_eq!(metrics.held_upload_bytes(), budget);
+        until(|| metrics.held_upload_waiting() == 0 && metrics.held_upload_bytes() == 0).await;
         let ends = [Counter::HeldUploadCloses, Counter::SessionsEndedRelay, Counter::HeldUploadResets];
         assert_eq!(ends.map(|counter| metrics.get(counter)), [0, 0, 0]);
         for (id, (_client, control, _upload, _download)) in idle.iter_mut().enumerate() {
@@ -2863,7 +2939,7 @@ mod tests {
 
     // However a session ends, the relay's sum gives back what the session held, also while its lowered window still
     // owes its client what it granted: here each session holds queued UDP packets and a window lowered once its client
-    // reset the socket the window grew for.
+    // reset the stream of the socket the window grew for, which gives it back what the stream held at once.
     #[tokio::test]
     async fn a_session_s_held_upload_goes_back_when_its_client_closes_fails_or_is_lost_or_the_relay_stops() {
         let served = served(HoldingUploads, Config::default());
@@ -2881,13 +2957,13 @@ mod tests {
             let socket = tcp_connect(&mut control, 2, destination).await;
             let upload = socket_stream(&connection, socket).await.0;
             queue_udp(&connection, &mut control, 120).await;
-            written_until_held(vec![upload]).await;
+            let (mut upload, _) = written_until_held(vec![upload]).await.pop().unwrap();
             let window = window_for(1) - u64::from(STREAM_WINDOW) - PUMP_READ as u64 * 8 / 7;
             until(|| metrics.held_upload_bytes() > held + window).await;
-            assert_eq!(control.ask(ClientPacket::TcpReset { id: 3, socket }).await, RelayPacket::Ok { id: 3 });
+            upload.reset(VarInt::from_u32(0)).unwrap();
             sessions.push((connection, control));
         }
-        // the sockets are gone, so the windows are lowered, and still count
+        // the streams are gone, so the windows are lowered, and still count
         tokio::time::sleep((LOWER_AFTER + 1) * PERIOD + LATE).await;
         let holding = || metrics.held_upload_sessions();
         assert_eq!(holding(), 4);
