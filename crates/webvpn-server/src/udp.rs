@@ -217,7 +217,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
 
     let mut upload_reader = Box::pin(async {
         if let Some(upload) = upload {
-            let mut upload = session.uploads.count(upload, true);
+            let mut upload = session.uploads.count(upload);
             if let Err(failure) = read_upload_stream(&mut upload, &queue, &session.upload_budget, metrics).await {
                 debug!(socket, "a UDP socket's upload half ended: {failure:#}");
             }

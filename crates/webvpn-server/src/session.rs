@@ -390,7 +390,7 @@ async fn greet<T: Transport>(
     hello: Hello,
 ) -> Result<(), Closing> {
     let (send, recv) = transport.control_stream().await.map_err(|_| Closing::SETUP_FAILED)?;
-    let (send, reader) = control.insert((send, ControlReader { recv: uploads.count(recv, false), buf: Vec::new() }));
+    let (send, reader) = control.insert((send, ControlReader { recv: uploads.count(recv), buf: Vec::new() }));
     write(send, &RelayPacket::Hello(hello)).await.map_err(|_| Closing::SETUP_FAILED)?;
     match reader.next().await {
         Ok(Some(ClientPacket::Hello(hello))) if hello.compatible() => Ok(()),
@@ -966,7 +966,7 @@ async fn accept_upload_streams<T: Transport, S: Session>(
                 }
                 let (queue, budget) = (queue.clone(), handle.upload_budget.clone());
                 let metrics = handle.relay.metrics.clone();
-                let mut stream = handle.uploads.count(stream, true);
+                let mut stream = handle.uploads.count(stream);
                 let reader = readers.spawn(async move {
                     if let Err(error) = read_upload_frames(&mut stream, &queue, &budget, &metrics).await {
                         debug!("a UDP upload stream ended: {error:#}");

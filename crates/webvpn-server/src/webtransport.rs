@@ -45,8 +45,8 @@ use crate::transport::{Ended, NoRoom, SendHalf, Transport, UploadWindows, STREAM
 /// `Identity::self_signed`, whose certificate a browser takes only by its hash and for 14 days at most), and reload the
 /// endpoint with a new config when the certificate changes. Open sessions keep theirs.
 ///
-/// A connection may send 1 MiB in all before the relay read it, until [`Relay::serve`] finds that its session's
-/// uploads need more, and then up to 64 MiB as they need and the relay's budget allows
+/// A connection may send 1 MiB in all before the relay read it, until [`Relay::serve`] admitted its session, then 4
+/// MiB, and up to 64 MiB as its uploads need and the relay's budget allows
 /// ([`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes)). So a connection served by anything else
 /// keeps the 1 MiB.
 pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identity) -> ServerConfig {
@@ -83,10 +83,10 @@ const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 /// 16 and 256 MiB (Chromium 156, measured 2026-12-06).
 const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 
-/// How much a client may send across its connection before the relay read it, until its session's uploads need more:
-/// what the endpoint grants at the handshake, and what a session keeps while it uploads little. Setup takes a few
-/// frames of at most 4 KiB each. quinn never takes back credit it granted, so the endpoint grants this and the relay
-/// grows a session's window as its uploads need, up to [`CONNECTION_WINDOW`].
+/// How much a client may send across its connection before the relay read it, until its session is admitted: what the
+/// endpoint grants at the handshake. Setup takes a few frames of at most 4 KiB each. quinn never takes back credit it
+/// granted, so the endpoint grants this and the relay grows a session's window at admission to [`STREAM_WINDOW`], and
+/// past that as its uploads need, up to [`CONNECTION_WINDOW`].
 const SMALL_WINDOW: u32 = 1024 * 1024;
 
 /// The datagrams of one connection that quinn holds until its session reads them, past which it drops the oldest. A
@@ -1688,10 +1688,10 @@ mod tests {
         started.elapsed()
     }
 
-    // An upload is granted a stream window once it moved a quarter of the small window. On a path of 200 ms that comes
-    // while its congestion window is still smaller than the small window, so it loses nothing to the small window: 16
-    // MiB took 2.72 to 2.73 s, as at a window of 64 MiB from the admission on (2.73 to 2.74 s), and 5.0 s on the small
-    // window alone (debug build on macOS, 3 runs each, measured 2026-12-07).
+    // A session has a stream window from its admission on, so an upload never waits on the small window: on a path of
+    // 200 ms, 16 MiB took 2.72 to 2.73 s when the window was granted once the upload moved a quarter of the small
+    // window, as at a window of 64 MiB from the admission on (2.73 to 2.74 s), and 5.0 s on the small window alone
+    // (debug build on macOS, 3 runs each, measured 2026-12-07).
     #[tokio::test]
     async fn an_upload_that_starts_is_granted_a_stream_window_in_time_to_keep_its_speed() {
         let served = served(local(), Config::default());
@@ -1808,11 +1808,12 @@ mod tests {
         streams
     }
 
-    // Neither its admission nor time grows a session's window: until its uploads need more, its client may send no more
-    // than the small window past what the relay read, whatever it writes on. A policy that lets nothing move keeps the
-    // session from uploading, and from a backlog for a whole period while the client writes.
+    // A session is granted one stream window at its admission, and time grows it no further: until its uploads need
+    // more, its client may send no more than a stream window past what the relay read, whatever it writes on. A policy
+    // that lets nothing move keeps the session from uploading, and from a backlog for a whole period while the client
+    // writes.
     #[tokio::test]
-    async fn an_admitted_session_that_uploads_nothing_may_send_no_more_than_the_small_window() {
+    async fn an_admitted_session_that_uploads_nothing_may_send_no_more_than_a_stream_window() {
         let served = served(Gated(Arc::new(tokio::sync::Semaphore::new(0))), Config::default());
         let destination = holds_connections().await;
         let (client, mut control) = open_with(&served, greedy()).await;
@@ -1825,8 +1826,9 @@ mod tests {
         let written: usize = written.iter().map(|(_, wrote)| wrote).sum();
         // each socket's pump read one chunk, which the policy holds, and gave its credit back
         let unread = written - served.relay.metrics().get(Counter::BytesUp) as usize;
-        let small = SMALL_WINDOW as usize;
-        assert!((small - PUMP_READ..=small).contains(&unread), "the client sent {unread} bytes past what was read");
+        let stream = STREAM_WINDOW as usize;
+        let sent = stream - 2 * PUMP_READ..=stream;
+        assert!(sent.contains(&unread), "the client sent {unread} bytes past what was read");
     }
 
     // wtransport hands the relay one such stream at a time and leaves the next ones unread inside the windows. Here the
@@ -1904,7 +1906,7 @@ mod tests {
 
     // A socket whose upload the policy paces far behind its client holds what its stream window lets the client send,
     // so its session is granted a stream window for it within two periods of its first paced chunk, while a session
-    // whose client sends slower than the pace keeps its small window.
+    // whose client sends slower than the pace keeps the stream window of its admission.
     #[tokio::test]
     async fn a_paced_upload_is_granted_a_window_within_two_periods_and_a_slower_client_s_upload_nothing() {
         let first = Arc::new(OnceLock::new());
@@ -2277,8 +2279,8 @@ mod tests {
     }
 
     // A session's first stream window is outside the budget, so sessions that uploaded once and went idle count nothing
-    // and share none of it: here three of them on a budget of 9 MiB, 3 MiB above the small window each. A fourth
-    // session's upload over a path of 100 ms then moves as fast as on a relay with no other session.
+    // and share none of it: here three of them on a budget of 9 MiB, each with the stream window of its admission. A
+    // fourth session's upload over a path of 100 ms then moves as fast as on a relay with no other session.
     #[tokio::test]
     async fn sessions_that_uploaded_once_count_nothing_and_a_new_upload_beside_them_keeps_its_speed() {
         let config = || Config { max_held_upload_bytes: 9 << 20, ..Config::default() };
@@ -2448,10 +2450,12 @@ mod tests {
 
     // A lowered window takes effect only as the relay reads, so the session keeps what it granted reserved, and what it
     // reads pays it back: after a lowering and a read of part of what the client sent, the client may still make the
-    // relay hold no more than the session has reserved. The policy lets the test say what the relay reads. What the
-    // session reserved stays within its first stream window, which the relay does not count, so the test follows it.
+    // relay hold no more than the session has reserved. The policy lets the test say what the relay reads. Here the
+    // window grew for a backlog the relay then read at once, before any lowering, so its lowering to a stream window
+    // left the client all of the 5.1 MiB above it, which the read of a part pays back.
     #[tokio::test]
     async fn after_a_lowering_and_a_partial_read_the_client_may_send_no_more_than_the_session_reserved() {
+        const BACKLOG: usize = 6 << 20;
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let served = served(Gated(gate.clone()), Config::default());
         let metrics = served.relay.metrics();
@@ -2461,26 +2465,32 @@ mod tests {
         let socket = tcp_connect(&mut control, 0, sink).await;
         let (mut upload, _download) = socket_stream(&client, socket).await;
 
-        // an upload, which is granted a stream window, then nothing: the window is lowered and stays reserved
-        gate.add_permits(2 << 20);
-        within(upload.write_all(&vec![1; 2 << 20])).await.unwrap();
-        until(|| read.load(Ordering::Relaxed) == 2 << 20).await;
+        // a backlog, which is granted its window, then read all at once and nothing more: the window is lowered and
+        // stays reserved
+        let mut uploading = tokio::spawn(async move {
+            upload.write_all(&vec![1; BACKLOG]).await.unwrap();
+            upload
+        });
+        until(|| metrics.held_upload_bytes() == window_for(1) - u64::from(STREAM_WINDOW)).await;
+        gate.add_permits(BACKLOG);
+        let mut upload = within(&mut uploading).await.unwrap();
+        until(|| read.load(Ordering::Relaxed) == BACKLOG).await;
         tokio::time::sleep((LOWER_AFTER + 2) * PERIOD).await;
 
-        // less than starts an upload, read, which pays part of it back
+        // a part, read, which pays part of it back
         const PART: usize = 200 * 1024;
         gate.add_permits(PART);
         within(upload.write_all(&vec![1; PART])).await.unwrap();
-        until(|| read.load(Ordering::Relaxed) == (2 << 20) + PART).await;
-        let reserved = u64::from(STREAM_WINDOW) - PART as u64;
+        until(|| read.load(Ordering::Relaxed) == BACKLOG + PART).await;
+        let reserved = window_for(1) - PART as u64;
 
         // what the client may make the relay hold now, all sent at once on sockets whose upload nothing reads
-        let streams = connected_streams(&client, &mut control, 2, destination).await;
+        let streams = connected_streams(&client, &mut control, 3, destination).await;
         let written = written_until_quiet(streams, Duration::from_millis(100)).await;
         let written: usize = written.iter().map(|(_, wrote)| wrote).sum();
-        let unread = ((2 << 20) + PART + written) as u64 - metrics.get(Counter::BytesUp);
+        let unread = (BACKLOG + PART + written) as u64 - metrics.get(Counter::BytesUp);
         assert!(unread <= reserved, "the client sent {unread} bytes past what was read, over {reserved}");
-        assert!(reserved - unread <= PUMP_READ as u64, "the session reserved {reserved} for {unread} bytes");
+        assert!(reserved - unread <= 3 * PUMP_READ as u64, "the session reserved {reserved} for {unread} bytes");
     }
 
     // A client that sends requests and reads no answer holds the session's loop, and its requests wait unread on the
