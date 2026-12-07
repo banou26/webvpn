@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::metrics::{Counter, Metrics};
 use crate::policy::Session;
 use crate::session::{SessionHandle, UdpCarrier, UDP_UPLOAD_QUEUED_BYTES_BUDGET};
-use crate::transport::{Transport, UploadWindows};
+use crate::transport::{Transport, UploadReceived, UploadWindows};
 
 /// How often a session looks at its uploads. A stream counts as backlogged once its reader went a whole period
 /// without waiting for data, so at the second look after its last wait at the latest. Over WebTransport the session's
@@ -29,6 +29,24 @@ pub(crate) const PERIOD: Duration = Duration::from_millis(300);
 /// The looks in a row a session's uploads need less than its window before it is lowered, so that an upload that
 /// pauses between two bursts keeps its window.
 pub(crate) const LOWER_AFTER: u32 = 4;
+
+/// The looks in a row the bound of what a session's streams hold may stay above what its readers that do not wait can
+/// hold, a stream window each, before that much of it is dropped. A reader that waits for data has nothing it could
+/// read, so what is above is what the bound counted too much, which never drains, or data a reader will read soon:
+/// data that came out of order behind a lost packet, or that a reader woken for it has not taken yet. Four looks, 0.9
+/// to 1.2 s, keep the second in the bound for as long as a lost packet takes to come again over round trips up to
+/// about 400 ms, and drop the first.
+pub(crate) const SHED_AFTER: usize = 4;
+
+/// The least a datagram of a client carries besides its frames, in bytes: a short header's first byte, the relay's
+/// connection id of 8 bytes (quinn-proto 0.11.19, cid_generator.rs:168), a packet number of one byte or more, and the
+/// AEAD tag of 16 bytes.
+const DATAGRAM_OVERHEAD: u64 = 26;
+
+/// The most stream data a STREAM frame of a client that keeps to QUIC carries, in bytes: the largest UDP payload the
+/// endpoint of `webtransport::server_config` takes (quinn-proto 0.11.19, config/mod.rs:60), since a frame never spans
+/// two datagrams.
+const FRAME_PAYLOAD: u64 = 1472;
 
 /// The periods in a row a session may stay over its share of the budget while the relay is short of it, before it is
 /// closed. Over a carrier with windows, a session over its share has reserved more than one stream window. The sockets
@@ -66,6 +84,10 @@ struct Reads {
     /// The bytes the readers read that pay back what a lowered window owes, the control stream's too: those of each
     /// read during which the window was not lowered, from the load of `lowerings` before it to its count here.
     paid: Mutex<u64>,
+    /// All the bytes the readers read, the control stream's and those read off a stream that went too.
+    read: AtomicU64,
+    /// The readers that do not wait for data now: those whose last read took data, and those not read yet.
+    busy: AtomicU64,
     /// The lowerings of the session's window so far. The watch adds one with `paid` locked, once the carrier lowered.
     lowerings: AtomicU64,
     /// Where `paid` wakes the watch while the session's window owes its client: what the relay read since paid part of
@@ -80,7 +102,7 @@ impl Default for Reads {
     fn default() -> Self {
         let (none, never) = (|| AtomicU64::new(0), || AtomicU64::new(u64::MAX));
         let (paid, owing, wake) = (Mutex::new(0), AtomicBool::new(false), Notify::new());
-        Self { paid, lowerings: none(), repay_at: never(), owing, wake }
+        Self { paid, read: none(), busy: none(), lowerings: none(), repay_at: never(), owing, wake }
     }
 }
 
@@ -88,6 +110,7 @@ impl Reads {
     /// Counts a read of `bytes`, before which the readers loaded `lowerings`.
     fn add(&self, bytes: usize, lowerings: u64) {
         let bytes = bytes as u64;
+        self.read.fetch_add(bytes, Ordering::SeqCst);
         let paid = {
             let mut paid = self.paid.lock().unwrap();
             if self.lowerings.load(Ordering::SeqCst) == lowerings {
@@ -112,13 +135,18 @@ impl Uploads {
     pub(crate) fn watch<R: AsyncRead + Unpin>(&self, recv: R) -> Watched<R> {
         let mark = Arc::new(Mark::default());
         self.streams.lock().unwrap().push(Arc::downgrade(&mark));
-        Watched { recv, mark: Some(mark), reads: self.reads.clone() }
+        self.watched(recv, Some(mark))
     }
 
     /// `recv`, whose reads the watch counts: a UDP socket's upload, whose reader never stops for long, or the control
     /// stream.
     pub(crate) fn count<R: AsyncRead + Unpin>(&self, recv: R) -> Watched<R> {
-        Watched { recv, mark: None, reads: self.reads.clone() }
+        self.watched(recv, None)
+    }
+
+    fn watched<R: AsyncRead + Unpin>(&self, recv: R, mark: Option<Arc<Mark>>) -> Watched<R> {
+        self.reads.busy.fetch_add(1, Ordering::SeqCst);
+        Watched { recv, mark, reads: self.reads.clone(), busy: true }
     }
 
     /// The streams that were backlogged during the period that ends now, the longest backlogged first and the oldest
@@ -187,18 +215,30 @@ impl Mark {
     }
 }
 
-/// A reader of a client's upload that counts what it reads, and for a socket's stream notes in its mark each time it
-/// waits for data, and once it read the end.
+/// A reader of a client's upload that counts what it reads and whether it waits for data now, and for a socket's
+/// stream notes in its mark each time it waits for data, and once it read the end.
 pub(crate) struct Watched<R: AsyncRead + Unpin> {
     recv: R,
     mark: Option<Arc<Mark>>,
     reads: Arc<Reads>,
+    /// Whether it counts in [`Reads::busy`].
+    busy: bool,
 }
 
 impl<R: AsyncRead + Unpin> Watched<R> {
     /// Cancelled when the session resets the socket to hold less: its task then resets it.
     pub(crate) fn shed(&self) -> CancellationToken {
         self.mark.as_ref().map_or_else(CancellationToken::new, |mark| mark.shed.clone())
+    }
+
+    fn set_busy(&mut self, busy: bool) {
+        if busy != self.busy {
+            self.busy = busy;
+            match busy {
+                true => self.reads.busy.fetch_add(1, Ordering::SeqCst),
+                false => self.reads.busy.fetch_sub(1, Ordering::SeqCst),
+            };
+        }
     }
 }
 
@@ -208,23 +248,26 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<R> {
         let lowerings = self.reads.lowerings.load(Ordering::SeqCst);
         let read = Pin::new(&mut self.recv).poll_read(cx, buf);
         let taken = buf.filled().len() - filled;
+        let ended = match &read {
+            Poll::Ready(Ok(())) => room > 0 && taken == 0,
+            Poll::Ready(Err(_)) => true,
+            Poll::Pending => false,
+        };
         if let Some(mark) = &self.mark {
             // a reader that waited since the period began waited during it, however late its data came
             let waited = mark.waiting.swap(read.is_pending(), Ordering::Relaxed);
             if waited || read.is_pending() {
                 mark.waited.store(true, Ordering::Relaxed);
             }
-            let ended = match &read {
-                Poll::Ready(Ok(())) => room > 0 && taken == 0,
-                Poll::Ready(Err(_)) => true,
-                Poll::Pending => false,
-            };
             if ended {
                 mark.ended.store(true, Ordering::Relaxed);
             }
         }
         if taken > 0 {
             self.reads.add(taken, lowerings);
+            self.set_busy(true);
+        } else if read.is_pending() || ended {
+            self.set_busy(false);
         }
         read
     }
@@ -236,19 +279,22 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<R> {
 impl<R: AsyncRead + Unpin> Drop for Watched<R> {
     fn drop(&mut self) {
         let shed = self.mark.as_ref().is_some_and(|mark| mark.shed.is_cancelled());
-        if !shed && !self.reads.owing.load(Ordering::Relaxed) {
-            return;
+        if shed || self.reads.owing.load(Ordering::Relaxed) {
+            read_off(&mut self.recv, &self.reads);
         }
-        let (mut cx, mut buf) = (Context::from_waker(Waker::noop()), vec![0; 64 * 1024]);
-        loop {
-            let mut read = ReadBuf::new(&mut buf);
-            let lowerings = self.reads.lowerings.load(Ordering::SeqCst);
-            match Pin::new(&mut self.recv).poll_read(&mut cx, &mut read) {
-                Poll::Ready(Ok(())) if !read.filled().is_empty() => {
-                    self.reads.add(read.filled().len(), lowerings);
-                }
-                _ => return,
-            }
+        self.set_busy(false);
+    }
+}
+
+/// Reads what `recv` holds, without waiting, and counts it in `reads`.
+fn read_off(recv: &mut (impl AsyncRead + Unpin), reads: &Reads) {
+    let (mut cx, mut buf) = (Context::from_waker(Waker::noop()), vec![0; 64 * 1024]);
+    loop {
+        let mut read = ReadBuf::new(&mut buf);
+        let lowerings = reads.lowerings.load(Ordering::SeqCst);
+        match Pin::new(&mut *recv).poll_read(&mut cx, &mut read) {
+            Poll::Ready(Ok(())) if !read.filled().is_empty() => reads.add(read.filled().len(), lowerings),
+            _ => return,
         }
     }
 }
@@ -269,6 +315,11 @@ impl Holding<'_> {
     fn wait(&mut self, waits: bool) {
         self.metrics.hold((self.count, self.waits), (self.count, waits), None);
         self.waits = waits;
+    }
+
+    /// Whether the relay's sum would stay at or under `budget` with `more` added now.
+    fn fits(&self, more: u64, budget: u64) -> bool {
+        self.metrics.held_upload_bytes().saturating_add(more) <= budget
     }
 
     /// Adds `more` when the relay's sum stays at or under `budget` with it, and says whether it did.
@@ -365,6 +416,16 @@ impl Window {
         }
     }
 
+    /// The window the session needs: what `backlogged` streams need, and no more than what keeps one whole stream
+    /// window free for the session's other uploads past what its streams hold unread, `parked`, and past the eighth of
+    /// the window quinn holds back: 8 (parked + stream) / 7, one stream window at the least. With no `parked`, from a
+    /// carrier that reports nothing, what `backlogged` streams need.
+    fn target(&self, backlogged: usize, parked: Option<u64>) -> u64 {
+        let stream = self.sizes.stream;
+        let follows = |parked: u64| (8 * (parked.saturating_add(stream))).div_ceil(7).max(stream);
+        self.wanted(backlogged).min(parked.map_or(u64::MAX, follows))
+    }
+
     fn raise(&mut self, more: u64, transport: &impl Transport) {
         self.now += more;
         transport.set_upload_window(self.now);
@@ -386,6 +447,55 @@ impl Window {
     }
 }
 
+/// What the client sent on its streams between two reports of its carrier, at most, for a client that keeps to QUIC:
+/// what the datagrams carried past [`DATAGRAM_OVERHEAD`] each, and no more than [`FRAME_PAYLOAD`] for each STREAM
+/// frame. The frames make a download harmless: the datagrams that only acknowledge it carry none.
+fn sent(now: UploadReceived, before: UploadReceived) -> u64 {
+    let datagrams = now.datagrams.saturating_sub(before.datagrams);
+    let carried = now.bytes.saturating_sub(before.bytes).saturating_sub(DATAGRAM_OVERHEAD.saturating_mul(datagrams));
+    carried.min(FRAME_PAYLOAD.saturating_mul(now.stream_frames.saturating_sub(before.stream_frames)))
+}
+
+/// An upper bound of what a session's streams hold that their readers have not read, the control stream's and those
+/// of its UDP sockets too: what the carrier says its client sent since the session's connection opened, less what the
+/// readers read, never under nothing.
+///
+/// For a client that keeps to QUIC it is never under what the streams hold of the data the carrier reported. At each
+/// look or wake the readers' count is read before the carrier's report, so `read` is at most what the readers had read
+/// when the report was made, and `sent` at least what came: what the streams hold then is at most the bound before,
+/// plus `sent`, less `read`, and never under nothing. What a stream held that the relay dropped unread, as a stream its
+/// client reset, leaves the bound the larger. [`shed`](Self::shed) takes off only what stayed above what the readers
+/// that do not wait could hold for [`SHED_AFTER`] looks, and a reader that waits holds nothing it could read: so the
+/// bound stays an upper bound unless data a reader cannot read yet, behind a lost packet, stays at every one of those
+/// looks. That much is then dropped, and the bound stays under what the streams hold by it, at most until the next
+/// time the readers have read everything.
+#[derive(Default)]
+struct Held {
+    bytes: u64,
+    /// What the carrier reported at the last look or wake, and what the readers had read then.
+    seen: UploadReceived,
+    read: u64,
+    /// How far the bound was above what the readers that do not wait can hold, at each of the last looks.
+    above: [u64; SHED_AFTER],
+}
+
+impl Held {
+    fn update(&mut self, seen: UploadReceived, read: u64) {
+        self.bytes = self.bytes.saturating_add(sent(seen, self.seen)).saturating_sub(read - self.read);
+        (self.seen, self.read) = (seen, read);
+    }
+
+    /// At a look: drops what stayed above `room`, what the readers that do not wait can hold, for [`SHED_AFTER`] looks
+    /// in a row, which is what the bound counted too much, so that it does not grow over a long session.
+    fn shed(&mut self, room: u64) {
+        self.above.rotate_right(1);
+        self.above[0] = self.bytes.saturating_sub(room);
+        let stayed = self.above.iter().copied().min().unwrap_or(0);
+        self.bytes -= stayed;
+        self.above.iter_mut().for_each(|above| *above -= stayed);
+    }
+}
+
 /// Whether the relay is short of its budget: a session's window waits for room in it, or the sessions hold more than
 /// it allows, as WebSocket sessions and UDP queues can.
 fn short(metrics: &Metrics, budget: u64) -> bool {
@@ -397,12 +507,16 @@ fn short(metrics: &Metrics, budget: u64) -> bool {
 /// the session takes a socket in or what its carrier holds rises from nothing ([`Transport::held_upload_rose`]).
 ///
 /// Over a carrier with [`Transport::upload_windows`], the session is granted one stream window when the watch starts,
-/// which takes nothing from the budget, and more at each look for the streams that turned backlogged. The count is
-/// what the session reserved above one stream window, and a raise takes from the budget what it adds to the count. A
-/// raise that does not fit waits. When its uploads needed less for [`LOWER_AFTER`] looks, the window is lowered, never
-/// under one stream window, which gives the budget back as the relay reads. While a lowered window still owes its
-/// client, each eighth of a stream window the relay reads wakes the watch, so that an upload that resumes is raised
-/// back as it goes.
+/// which takes nothing from the budget. Past that, its window follows [`Window::target`]: what its backlogged streams
+/// need, at once when more turned backlogged and only after [`LOWER_AFTER`] looks with fewer, and, over a carrier that
+/// reports what its connection received, no more than what keeps a stream window free beside what its streams that do
+/// not wait hold of the [`Held`] bound, a stream window each at most. The count is what the session reserved above one
+/// stream window, and a raise takes from the budget what it adds to the count. The session waits for room while the
+/// window its backlogged streams need would not fit, whatever its target. The window is lowered to its target at each
+/// look it is above it, and at a wake once it is above it by an eighth of a stream window, so that the relay's reads
+/// of what the streams held pay the lowering back as a backlog drains. While a lowered window still owes its client,
+/// each eighth of a stream window the relay reads wakes the watch, so that an upload that resumes is raised back as it
+/// goes.
 ///
 /// While the relay is short of its budget, a session over its share, the budget divided by the sessions that count
 /// anything or wait for room, loses sockets and window, and a session at or under its share loses nothing. Over a
@@ -428,9 +542,11 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
         // costs nothing: the first stream window is outside the budget
         window.raise(window.sizes.stream.saturating_sub(window.now), transport);
     }
-    // the streams not reset yet that were backlogged at the last period's end
+    let mut held = Held::default();
+    // the backlogged streams the window is for: as many as at the last look once that is as many or more, and fewer
+    // only once that many fewer were backlogged for LOWER_AFTER looks in a row
     let mut backlogged = 0;
-    // the looks in a row the session's uploads needed less than its window, and the periods it stayed over its share
+    // the looks in a row fewer streams were backlogged, and the periods the session stayed over its share
     let (mut next, mut lowering, mut over) = (Instant::now() + PERIOD, 0, 0);
     loop {
         if holding.count == 0 && !holding.waits && !session.watched() && transport.held_upload() == 0 {
@@ -451,10 +567,13 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
         let ticked = now >= next;
         let streams = if ticked { uploads.backlogged() } else { Vec::new() };
         let mut live = streams.iter().filter(|mark| !mark.shed.is_cancelled());
-        let mut periods = 0;
+        let (mut periods, live_count) = (0, live.clone().count());
         if ticked {
             (next, periods) = following(next, now);
-            backlogged = live.clone().count();
+            lowering = if live_count < backlogged { lowering + 1 } else { 0 };
+            if live_count >= backlogged || lowering >= LOWER_AFTER {
+                (backlogged, lowering) = (live_count, 0);
+            }
         }
         let queued = (UDP_UPLOAD_QUEUED_BYTES_BUDGET - session.upload_budget.available_permits()) as u64;
         let share = || budget / metrics.held_upload_sharing().max(1);
@@ -480,26 +599,40 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
             }
             continue;
         };
-        window.pay(reads);
-        let wanted = window.wanted(backlogged);
-        if ticked {
-            lowering = if wanted < window.now { lowering + 1 } else { 0 };
-            if lowering >= LOWER_AFTER {
-                window.lower(wanted, transport, reads);
+        // the readers' count before the carrier's report, which `Held` rests on, and the readers that wait right after
+        let read = reads.read.load(Ordering::SeqCst);
+        let parked = transport.upload_received().map(|seen| {
+            held.update(seen, read);
+            let room = reads.busy.load(Ordering::SeqCst).saturating_mul(window.sizes.stream);
+            if ticked {
+                held.shed(room);
             }
+            held.bytes.min(room)
+        });
+        window.pay(reads);
+        let target = window.target(backlogged, parked);
+        if (ticked && target < window.now) || target.saturating_add(window.sizes.stream / 8) <= window.now {
+            window.lower(target, transport, reads);
         }
         holding.set(window.counted() + queued);
-        let short_by = wanted.saturating_sub(window.reserved());
-        let waits = short_by > 0 && !holding.raise(window.costs(short_by), budget);
+        // A session waits while the window its backlogged streams need does not fit in the budget, whatever its
+        // target: raises up to its target that each fit would otherwise take it past its share before it waits, and
+        // its own wait would then reset its sockets.
+        let wants = window.wanted(backlogged).saturating_sub(window.reserved());
+        let mut waits = wants > 0 && !holding.fits(window.costs(wants), budget);
+        let short_by = target.saturating_sub(window.reserved());
         if short_by > 0 && !waits {
-            window.raise(short_by, transport);
+            waits = !holding.raise(window.costs(short_by), budget);
+            if !waits {
+                window.raise(short_by, transport);
+            }
         }
         holding.wait(waits);
         // after its own raise, so that a session whose raise was just granted does not take its own wait for the
         // relay's
         let pressed = ticked && short(metrics, budget);
         if pressed && waits {
-            let fits = wanted.min(window.sizes.stream + share()).saturating_sub(window.reserved());
+            let fits = target.min(window.sizes.stream + share()).saturating_sub(window.reserved());
             if fits > 0 && holding.raise(window.costs(fits), budget) {
                 window.raise(fits, transport);
             }
@@ -507,14 +640,14 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
         let share = share();
         if pressed && window.counted() > share {
             let resets = (window.counted() - share).div_ceil(window.sizes.stream);
-            let mut kept = backlogged;
+            let mut kept = live_count;
             for mark in live.take(usize::try_from(resets).unwrap_or(usize::MAX)) {
                 // the socket's task counts its reset where it applies it
                 mark.shed.cancel();
                 kept -= 1;
             }
-            backlogged = kept;
-            window.lower(window.wanted(kept).min(window.sizes.stream + share), transport, reads);
+            (backlogged, lowering) = (kept, 0);
+            window.lower(window.target(kept, parked).min(window.sizes.stream + share), transport, reads);
             over += periods;
             if over >= OVER_PERIODS {
                 uploads.over.cancel();
@@ -545,9 +678,21 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
-    /// A carrier with QUIC's windows and no stream, as the watch sees a WebTransport session, and the window it was
-    /// last set to.
-    struct Windowed(AtomicU64);
+    /// A carrier with QUIC's windows and no stream, as the watch sees a WebTransport session, the window it was last
+    /// set to, and for one that reports it, what its connection received, as the test says with
+    /// [`received`](Windowed::received).
+    struct Windowed(AtomicU64, Option<Mutex<UploadReceived>>);
+
+    impl Windowed {
+        /// Reports `bytes` more of stream data received, in datagrams that carry 1400 bytes of it each.
+        fn received(&self, bytes: u64) {
+            let mut received = self.1.as_ref().expect("a carrier that reports").lock().unwrap();
+            let datagrams = bytes.div_ceil(1400);
+            received.datagrams += datagrams;
+            received.bytes += bytes + DATAGRAM_OVERHEAD * datagrams;
+            received.stream_frames += datagrams;
+        }
+    }
 
     impl Transport for Windowed {
         type Send = DuplexStream;
@@ -594,11 +739,24 @@ mod tests {
         fn set_upload_window(&self, bytes: u64) {
             self.0.store(bytes, Ordering::Relaxed);
         }
+
+        fn upload_received(&self) -> Option<UploadReceived> {
+            self.1.as_ref().map(|received| *received.lock().unwrap())
+        }
     }
 
     /// A session over [`Windowed`] that holds one socket, and no UDP packet queued.
     fn session_with_a_socket(config: Config) -> Arc<SessionHandle<Windowed, BasicSession>> {
-        let (session, _replies) = handle(Windowed(AtomicU64::new(MIB)), local(), config);
+        with_a_socket(Windowed(AtomicU64::new(MIB), None), config)
+    }
+
+    /// A session over a [`Windowed`] that reports what its connection received, that holds one socket.
+    fn reporting_session(config: Config) -> Arc<SessionHandle<Windowed, BasicSession>> {
+        with_a_socket(Windowed(AtomicU64::new(MIB), Some(Mutex::default())), config)
+    }
+
+    fn with_a_socket(transport: Windowed, config: Config) -> Arc<SessionHandle<Windowed, BasicSession>> {
+        let (session, _replies) = handle(transport, local(), config);
         session.upload_budget.add_permits(UDP_UPLOAD_QUEUED_BYTES_BUDGET);
         let taken = Arc::new(AtomicUsize::new(0));
         session.places.lock().unwrap().insert(1, (SocketKind::Tcp, Slot::take(&taken, 1).unwrap()));
@@ -648,11 +806,150 @@ mod tests {
         false
     }
 
+    /// The window the relay grants for `backlogged` streams that hold a stream window each.
+    fn wanted(backlogged: u64) -> u64 {
+        (8 * (backlogged + 1) * 4 * MIB).div_ceil(7).min(64 * MIB)
+    }
+
+    /// A stream of a socket of `session` whose relay side reads 64 KiB every 50 ms, 1.25 MiB/s, as a destination that
+    /// reads slowly or a policy that paces leaves it, and whose client keeps its stream window of 4 MiB full until it
+    /// stops, and reports to the carrier what it sends as it sends it.
+    struct Paced {
+        stop: Arc<AtomicBool>,
+        sent: Arc<AtomicU64>,
+        read: Arc<AtomicU64>,
+        _tasks: [AbortOnDropHandle<()>; 2],
+    }
+
+    impl Paced {
+        fn new(session: &Arc<SessionHandle<Windowed, BasicSession>>) -> Self {
+            let (mut client, stream) = tokio::io::duplex(4 * MIB as usize);
+            let mut stream = session.uploads.watch(stream);
+            let (stop, sent, read) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)), Arc::default());
+            let (stopping, sending, reading): (_, _, Arc<AtomicU64>) = (stop.clone(), sent.clone(), Arc::clone(&read));
+            let carrier = session.clone();
+            let client = tokio::spawn(async move {
+                let chunk = vec![1; 64 * 1024];
+                while !stopping.load(Ordering::Relaxed) {
+                    carrier.transport.received(chunk.len() as u64);
+                    sending.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    client.write_all(&chunk).await.unwrap();
+                }
+                std::future::pending::<()>().await;
+            });
+            let reader = tokio::spawn(async move {
+                let mut buf = vec![0; 64 * 1024];
+                while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                    reading.fetch_add(n as u64, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            Self { stop, sent, read, _tasks: [client, reader].map(AbortOnDropHandle::new) }
+        }
+
+        /// Stops the client, and waits until the relay read all it sent.
+        async fn stop_and_drain(&self) {
+            self.stop.store(true, Ordering::Relaxed);
+            while self.read.load(Ordering::Relaxed) < self.sent.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    // Once the readers read what a backlog held, the window has followed it down as it drained, and the relay's reads
+    // of it paid the lowerings back. Here three streams paced at 1.25 MiB/s were granted the 18.3 MiB of 3 full ones,
+    // and their client stops on one after the other. While another still uploads, its reads pay back what the window
+    // was lowered by. The last one alone pays back a seventh less than its window fell by, 8/7 of what it held, and the
+    // reads before the first look after its client stopped pay nothing back: what stays counted is 2/7 of a stream
+    // window and at most that look's reads, 1.5 MiB, where the window granted for one such stream until its client
+    // uploads that much again kept 5.1 MiB.
+    #[tokio::test(start_paused = true)]
+    async fn streams_whose_client_stops_one_after_the_other_give_their_window_back_as_they_drain() {
+        let session = reporting_session(Config::default());
+        let held = || session.relay.metrics.held_upload_bytes();
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        let streams = [(); 3].map(|()| Paced::new(&session));
+        tokio::time::sleep(4 * PERIOD).await;
+        assert!(held() >= wanted(3) - 4 * MIB - 3 * 64 * 1024 * 8 / 7, "the backlog counts {}", held());
+
+        for stream in &streams {
+            stream.stop_and_drain().await;
+        }
+        tokio::time::sleep((LOWER_AFTER + SHED_AFTER as u32 + 2) * PERIOD).await;
+        let stays = 2 * 4 * MIB / 7 + 6 * 64 * 1024 + 2 * 64 * 1024;
+        assert!(held() <= stays, "{} bytes stay counted, over {stays}", held());
+    }
+
+    // A backlog that held little is granted little: what keeps a stream window free beside what its streams hold, not
+    // the window of full streams. Here 13 streams whose destination stopped reading hold 256 KiB each, and count 4.3
+    // MiB where full ones count 60 MiB. Once their destinations read it all at once, before any look, nothing paid the
+    // window back, and what it was granted, a seventh of a stream window and 8/7 of what the streams held, stays
+    // counted.
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_that_held_little_is_granted_little_and_that_little_stays_counted() {
+        const HELD: u64 = 256 * 1024;
+        let session = reporting_session(Config::default());
+        let held = || session.relay.metrics.held_upload_bytes();
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        let mut streams = Vec::new();
+        for _ in 0..13 {
+            let (mut client, stream) = tokio::io::duplex(4 * MIB as usize);
+            session.transport.received(HELD);
+            client.write_all(&vec![1; HELD as usize]).await.unwrap();
+            streams.push((client, session.uploads.watch(stream)));
+        }
+        tokio::time::sleep(3 * PERIOD).await;
+        let granted = (8 * (13 * HELD + 4 * MIB)).div_ceil(7) - 4 * MIB;
+        assert_eq!(held(), granted, "what 13 streams of 256 KiB count");
+
+        let read = |(client, mut stream): (DuplexStream, Watched<DuplexStream>)| {
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                let _client = client;
+                tokio::io::copy(&mut stream, &mut tokio::io::sink()).await.unwrap();
+            }))
+        };
+        let _readers: Vec<_> = streams.into_iter().map(read).collect();
+        tokio::time::sleep((LOWER_AFTER + SHED_AFTER as u32 + 2) * PERIOD).await;
+        assert_eq!(held(), granted, "what stays counted once the streams were read");
+    }
+
+    // Data the carrier counts before its reader can take it, as data that came behind a lost packet, never lowers the
+    // window under what the session's backlogged streams need: here a full stream whose destination stopped reading,
+    // beside a stream read as it comes whose data the carrier reports a look before its reader takes it, again and
+    // again. A reader that waits holds nothing it can read, but what it reads at the next look was in the bound all
+    // along.
+    #[tokio::test(start_paused = true)]
+    async fn data_counted_before_its_reader_can_take_it_never_lowers_the_window_beside_a_stuck_stream() {
+        let session = reporting_session(Config::default());
+        let window = || session.transport.0.load(Ordering::Relaxed);
+        let (mut stuck_client, stuck) = tokio::io::duplex(4 * MIB as usize);
+        let _stuck = session.uploads.watch(stuck);
+        session.transport.received(4 * MIB);
+        stuck_client.write_all(&vec![1; 4 * MIB as usize]).await.unwrap();
+        let (mut send, _reading) = reading(&session);
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        tokio::time::sleep(3 * PERIOD).await;
+        assert_eq!(window(), wanted(1));
+
+        for round in 0..2 * SHED_AFTER {
+            // what came after a lost packet, which the reader cannot take until the packet comes again
+            session.transport.received(MIB);
+            tokio::time::sleep(PERIOD).await;
+            assert_eq!(window(), wanted(1), "round {round}, while the reader waits");
+            send.client.write_all(&vec![1; MIB as usize]).await.unwrap();
+            send.sent += MIB;
+            let (read, sent) = (&send.read, send.sent);
+            assert!(at_once(|| read.load(Ordering::Relaxed) == sent).await, "the reader read what was sent");
+            tokio::time::sleep(PERIOD).await;
+            assert_eq!(window(), wanted(1), "round {round}, once the reader took it");
+        }
+    }
+
     // A WebTransport session that holds no socket costs the relay no timer, however long it lasts and whatever its
     // client sends on the control stream. A socket wakes its watch, which looks each period from then on.
     #[tokio::test(start_paused = true)]
     async fn a_session_with_windows_and_no_socket_takes_no_look_until_it_takes_a_socket() {
-        let (session, _replies) = handle(Windowed(AtomicU64::new(MIB)), local(), Config::default());
+        let (session, _replies) = handle(Windowed(AtomicU64::new(MIB), None), local(), Config::default());
         let looks = || session.uploads.looks.load(Ordering::Relaxed);
         let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
         let mut control = session.uploads.count(&[1; 64 * 1024][..]);
