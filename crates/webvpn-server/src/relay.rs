@@ -92,8 +92,8 @@ pub struct Config {
     /// drains, and its reads of what they held pay the lowering back: a session's count falls as its backlog drains.
     /// Data that reaches the relay behind a lost packet and waits more than about 3 seconds for it, as on a long path
     /// that loses the packet's retransmission too, is taken as read: until the session's sockets are all read empty
-    /// again, its window then stays lower by up to that much, never under 4 MiB, and beside a backlog its other uploads
-    /// have that much less room.
+    /// again, its window then stays lower by up to 8/7 of that, never under 4 MiB, and beside a backlog its other
+    /// uploads have that much less room.
     ///
     /// What can stay counted once a backlog drained, until the client uploads that much again or the session ends:
     /// - for k sockets that held a full stream window each and whose client stopped at once, a seventh of a stream
@@ -103,7 +103,7 @@ pub struct Config {
     ///   14.3 and 60 MiB;
     /// - for such sockets whose client stopped one after the other, about 1.1 MiB, and that last look's reads;
     /// - for sockets that held little, 4/7 MiB and 8/7 of what they held, and up to the whole window granted for them,
-    ///   as in 0.6.0, when they held it beside other uploads or a download;
+    ///   as in 0.6.0, when they held little beside other uploads or a download;
     /// - after a long upload, up to about 4/7 MiB more for each socket that stayed full;
     /// - the whole window granted for a socket whose stream its client resets while it holds a backlog, 5.1 MiB for
     ///   one: the client gets back what the stream held at once, and the relay reads none of it;
