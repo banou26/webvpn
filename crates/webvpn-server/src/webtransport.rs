@@ -436,8 +436,14 @@ mod tests {
     /// How long a client waits on the relay before the test fails.
     const WAIT: Duration = Duration::from_secs(5);
 
-    async fn within<F: Future>(future: F) -> F::Output {
-        timeout(WAIT, future).await.expect("done in time")
+    /// `future`, which fails the test with the line that waited when it is not done within `WAIT`.
+    #[track_caller]
+    fn within<F: Future>(future: F) -> impl Future<Output = F::Output> {
+        let waited = std::panic::Location::caller();
+        async move {
+            let done = timeout(WAIT, future).await;
+            done.unwrap_or_else(|_| panic!("not done in {WAIT:?}: the wait at {waited}"))
+        }
     }
 
     fn loopback() -> SocketAddr {
@@ -2222,6 +2228,17 @@ mod tests {
         (written, AbortOnDropHandle::new(task))
     }
 
+    /// Prints what its closure says when the test fails while it is held.
+    struct OnFailure<F: Fn() -> String>(F);
+
+    impl<F: Fn() -> String> Drop for OnFailure<F> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                println!("{}", (self.0)());
+            }
+        }
+    }
+
     // What a session reserved is never under what its client may send past what the relay read, also while its window
     // is lowered at wakes as a backlog drains fast, its streams read on four worker threads: a read that a lowering
     // came in the middle of pays none of its debt. Here 20 streams held behind a gate fill 64 MiB, so that the
@@ -2235,14 +2252,47 @@ mod tests {
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
             let served = served(Gated(gate.clone()), Config::default());
             let metrics = served.relay.metrics();
+            // what the test waits for and since when, and for the fill what the relay counted when, which a failure
+            // prints with what the relay holds and did then
+            let step = std::sync::Mutex::new((String::from("the session's setup"), Instant::now()));
+            let next = |what: String| *step.lock().unwrap() = (what, Instant::now());
+            let counted = std::sync::Mutex::new(Vec::new());
+            let _report = OnFailure(|| {
+                let (what, since) = &*step.lock().unwrap();
+                let (sessions, opened) = (served.relay.sessions(), metrics.get(Counter::SocketsOpened));
+                let (held, holding) = (metrics.held_upload_bytes(), metrics.held_upload_sessions());
+                format!(
+                    "{:?} into {what}, before a drain of {drained}: {sessions} sessions, {opened} sockets opened, \
+                     {held} bytes held for {holding} sessions, {} waiting, {} bytes passed on, counted {:?}",
+                    since.elapsed(),
+                    metrics.held_upload_waiting(),
+                    metrics.get(Counter::BytesUp),
+                    counted.lock().unwrap(),
+                )
+            });
             let (sink, _read) = counts_connections().await;
             let (client, mut control) = open_with(&served, greedy()).await;
-            let streams = connected_streams(&client, &mut control, 20, sink).await;
+            let mut streams = Vec::new();
+            for id in 0..20 {
+                next(format!("socket {id}'s connect and stream"));
+                let socket = tcp_connect(&mut control, 1000 + id, sink).await;
+                streams.push(socket_stream(&client, socket).await.0);
+            }
             let paused = Arc::new(AtomicBool::new(false));
             let writers: Vec<_> = streams.into_iter().map(|send| pausable(send, paused.clone())).collect();
             let took = || writers.iter().map(|(written, _)| written.load(Ordering::Relaxed) as u64).sum::<u64>();
-            let lacks = 20 * PUMP_READ as u64 * 8 / 7;
-            until(|| metrics.held_upload_bytes() >= u64::from(CONNECTION_WINDOW - STREAM_WINDOW) - lacks).await;
+            let full = u64::from(CONNECTION_WINDOW - STREAM_WINDOW) - 20 * PUMP_READ as u64 * 8 / 7;
+            next(format!("a count of {full} bytes"));
+            until(|| {
+                let (held, since) = (metrics.held_upload_bytes(), step.lock().unwrap().1);
+                let mut counted = counted.lock().unwrap();
+                if counted.last().is_none_or(|&(_, last)| last != held) {
+                    counted.push((since.elapsed(), held));
+                }
+                held >= full
+            })
+            .await;
+            next(String::from("the drain and the check"));
 
             paused.store(true, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_millis(50)).await;
