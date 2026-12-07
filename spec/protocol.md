@@ -195,8 +195,8 @@ client at a limit may open its next socket once it read either. A TCP socket clo
 relay has delivered to the peer what the client sent, at most 5 seconds after the answer. A client that must open its
 next socket at once sends `TcpReset`.
 
-A relay may reset a socket's stream, or close the session with `SESSION_LIMIT`, when it holds more of its clients'
-upload unread than it allows.
+A relay may reset a socket's stream when it holds more of its clients' upload unread than it allows, and close the
+session with `HELD_UPLOAD` when the session keeps more room for unread upload than its share.
 
 For every TCP socket the relay opens one bidirectional stream whose first four bytes are the socket id. The stream and
 the reply that names the socket may arrive in either order, so a client holds a stream whose socket it does not know
@@ -376,9 +376,10 @@ closes it with `RESTARTING`. The client opens new sockets on a new session.
 | 0 | `NORMAL` | the side that closed was done |
 | 1 | `PROTOCOL_ERROR` | a frame could not be read, or setup did not finish in time |
 | 2 | `VERSION_MISMATCH` | the peer's version does not suit |
-| 3 | `SESSION_LIMIT` | the relay holds as many sessions as it allows for this client or in all, or the session holds more of its client's upload unread than the relay allows it |
+| 3 | `SESSION_LIMIT` | the relay holds as many sessions as it allows for this client or in all |
 | 4 | `RESTARTING` | the relay is stopping; another session may be opened at once |
 | 5 | `LOST` | never sent: what a client reports when its carrier ended with neither a `Bye` nor a code |
+| 6 | `HELD_UPLOAD` | the session kept more room for its client's unread upload than its share of what the relay allows, while the relay was short of it; another session may be opened at once |
 
 Before the relay closes a session on its own, it sends `Bye` on the control stream, whenever the stream can carry
 it. `Bye` holds the code and the reason the relay closes with, and is the last frame on the control stream. A relay

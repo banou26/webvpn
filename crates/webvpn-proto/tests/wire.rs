@@ -279,7 +279,8 @@ fn a_hello_suits_only_the_same_minor_while_the_major_is_0() {
 #[test]
 fn the_session_close_codes_keep_their_numbers() {
     use close::*;
-    assert_eq!([NORMAL, PROTOCOL_ERROR, VERSION_MISMATCH, SESSION_LIMIT, RESTARTING, LOST], [0, 1, 2, 3, 4, 5]);
+    let codes = [NORMAL, PROTOCOL_ERROR, VERSION_MISMATCH, SESSION_LIMIT, RESTARTING, LOST, HELD_UPLOAD];
+    assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6]);
 }
 
 #[test]

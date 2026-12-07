@@ -2638,9 +2638,9 @@ mod tests {
         let took = short.elapsed();
         let (soonest, latest) = (9 * PERIOD, 11 * PERIOD + LATE);
         assert!((soonest..=latest).contains(&took), "the idle session was closed {took:?} after the relay was short");
-        let bye = RelayPacket::Bye { code: close::SESSION_LIMIT, reason: HELD_OVER.into() };
+        let bye = RelayPacket::Bye { code: close::HELD_UPLOAD, reason: HELD_OVER.into() };
         assert_eq!(idle_control.next().await, bye);
-        drop(idle);
+        assert_eq!(closed(Ok(idle)).await, (u64::from(close::HELD_UPLOAD), HELD_OVER.to_owned()));
 
         // the session that drained keeps its last socket and what it reserved, less what its two reset streams held,
         // which the relay read off; what the first chunk each of its pumps read gave its client before the lowering

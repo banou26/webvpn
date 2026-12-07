@@ -137,7 +137,7 @@ pub enum Counter {
     WsPoolResets,
     /// Streams a client opened that the protocol has no use for, which the relay stopped at once.
     ClientStreamsStopped,
-    /// WebTransport sessions the relay closed with `SESSION_LIMIT` because they kept more window than their share of
+    /// WebTransport sessions the relay closed with `HELD_UPLOAD` because they kept more window than their share of
     /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes) for about 3 seconds while it was short
     /// of it. They count in [`SessionsEndedRelay`](Counter::SessionsEndedRelay) too.
     HeldUploadCloses,

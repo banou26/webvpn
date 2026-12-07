@@ -116,7 +116,7 @@ pub struct Config {
     /// session at or under its share loses nothing, and no session is refused for it.
     ///
     /// A WebTransport session over its share that does not give its window back within about 3 seconds, as when its
-    /// client does not upload enough, is closed with `SESSION_LIMIT`. What counts is the window the relay granted, not
+    /// client does not upload enough, is closed with `HELD_UPLOAD`. What counts is the window the relay granted, not
     /// what the client sent, so this holds also when its sockets were already reset. A session that reserved no more
     /// than its first 4 MiB, as one that has uploaded and gone idle, counts nothing and is never closed for it.
     ///
@@ -320,9 +320,10 @@ impl<P: Policy> Relay<P> {
     ///
     /// The session is closed with:
     /// - `RESTARTING` once [`stop`](Self::stop) was called, before the policy is asked;
-    /// - `SESSION_LIMIT` when [`Config::max_pending_sessions`] sessions are setting up already, with the policy's
-    ///   message when [`Policy::admit`] refuses it, and over WebTransport when the session kept more window than its
-    ///   share of [`Config::max_held_upload_bytes`] for about 3 seconds;
+    /// - `SESSION_LIMIT` when [`Config::max_pending_sessions`] sessions are setting up already, and with the policy's
+    ///   message when [`Policy::admit`] refuses it;
+    /// - `HELD_UPLOAD` over WebTransport when the session kept more window than its share of
+    ///   [`Config::max_held_upload_bytes`] for about 3 seconds while the relay was short of it;
     /// - `PROTOCOL_ERROR` when its setup, from this call to the client's hello, takes longer than
     ///   [`Config::setup_timeout`] or the client breaks the protocol, and `VERSION_MISMATCH` when the client's
     ///   version does not suit;

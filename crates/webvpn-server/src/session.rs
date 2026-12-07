@@ -351,7 +351,7 @@ impl Closing {
     const RESTARTING: Self = Self(close::RESTARTING, STOPPING);
     const SETUP_FAILED: Self = Self(close::PROTOCOL_ERROR, "the session setup failed");
     const UNREADABLE: Self = Self(close::PROTOCOL_ERROR, "a control frame could not be read");
-    const HELD_OVER: Self = Self(close::SESSION_LIMIT, HELD_OVER);
+    const HELD_OVER: Self = Self(close::HELD_UPLOAD, HELD_OVER);
 
     fn bye(&self) -> RelayPacket {
         RelayPacket::Bye { code: self.0, reason: self.1.to_owned() }
