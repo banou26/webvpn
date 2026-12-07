@@ -1001,7 +1001,8 @@ mod tests {
         stuck_client.write_all(&vec![1; 4 * MIB as usize]).await.unwrap();
         let (mut send, _reading) = reading(&session);
         let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
-        tokio::time::sleep(3 * PERIOD).await;
+        // half a period off the looks, so that one look comes between each step and the next
+        tokio::time::sleep(3 * PERIOD + PERIOD / 2).await;
         assert_eq!(window(), wanted(1));
 
         for round in 0..2 * SHED_AFTER {
