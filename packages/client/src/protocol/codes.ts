@@ -54,6 +54,11 @@ export const CloseCode = {
   RESTARTING: 4,
   /** Never sent: the carrier ended with neither a `bye` nor a close code, as a lost connection does. */
   LOST: 5,
+  /**
+   * The session kept more room for its unread upload than its share while the relay was short of it: a new session may
+   * be opened at once.
+   */
+  HELD_UPLOAD: 6,
 } as const
 
 /** The WebSocket close code that carries a session close code. */

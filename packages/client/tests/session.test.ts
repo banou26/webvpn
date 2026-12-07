@@ -129,6 +129,27 @@ describe('the session\'s end', () => {
     expect(await outcome(session.udpBind(ANY))).toMatchObject({ closeCode: CloseCode.SESSION_LIMIT })
   })
 
+  it('keeps HELD_UPLOAD from the relay\'s bye, and rejects the requests in flight with CAPACITY', async () => {
+    const { relay, session } = await opened(Feature.DNS)
+    const waiting = outcome(session.lookup(QUERY))
+    await relay.next()
+    const bye = { code: CloseCode.HELD_UPLOAD, reason: 'the session kept more of the budget for upload than its share' }
+    relay.send({ type: 'bye', ...bye })
+    expect(await session.closed).toEqual(bye)
+    expect(await waiting).toMatchObject({ code: ErrorCode.CAPACITY, closeCode: CloseCode.HELD_UPLOAD })
+    expect(await outcome(session.udpBind(ANY))).toMatchObject({ code: ErrorCode.CAPACITY, closeCode: 6 })
+    expect((await relay.carrier.closed).code).toBe(CloseCode.HELD_UPLOAD)
+  })
+
+  it('keeps a code of the relay\'s bye that this package does not name, and rejects requests with OTHER', async () => {
+    const { relay, session } = await opened(Feature.DNS)
+    const waiting = outcome(session.lookup(QUERY))
+    await relay.next()
+    relay.send({ type: 'bye', code: 7, reason: 'a code of a later version' })
+    expect(await session.closed).toEqual({ code: 7, reason: 'a code of a later version' })
+    expect(await waiting).toMatchObject({ code: ErrorCode.OTHER, closeCode: 7 })
+  })
+
   it('reads as LOST when the carrier ended with no code and no bye came', async () => {
     const { relay, session } = await opened(Feature.DNS)
     const waiting = outcome(session.lookup(QUERY))

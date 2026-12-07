@@ -27,9 +27,13 @@ export type Duplex = { readable: ReadableStream<Uint8Array>, writable: WritableS
 /** How a session ended: a `CloseCode` and a reason for a person. */
 export type CloseInfo = { code: number, reason: string }
 
-/** The error of whatever a session's end made fail, with the session's `CloseCode` as its `closeCode`. */
+/**
+ * The error of whatever a session's end made fail, with the session's `CloseCode` as its `closeCode`: `CAPACITY` for
+ * `SESSION_LIMIT` and `HELD_UPLOAD`, which a new session may pass, `UNSUPPORTED` for `VERSION_MISMATCH`, and `OTHER`
+ * for any other code, one this package does not name too.
+ */
 export const closeError = ({ code, reason }: CloseInfo) => new WebVpnError(
-  code === CloseCode.SESSION_LIMIT ? ErrorCode.CAPACITY
+  code === CloseCode.SESSION_LIMIT || code === CloseCode.HELD_UPLOAD ? ErrorCode.CAPACITY
   : code === CloseCode.VERSION_MISMATCH ? ErrorCode.UNSUPPORTED
   : ErrorCode.OTHER,
   `the session closed: ${reason}`,

@@ -244,7 +244,15 @@ it('a hello suits only the same minor while the major is 0', () => {
 
 // every version keeps them (spec/protocol.md, What every version keeps), and an embedder compares closeCode with them
 it('the session close codes keep their numbers', () => {
-  expect(CloseCode).toEqual({ NORMAL: 0, PROTOCOL_ERROR: 1, VERSION_MISMATCH: 2, SESSION_LIMIT: 3, RESTARTING: 4, LOST: 5 })
+  expect(CloseCode).toEqual({
+    NORMAL: 0,
+    PROTOCOL_ERROR: 1,
+    VERSION_MISMATCH: 2,
+    SESSION_LIMIT: 3,
+    RESTARTING: 4,
+    LOST: 5,
+    HELD_UPLOAD: 6,
+  })
 })
 
 it('an agent is cut at 255 bytes on a character', () => {

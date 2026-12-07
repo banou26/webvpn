@@ -47,8 +47,9 @@ const CLOSES = { tcp: 'tcpClose', listener: 'tcpUnlisten', udp: 'udpClose', ip: 
 /**
  * One session with a relay, over WebTransport or the WebSocket mux, from `connect`. Every request rejects with a
  * `WebVpnError`: the relay's own refusal, `UNSUPPORTED` for a feature the relay's hello did not offer (the request
- * is then never sent), `TIMED_OUT` when the relay gave no answer in 10 seconds (12 for a connect), and `OTHER` once
- * the session is closed. Closing the session ends every socket it holds.
+ * is then never sent), `TIMED_OUT` when the relay gave no answer in 10 seconds (12 for a connect), and once the
+ * session is closed, the session's `CloseCode` as its `closeCode`, with `CAPACITY` for a session the relay closed with
+ * `HELD_UPLOAD` and `OTHER` for one closed otherwise. Closing the session ends every socket it holds.
  */
 export type Session = {
   carrier: 'webtransport' | 'websocket',
