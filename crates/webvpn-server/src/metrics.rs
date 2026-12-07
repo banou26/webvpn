@@ -441,8 +441,8 @@ impl Metrics {
             "webvpn_held_upload_bytes",
             "gauge",
             "Client upload the relay may hold unread, as it counts it toward its budget: for each WebTransport session \
-             the window reserved above its first 4 MiB, for each WebSocket session what it holds, and the UDP packets \
-             queued.",
+             the window reserved above its first 4 MiB, which falls as the session's backlog drains, for each \
+             WebSocket session what it holds, and the UDP packets queued.",
             &[("", self.held_upload_bytes())],
         );
         family(
@@ -470,8 +470,8 @@ impl Metrics {
         family(
             "webvpn_held_upload_closed_sessions_total",
             "counter",
-            "WebTransport sessions closed since start because they kept more window than their share of the budget for \
-             held upload for about 3 seconds while the relay was short of it.",
+            "WebTransport sessions closed since start with HELD_UPLOAD because they kept more window than their share \
+             of the budget for held upload for about 3 seconds while the relay was short of it.",
             &[("", get(HeldUploadCloses))],
         );
         family(
