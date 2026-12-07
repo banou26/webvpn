@@ -2159,8 +2159,8 @@ mod tests {
     // A paced upload whose client never stops holds its stream window, less what quinn has not granted back yet and
     // what is on its way, and the window follows what it holds: it keeps the window granted for a full stream, less at
     // most 8/7 of an eighth of a stream window, a pump read and a round trip of the destination's pace. An upload
-    // beside it keeps its speed: 16 MiB over a round trip of 100 ms took 0.70, 0.69 and 0.78 s, and 1.18, 0.76 and
-    // 0.66 s when the window was granted whole for such a stream (debug build on macOS, measured 2026-12-07).
+    // beside it keeps its speed: 16 MiB over a round trip of 100 ms took 0.65, 0.60 and 0.61 s, and 0.67, 0.79 and
+    // 0.67 s when the window was granted whole for such a stream (debug build on macOS, measured 2026-12-07).
     #[tokio::test]
     async fn a_paced_upload_that_keeps_sending_keeps_its_window_and_an_upload_beside_it_keeps_its_speed() {
         let served = served(local(), Config::default());
