@@ -69,6 +69,18 @@ pub struct UploadWindows {
     pub most: u64,
 }
 
+/// What a carrier's connection received from its client since it opened, as [`Transport::upload_received`] gives it.
+/// Each count only grows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadReceived {
+    /// The datagrams the connection received, of every kind.
+    pub datagrams: u64,
+    /// The bytes of those datagrams, headers and all.
+    pub bytes: u64,
+    /// The frames among them that carried stream data, QUIC's STREAM frames, however many bytes each carried.
+    pub stream_frames: u64,
+}
+
 /// The relay's side of a stream it opened for a socket.
 pub trait SendHalf: AsyncWrite + Unpin + Send + 'static {
     /// Ends the stream at once with `webvpn_proto::reset::PEER_RESET`, dropping what is unsent, for a socket whose
@@ -177,6 +189,18 @@ pub trait Transport: Send + Sync + 'static {
     /// the client was granted stays granted. The default does nothing.
     fn set_upload_window(&self, bytes: u64) {
         let _ = bytes;
+    }
+
+    /// What the connection received from the client so far, for a carrier with
+    /// [`upload_windows`](Transport::upload_windows). From it the relay takes an upper bound of the stream data the
+    /// client sent, for a client that keeps to QUIC: a datagram carries at least 26 bytes besides its frames, and a
+    /// STREAM frame at most 1472 bytes of data, the largest datagram the endpoint of
+    /// `webtransport::server_config` takes. It then lowers the session's window as what its streams hold drains, so
+    /// that the relay's reads pay the lowering back. The bound on held upload never rests on it: a report too low
+    /// lowers only this session's own window, and one too high gives back less. The default, `None`, keeps the window
+    /// the session's backlogged sockets were granted until they were no longer backlogged for about a second.
+    fn upload_received(&self) -> Option<UploadReceived> {
+        None
     }
 
     /// What the carrier holds of the client's upload that the relay has not read, in bytes, which the relay counts

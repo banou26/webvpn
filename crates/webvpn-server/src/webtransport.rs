@@ -31,7 +31,7 @@ pub use wtransport;
 use crate::policy::Policy;
 use crate::relay::{Relay, CLOSE_WAIT};
 use crate::session::{Setup, UdpCarrier};
-use crate::transport::{Ended, NoRoom, SendHalf, Transport, UploadWindows, STREAM_WAIT};
+use crate::transport::{Ended, NoRoom, SendHalf, Transport, UploadReceived, UploadWindows, STREAM_WAIT};
 
 /// The endpoint settings the relay's sessions are tuned for, with `identity` as the endpoint's certificate.
 ///
@@ -312,6 +312,15 @@ impl Transport for WtTransport {
     fn set_upload_window(&self, bytes: u64) {
         let bytes = quinn::VarInt::from_u64(bytes).unwrap_or(quinn::VarInt::MAX);
         self.connection.quic_connection().set_receive_window(bytes);
+    }
+
+    /// quinn's statistics of the connection: the UDP datagrams routed to it and their bytes, counted before decryption
+    /// (quinn-proto 0.11.19, connection/mod.rs:1138-1139), and the STREAM frames it decoded, as a count of frames
+    /// (connection/stats.rs:57). quinn counts no stream bytes it received that it would give.
+    fn upload_received(&self) -> Option<UploadReceived> {
+        let stats = self.connection.quic_connection().stats();
+        let (datagrams, bytes, stream_frames) = (stats.udp_rx.datagrams, stats.udp_rx.bytes, stats.frame_rx.stream);
+        Some(UploadReceived { datagrams, bytes, stream_frames })
     }
 
     /// Reads the QUIC connection's close. A close with no error, as a browser's close of its session, is
@@ -1260,6 +1269,34 @@ mod tests {
         let (_, download) = within(raw.connection.accept_bi()).await.unwrap();
         fill(&mut send).await;
         (transport, raw, (send, recv), download)
+    }
+
+    // The relay bounds what a client sent with quinn's statistics of the connection, for a client that keeps to QUIC:
+    // past 26 bytes a datagram, what the datagrams carried, and at most 1472 bytes of stream data a STREAM frame. A
+    // quinn whose counts meant something else would break that bound, so this pins it on a client that sends 1 MiB.
+    #[tokio::test]
+    async fn the_carrier_reports_what_its_connection_received_and_each_count_only_grows() {
+        const SENT: u64 = 1 << 20;
+        let (transport, raw) = connected(quinn::TransportConfig::default()).await;
+        let (_send, mut recv) = within(transport.open_bi()).await.unwrap();
+        let (mut upload, _download) = raw.accept().await;
+        let before = transport.upload_received().unwrap();
+        let (sent, mut read) = (vec![1; SENT as usize], vec![0; SENT as usize]);
+        let (wrote, took) = within(async { tokio::join!(upload.write_all(&sent), recv.read_exact(&mut read)) }).await;
+        wrote.unwrap();
+        took.unwrap();
+        let after = transport.upload_received().unwrap();
+        let (datagrams, bytes) = (after.datagrams - before.datagrams, after.bytes - before.bytes);
+        let frames = after.stream_frames - before.stream_frames;
+        assert!(bytes - 26 * datagrams >= SENT, "{datagrams} datagrams of {bytes} bytes carried {SENT}");
+        assert!(1472 * frames >= SENT, "{frames} STREAM frames carried {SENT} bytes");
+        assert!(bytes - 26 * datagrams <= SENT + SENT / 16, "{datagrams} datagrams of {bytes} bytes for {SENT}");
+
+        within(upload.write_all(b"more")).await.unwrap();
+        within(recv.read_exact(&mut read[..4])).await.unwrap();
+        let later = transport.upload_received().unwrap();
+        assert!(later.datagrams > after.datagrams && later.bytes > after.bytes);
+        assert!(later.stream_frames > after.stream_frames);
     }
 
     #[tokio::test]
