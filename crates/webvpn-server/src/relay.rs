@@ -89,7 +89,10 @@ pub struct Config {
     /// such socket, and 60 MiB for 13 or more. Each raise takes from the budget what it adds above 4 MiB, and a session
     /// waits for room while the window its backlogged sockets need does not fit in what is left. The relay cannot take
     /// back a window it granted, but it lowers the window as what the sockets hold drains, and its reads of what they
-    /// held pay the lowering back: a session's count falls as its backlog drains.
+    /// held pay the lowering back: a session's count falls as its backlog drains. Data that reaches the relay behind a
+    /// lost packet and waits more than about 3 seconds for it, as on a long path that loses the packet's retransmission
+    /// too, is taken as read: until the session's sockets are all read empty again, its window then stays lower by up
+    /// to that much, never under 4 MiB, and beside a backlog its other uploads have that much less room.
     ///
     /// What can stay counted once a backlog drained, until the client uploads that much again or the session ends:
     /// - for k sockets that held a full stream window each and whose client stopped at once, (k + 1) x 4/7 MiB, and

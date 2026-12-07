@@ -31,12 +31,18 @@ pub(crate) const PERIOD: Duration = Duration::from_millis(300);
 pub(crate) const LOWER_AFTER: u32 = 4;
 
 /// The looks in a row the bound of what a session's streams hold may stay above what its readers that do not wait can
-/// hold, a stream window each, before that much of it is dropped. A reader that waits for data has nothing it could
-/// read, so what is above is what the bound counted too much, which never drains, or data a reader will read soon:
-/// data that came out of order behind a lost packet, or that a reader woken for it has not taken yet. Four looks, 0.9
-/// to 1.2 s, keep the second in the bound for as long as a lost packet takes to come again over round trips up to
-/// about 400 ms, and drop the first.
-pub(crate) const SHED_AFTER: usize = 4;
+/// hold, a stream window each, before that much of it is dropped: as many as [`OVER_PERIODS`], 2.7 to 3 s. A reader
+/// that waits for data has nothing it could read, so what is above is what the bound counted too much, which never
+/// drains, or data a reader will read soon: data that came out of order behind a lost packet, or that a reader woken
+/// for it has not taken yet. The second stays in the bound while the lost packet comes again within that time, which
+/// takes about two round trips when its retransmission is lost too, and the first is dropped.
+///
+/// Data that waits behind a lost packet for longer is dropped from the bound, and counts as read twice once its reader
+/// takes it. The bound then stays under what the streams hold by that much, the largest such amount and not their
+/// sum, until the session's readers have read everything: the window follows it down, never under one stream window,
+/// and beside a backlog the session's other uploads have that much less room than a stream window. The bound on held
+/// upload does not change.
+pub(crate) const SHED_AFTER: usize = OVER_PERIODS as usize;
 
 /// The least a datagram of a client carries besides its frames, in bytes: a short header's first byte, the relay's
 /// connection id of 8 bytes (quinn-proto 0.11.19, cid_generator.rs:168), a packet number of one byte or more, and the
@@ -1016,6 +1022,37 @@ mod tests {
             assert!(at_once(|| read.load(Ordering::Relaxed) == sent).await, "the reader read what was sent");
             tokio::time::sleep(PERIOD).await;
             assert_eq!(window(), wanted(1), "round {round}, once the reader took it");
+        }
+    }
+
+    // Data that waits behind a lost packet for longer, as when the packet's retransmission is lost too on a long path,
+    // stays in the bound for SHED_AFTER looks: here 3 MiB waits 6 periods beside a full stream whose destination
+    // stopped reading, and once its reader takes it the window is still what the backlog needs. Dropped from the bound
+    // after 4 looks, the 3 MiB would count as read twice, and the window would stay 3.4 MiB lower for as long as the
+    // stuck stream holds its backlog, leaving the other uploads 1 MiB beside it.
+    #[tokio::test(start_paused = true)]
+    async fn data_that_waits_6_periods_behind_a_lost_packet_never_lowers_the_window_beside_a_stuck_stream() {
+        let session = reporting_session(Config::default());
+        let window = || session.transport.0.load(Ordering::Relaxed);
+        let (mut stuck_client, stuck) = tokio::io::duplex(4 * MIB as usize);
+        let _stuck = session.uploads.watch(stuck);
+        session.transport.received(4 * MIB);
+        stuck_client.write_all(&vec![1; 4 * MIB as usize]).await.unwrap();
+        let (mut send, _reading) = reading(&session);
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        // half a period off the looks, so that each sleep of a period takes one look
+        tokio::time::sleep(3 * PERIOD + PERIOD / 2).await;
+        assert_eq!(window(), wanted(1));
+
+        session.transport.received(3 * MIB);
+        for period in 0..6 {
+            tokio::time::sleep(PERIOD).await;
+            assert_eq!(window(), wanted(1), "period {period}, while the reader waits");
+        }
+        send.all(3 * MIB).await;
+        for period in 0..2 * SHED_AFTER {
+            tokio::time::sleep(PERIOD).await;
+            assert_eq!(window(), wanted(1), "period {period}, once the reader took it");
         }
     }
 
