@@ -70,8 +70,20 @@ pub struct UploadWindows {
 }
 
 /// What a carrier's connection received from its client since it opened, as [`Transport::upload_received`] gives it.
-/// Each count only grows.
+/// Each count only grows. A later release may count more, so a carrier makes it with [`new`](Self::new):
+///
+/// ```
+/// let received = webvpn_server::UploadReceived::new(3, 4278, 3);
+/// assert_eq!((received.datagrams, received.bytes, received.stream_frames), (3, 4278, 3));
+/// ```
+///
+/// A struct literal does not compile outside this crate:
+///
+/// ```compile_fail,E0639
+/// let received = webvpn_server::UploadReceived { datagrams: 3, bytes: 4278, stream_frames: 3 };
+/// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UploadReceived {
     /// The datagrams the connection received, of every kind.
     pub datagrams: u64,
@@ -79,6 +91,13 @@ pub struct UploadReceived {
     pub bytes: u64,
     /// The frames among them that carried stream data, QUIC's STREAM frames, however many bytes each carried.
     pub stream_frames: u64,
+}
+
+impl UploadReceived {
+    /// The counts a carrier read off its connection, in the order of the fields.
+    pub fn new(datagrams: u64, bytes: u64, stream_frames: u64) -> Self {
+        Self { datagrams, bytes, stream_frames }
+    }
 }
 
 /// The relay's side of a stream it opened for a socket.
