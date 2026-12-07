@@ -7,11 +7,16 @@ import { webSocketCarrier } from './websocket.js'
 import { webTransportCarrier } from './webtransport.js'
 
 const WEBTRANSPORT_TIMEOUT_MS = 4000
-// the option is an unsigned short, and a browser that reads it throws a TypeError past that
+// the options are unsigned shorts, and a browser that reads them throws a TypeError past that
 const MAX_STREAMS = 65535
+// what a browser grants when it is not asked, which a smaller value would only lower
+const MIN_UNI_STREAMS = 100
 
-// TypeScript's DOM types do not name this option yet
-type WebTransportInit = WebTransportOptions & { anticipatedConcurrentIncomingBidirectionalStreams?: number }
+// TypeScript's DOM types do not name these options yet
+type WebTransportInit = WebTransportOptions & {
+  anticipatedConcurrentIncomingBidirectionalStreams?: number,
+  anticipatedConcurrentIncomingUnidirectionalStreams?: number,
+}
 
 /** Where and how `connect` reaches a relay. */
 export type ConnectOptions = {
@@ -31,12 +36,14 @@ export type ConnectOptions = {
   webTransportTimeoutMs?: number,
   /**
    * The most sockets the page expects this session to hold at once. Over WebTransport, `connect` asks the browser to
-   * let the relay open that many streams at once and one more for the control stream, 65535 at most, with
-   * `anticipatedConcurrentIncomingBidirectionalStreams`. Unset, a browser lets a session hold 99 sockets. Chrome from
-   * 158 and Firefox from 161 honour it, and older browsers ignore it:
-   * `'anticipatedConcurrentIncomingBidirectionalStreams' in WebTransport.prototype` is true where it is honoured.
-   * Nothing tells the page how many streams it was granted, and it raises no flow-control window. The WebSocket has
-   * no such limit and ignores it.
+   * let the relay open that many streams at once and one more for the control stream, 65535 at most. It sets both
+   * `anticipatedConcurrentIncomingBidirectionalStreams` and `anticipatedConcurrentIncomingUnidirectionalStreams` to
+   * that number, the second to 100 at least, so that a browser that knows them grants the relay its streams. Unset,
+   * `connect` sets neither, and a browser lets a session hold 99 sockets. A browser that does not know the options
+   * ignores them. `'anticipatedConcurrentIncomingBidirectionalStreams' in WebTransport.prototype` tells that a browser
+   * knows the option, not how many streams it grants, and nothing tells the page how many it granted: a page that
+   * needs many sockets on one session tries it in each browser it supports. It raises no flow-control window. The
+   * WebSocket has no such limit and ignores it.
    */
   sockets?: number,
   /** Presented right after the hello. `connect` rejects, with the session closed, when the relay refuses it. */
@@ -68,7 +75,10 @@ export const connect = async (options: ConnectOptions): Promise<Session> => {
       const { serverCertificateHashes, webTransportTimeoutMs = WEBTRANSPORT_TIMEOUT_MS } = options
       const init: WebTransportInit = { congestionControl: 'throughput', serverCertificateHashes }
       if (sockets !== undefined) {
-        init.anticipatedConcurrentIncomingBidirectionalStreams = Math.min(sockets + 1, MAX_STREAMS)
+        // both values, so that a browser that knows them grants the relay its streams
+        const streams = Math.min(sockets + 1, MAX_STREAMS)
+        init.anticipatedConcurrentIncomingBidirectionalStreams = streams
+        init.anticipatedConcurrentIncomingUnidirectionalStreams = Math.max(streams, MIN_UNI_STREAMS)
       }
       const webTransport = new WebTransport(url, init)
       session = await openSession(await webTransportCarrier(webTransport, webTransportTimeoutMs), { agent })

@@ -5,6 +5,7 @@ import { CONTROL_STREAM, encodeRelayPacket, hello, MuxKind } from '../src/protoc
 import { FakeSocket } from './relay'
 
 const OPTION = 'anticipatedConcurrentIncomingBidirectionalStreams'
+const UNI_OPTION = 'anticipatedConcurrentIncomingUnidirectionalStreams'
 
 const outcome = <T>(promise: Promise<T>) => promise.then((value) => value, (error: unknown) => error)
 
@@ -18,24 +19,38 @@ const made = (name: 'WebTransport' | 'WebSocket') => {
   return calls
 }
 
-const asked = (calls: unknown[][]) => calls.map(([, init]) => (init as Record<string, unknown>)[OPTION])
+/** The two stream counts each `new WebTransport()` was given. */
+const asked = (calls: unknown[][]) => calls.map(([, init]) => {
+  const options = init as Record<string, unknown>
+  return [options[OPTION], options[UNI_OPTION]]
+})
 
 afterEach(() => {
   vi.unstubAllGlobals()
 })
 
 describe('connect with sockets', () => {
-  it('asks WebTransport for one stream more than `sockets`, for the control stream', async () => {
+  it('asks WebTransport for one stream more than `sockets`, for the control stream, with both options', async () => {
     const webTransports = made('WebTransport')
     await outcome(connect({ url: 'https://relay.test', transport: 'webtransport', sockets: 500 }))
-    expect(webTransports).toEqual([['https://relay.test', { congestionControl: 'throughput', [OPTION]: 501 }]])
+    const init = { congestionControl: 'throughput', [OPTION]: 501, [UNI_OPTION]: 501 }
+    expect(webTransports).toEqual([['https://relay.test', init]])
   })
 
-  it('gives WebTransport no such option when `sockets` is unset', async () => {
+  it('gives WebTransport neither option when `sockets` is unset', async () => {
     const webTransports = made('WebTransport')
     await outcome(connect({ url: 'https://relay.test', transport: 'webtransport' }))
     expect(webTransports).toHaveLength(1)
     expect(OPTION in (webTransports[0]![1] as object)).toBe(false)
+    expect(UNI_OPTION in (webTransports[0]![1] as object)).toBe(false)
+  })
+
+  it('asks for as many unidirectional streams as bidirectional ones, and for 100 at least', async () => {
+    const webTransports = made('WebTransport')
+    for (const sockets of [1, 98, 499, 70_000]) {
+      await outcome(connect({ url: 'https://relay.test', transport: 'webtransport', sockets }))
+    }
+    expect(asked(webTransports)).toEqual([[2, 100], [99, 100], [500, 500], [65535, 65535]])
   })
 
   it('asks for 65535 streams at most', async () => {
@@ -43,7 +58,7 @@ describe('connect with sockets', () => {
     for (const sockets of [65533, 65534, 65535, 1_000_000]) {
       await outcome(connect({ url: 'https://relay.test', transport: 'webtransport', sockets }))
     }
-    expect(asked(webTransports)).toEqual([65534, 65535, 65535, 65535])
+    expect(asked(webTransports)).toEqual([[65534, 65534], [65535, 65535], [65535, 65535], [65535, 65535]])
   })
 
   it('rejects with RangeError a value that is not a whole number of at least 1, making no carrier', async () => {
