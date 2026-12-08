@@ -277,20 +277,30 @@ async fn run<T: Transport, S: Session>(
             }
             // an empty packet still takes a place, so the queue's bytes bound its packets too
             let charge = packet.len().max(1) as u32;
-            match budget.clone().try_acquire_many_owned(charge) {
+            let should_yield = match budget.clone().try_acquire_many_owned(charge) {
                 Ok(reservation) => {
-                    let count = queued_packets.fetch_add(1, Ordering::Release) + 1;
-                    let _ = queue.send((packet, reservation));
-                    if queue_needs_flush(count, budget.available_permits()) {
-                        flush.notify_waiters();
+                    if queue.send((packet, reservation)).is_ok() {
+                        let count = queued_packets.fetch_add(1, Ordering::AcqRel) + 1;
+                        let needs_flush = queue_needs_flush(count, budget.available_permits());
+                        if needs_flush {
+                            flush.notify_waiters();
+                        }
+                        count == 1 || needs_flush
+                    } else {
+                        false
                     }
                 }
-                Err(_) => metrics.count(Counter::IpDroppedQueueFull),
+                Err(_) => {
+                    metrics.count(Counter::IpDroppedQueueFull);
+                    true
+                }
+            };
+            // Yield only when the writer may be parked on packet 1, when a burst hit the flush threshold, or on a
+            // drop so quiet single-packet latency and burst fairness hold without yielding on every packet inside a
+            // busy pause.
+            if should_yield {
+                tokio::task::yield_now().await;
             }
-            // The writer runs in this task too: without a turn here it would see none of a burst the forwarder already
-            // holds until up to a scheduler budget of it (128 packets) had come through, so the queue would drop a fast
-            // client's packets as if it were slow.
-            tokio::task::yield_now().await;
         }
     });
 
@@ -434,7 +444,7 @@ async fn write_downloads<W: SendHalf, S: Session>(
             tokio::task::coop::consume_budget().await;
             match queued.try_recv() {
                 Ok(item) => {
-                    queued_packets.fetch_sub(1, Ordering::Relaxed);
+                    queued_packets.fetch_sub(1, Ordering::AcqRel);
                     Some(item)
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
@@ -448,7 +458,7 @@ async fn write_downloads<W: SendHalf, S: Session>(
         };
         if next.is_none() {
             let Some(item) = queued.recv().await else { return };
-            queued_packets.fetch_sub(1, Ordering::Relaxed);
+            queued_packets.fetch_sub(1, Ordering::AcqRel);
             next = Some(item);
         }
         let (mut taken, mut emptied, mut closed) = (0, false, false);
@@ -479,7 +489,7 @@ async fn write_downloads<W: SendHalf, S: Session>(
             tokio::task::coop::consume_budget().await;
             match queued.try_recv() {
                 Ok(item) => {
-                    queued_packets.fetch_sub(1, Ordering::Relaxed);
+                    queued_packets.fetch_sub(1, Ordering::AcqRel);
                     next = Some(item);
                 }
                 Err(mpsc::error::TryRecvError::Empty) => emptied = true,
@@ -490,10 +500,11 @@ async fn write_downloads<W: SendHalf, S: Session>(
             return;
         }
         let is_busy = busy.read(taken, Instant::now());
-        if !is_busy && emptied {
+        let queue_empty = emptied || queued_packets.load(Ordering::Acquire) == 0;
+        if !is_busy && queue_empty {
             batch.free();
         }
-        if is_busy && emptied {
+        if is_busy && queue_empty {
             let wake = flush.notified();
             tokio::pin!(wake);
             wake.as_mut().enable();
