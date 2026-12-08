@@ -3,6 +3,7 @@
 //! [`Relay`] runs sessions under a policy: a carrier hands it each client's session. A relay given a [`Forwarder`]
 //! also carries IP tunnels.
 
+mod batch;
 mod dns;
 #[cfg(test)]
 mod e2e;

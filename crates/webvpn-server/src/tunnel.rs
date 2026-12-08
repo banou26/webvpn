@@ -1,19 +1,24 @@
 //! An IP tunnel: the end a forwarder gave a client, and the pumps between it and the tunnel's stream.
 
 use std::collections::VecDeque;
+use std::future::{poll_fn, Future};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use anyhow::{bail, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Instant};
 use webvpn_proto::{ip, ClientPacket, ErrorCode, RelayPacket};
 
+use crate::batch::{Busy, BATCH_BYTES, BATCH_PACKETS, BUSY_PAUSE};
 use crate::flow::{Flows, MAX_FLOWS};
 use crate::held::Watched;
-use crate::metrics::Counter;
+use crate::metrics::{Counter, Metrics};
 use crate::packet;
 use crate::policy::{Direction, Proto, Refusal, Session};
 use crate::relay::Shared;
@@ -122,6 +127,7 @@ pub struct TunnelEnd {
 /// is, so that what flows through the tunnel learns of a slow client from loss within a few dozen milliseconds:
 /// about 44 packets of 1500 bytes, 50 ms at 10 Mbit/s.
 const QUEUE_BYTES: usize = 64 * 1024;
+const FRAME_HEAD_BYTES: usize = 2;
 
 /// The packets a forwarder's channel for one tunnel holds, as [`TunnelEnd::packets`] asks. Bursts reach it faster
 /// than the tunnel's task takes them, one a turn: the browser hands the page the tunnel's stream up to 256 KiB at a
@@ -241,7 +247,9 @@ async fn run<T: Transport, S: Session>(
     let (metrics, shed) = (&session.relay.metrics, recv.shed());
     let (ipv4, ipv6) = (end.ipv4, end.ipv6);
     let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
-    let (queue, mut queued) = mpsc::unbounded_channel();
+    let (queue, queued) = mpsc::unbounded_channel();
+    let queued_packets = AtomicUsize::new(0);
+    let flush = Notify::new();
     let flows = Mutex::new(Flows::new(MAX_FLOWS, end.first_port, end.ports));
     // A tunnel with public ports sends TCP and UDP from no other tunnel's, of this relay or another on the host: the
     // forwarder's network keeps a free source port toward a peer, so the peer's packets to that port would reach this
@@ -270,7 +278,13 @@ async fn run<T: Transport, S: Session>(
             // an empty packet still takes a place, so the queue's bytes bound its packets too
             let charge = packet.len().max(1) as u32;
             match budget.clone().try_acquire_many_owned(charge) {
-                Ok(reservation) => drop(queue.send((packet, reservation))),
+                Ok(reservation) => {
+                    let count = queued_packets.fetch_add(1, Ordering::Release) + 1;
+                    let _ = queue.send((packet, reservation));
+                    if queue_needs_flush(count, budget.available_permits()) {
+                        flush.notify_waiters();
+                    }
+                }
                 Err(_) => metrics.count(Counter::IpDroppedQueueFull),
             }
             // The writer runs in this task too: without a turn here it would see none of a burst the forwarder already
@@ -280,23 +294,15 @@ async fn run<T: Transport, S: Session>(
         }
     });
 
-    let to_client = &mut send;
-    let mut writer = Box::pin(async move {
-        let mut frame = Vec::new();
-        while let Some((packet, _reservation)) = queued.recv().await {
-            // Counted and metered as it leaves the queue, so a packet the full queue drops is neither. While a policy
-            // that paces waits here, the packet keeps its place in the queue, so the queue fills and drops the newest,
-            // and the forwarder's channel stays empty.
-            metrics.add(Counter::BytesDown, packet.len() as u64);
-            session.policy.relayed(Direction::Down, packet.len()).await;
-            frame.clear();
-            ip::encode(&packet, &mut frame);
-            if to_client.write_all(&frame).await.is_err() {
-                return;
-            }
-            metrics.count(Counter::IpPacketsDown);
-        }
-    });
+    let mut writer = Box::pin(write_downloads(
+        &mut send,
+        &*session.policy,
+        metrics,
+        &budget,
+        &queued_packets,
+        &flush,
+        queued,
+    ));
 
     let mut from_client = Box::pin(async {
         let mut rate = session.relay.config.max_tunnel_packets_per_second.map(PacketRate::new);
@@ -405,6 +411,167 @@ async fn run<T: Transport, S: Session>(
     session.answer_left(&mut requests).await;
 }
 
+/// Wakes a busy tunnel's pause before the short queue fills and drops a burst.
+fn queue_needs_flush(queued_packets: usize, available_permits: usize) -> bool {
+    queued_packets >= BATCH_PACKETS || available_permits <= QUEUE_BYTES / 2
+}
+
+async fn write_downloads<W: SendHalf, S: Session>(
+    to_client: &mut W,
+    policy: &S,
+    metrics: &Metrics,
+    budget: &Arc<Semaphore>,
+    queued_packets: &AtomicUsize,
+    flush: &Notify,
+    mut queued: mpsc::UnboundedReceiver<(Vec<u8>, OwnedSemaphorePermit)>,
+) {
+    let mut batch = Batch::default();
+    let mut busy = Busy::new(Instant::now());
+    loop {
+        // Release retained batch capacity before parking idle: busy tunnels that went quiet and tunnels that stopped
+        // on BATCH_PACKETS probe once without waiting and free on Empty.
+        let mut next = if batch.has_capacity() {
+            tokio::task::coop::consume_budget().await;
+            match queued.try_recv() {
+                Ok(item) => {
+                    queued_packets.fetch_sub(1, Ordering::Relaxed);
+                    Some(item)
+                }
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    batch.free();
+                    None
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => return,
+            }
+        } else {
+            None
+        };
+        if next.is_none() {
+            let Some(item) = queued.recv().await else { return };
+            queued_packets.fetch_sub(1, Ordering::Relaxed);
+            next = Some(item);
+        }
+        let (mut taken, mut emptied, mut closed) = (0, false, false);
+        while let Some((packet, reservation)) = next.take() {
+            taken += 1;
+            if !batch.fits(packet.len()) && !batch.write(to_client, metrics).await {
+                return;
+            }
+            // Counted and metered as it leaves the queue, so a packet the full queue drops is neither. While a
+            // policy that paces waits here, any earlier frames flush first and this packet keeps its place in the
+            // queue, so the queue fills and drops the newest, and the forwarder's channel stays empty.
+            metrics.add(Counter::BytesDown, packet.len() as u64);
+            if batch.is_empty() {
+                policy.relayed(Direction::Down, packet.len()).await;
+            } else {
+                let mut paced = pin!(policy.relayed(Direction::Down, packet.len()));
+                if poll_fn(|cx| Poll::Ready(paced.as_mut().poll(cx).is_pending())).await {
+                    if !batch.write(to_client, metrics).await {
+                        return;
+                    }
+                    paced.await;
+                }
+            }
+            batch.add(&packet, reservation);
+            if taken == BATCH_PACKETS {
+                break;
+            }
+            tokio::task::coop::consume_budget().await;
+            match queued.try_recv() {
+                Ok(item) => {
+                    queued_packets.fetch_sub(1, Ordering::Relaxed);
+                    next = Some(item);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => emptied = true,
+                Err(mpsc::error::TryRecvError::Disconnected) => closed = true,
+            }
+        }
+        if !batch.write(to_client, metrics).await || closed {
+            return;
+        }
+        let is_busy = busy.read(taken, Instant::now());
+        if !is_busy && emptied {
+            batch.free();
+        }
+        if is_busy && emptied {
+            let wake = flush.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            if !queue_needs_flush(queued_packets.load(Ordering::Acquire), budget.available_permits()) {
+                tokio::select! {
+                    biased;
+                    () = wake => {}
+                    () = tokio::time::sleep(BUSY_PAUSE) => {}
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    frames: Vec<u8>,
+    reservations: Vec<OwnedSemaphorePermit>,
+    packets: u64,
+}
+
+impl Batch {
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.frames.capacity() > 0 || self.reservations.capacity() > 0
+    }
+
+    fn fits(&self, packet_len: usize) -> bool {
+        self.frames.is_empty()
+            || (self.packets < BATCH_PACKETS as u64 && self.frames.len() + FRAME_HEAD_BYTES + packet_len <= BATCH_BYTES)
+    }
+
+    fn add(&mut self, packet: &[u8], reservation: OwnedSemaphorePermit) {
+        if !self.frames.is_empty() {
+            if self.frames.capacity() < BATCH_BYTES {
+                self.frames.reserve_exact(BATCH_BYTES - self.frames.len());
+            }
+            if self.reservations.capacity() < BATCH_PACKETS {
+                self.reservations.reserve_exact(BATCH_PACKETS - self.reservations.len());
+            }
+        }
+        ip::encode(packet, &mut self.frames);
+        self.reservations.push(reservation);
+        self.packets += 1;
+    }
+
+    async fn write<W: SendHalf>(&mut self, stream: &mut W, metrics: &Metrics) -> bool {
+        if self.frames.is_empty() {
+            return true;
+        }
+        // Packets are out of the queue and metered once handed to the stream, so freeing reservations before
+        // `write_all` avoids shrinking `QUEUE_BYTES` while the stream drains.
+        self.reservations.clear();
+        let written = stream.write_all(&self.frames).await;
+        if written.is_ok() {
+            metrics.add(Counter::IpPacketsDown, self.packets);
+        }
+        if self.frames.capacity() > BATCH_BYTES {
+            self.frames = Vec::new();
+        } else {
+            self.frames.clear();
+        }
+        if self.reservations.capacity() > BATCH_PACKETS {
+            self.reservations = Vec::new();
+        }
+        self.packets = 0;
+        written.is_ok()
+    }
+
+    fn free(&mut self) {
+        self.frames = Vec::new();
+        self.reservations = Vec::new();
+    }
+}
+
 /// A ceiling on the packets one tunnel takes from its client, as a bucket of a second's worth that refills as time
 /// passes. A packet costs the relay a check and a send whatever its size, so a stream of tiny ones, cheap in bytes,
 /// is bounded here.
@@ -474,6 +641,8 @@ mod tests {
         down: Arc<AtomicUsize>,
         /// When set, how long it holds each packet toward the client before letting it move, as a policy that paces.
         pace_down: Arc<Mutex<Option<Duration>>>,
+        /// When set, each downward `relayed` call blocks on this semaphore instead of a sleep.
+        pace_down_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
         /// The same for each packet from the client.
         pace_up: Arc<Mutex<Option<Duration>>>,
         /// When set, it keeps no tunnel once the session gave its identity up.
@@ -537,8 +706,15 @@ mod tests {
             metered.fetch_add(bytes, Ordering::SeqCst);
             let pace = if direction == Direction::Up { &self.pace_up } else { &self.pace_down };
             let pace = *pace.lock().unwrap();
+            let gate = if direction == Direction::Down {
+                self.pace_down_gate.lock().unwrap().clone()
+            } else {
+                None
+            };
             async move {
-                if let Some(pace) = pace {
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                } else if let Some(pace) = pace {
                     tokio::time::sleep(pace).await;
                 }
             }
@@ -1730,5 +1906,255 @@ mod tests {
         assert!(harness.forwarder.deliver(0, own.clone()));
         assert_eq!(second.next().await, own);
         assert_eq!(harness.count(Counter::IpDroppedUnasked), 1);
+    }
+
+    struct CountingSend {
+        inner: DuplexStream,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl tokio::io::AsyncWrite for CountingSend {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl SendHalf for CountingSend {}
+
+    #[tokio::test]
+    async fn download_batch_bounds_memory_counts_on_success_only_and_frees_idle() {
+        let sem = Arc::new(Semaphore::new(QUEUE_BYTES));
+        let mut batch = Batch::default();
+        assert!(!batch.has_capacity());
+
+        let pkt = vec![0x41u8; 1000];
+        while batch.fits(pkt.len()) {
+            let permit = sem.clone().try_acquire_many_owned(pkt.len() as u32).unwrap();
+            batch.add(&pkt, permit);
+            assert!(batch.has_capacity());
+            assert!(batch.frames.len() <= BATCH_BYTES);
+            assert!(batch.frames.capacity() <= BATCH_BYTES);
+            assert!(batch.reservations.capacity() <= BATCH_PACKETS);
+        }
+        assert_eq!(batch.packets, BATCH_PACKETS as u64);
+        assert!(sem.available_permits() < QUEUE_BYTES);
+
+        // Failed write: permits return, `IpPacketsDown` stays 0, and subsequent retry on an open stream starts clean.
+        let (mut closed_send, closed_recv) = tokio::io::duplex(64);
+        drop(closed_recv);
+        let metrics = Metrics::default();
+        assert!(!batch.write(&mut closed_send, &metrics).await);
+        assert_eq!(metrics.get(Counter::IpPacketsDown), 0);
+        assert_eq!(sem.available_permits(), QUEUE_BYTES);
+        assert!(batch.has_capacity());
+
+        // Busy-to-idle release frees both allocations; jumbo packet capacity drops on write.
+        batch.free();
+        assert!(!batch.has_capacity());
+        let (mut open_send, mut open_recv) = tokio::io::duplex(256 * 1024);
+        let read = tokio::spawn(async move {
+            let mut n = 0usize;
+            let mut buf = [0u8; 4096];
+            while let Ok(k) = open_recv.read(&mut buf).await {
+                if k == 0 {
+                    break;
+                }
+                n += k;
+            }
+            n
+        });
+        let jumbo = vec![0x55u8; 65_535];
+        assert!(batch.fits(jumbo.len()));
+        batch.add(&jumbo, sem.clone().try_acquire_many_owned(jumbo.len() as u32).unwrap());
+        assert!(batch.frames.capacity() > BATCH_BYTES);
+        assert!(batch.write(&mut open_send, &metrics).await);
+        assert_eq!(metrics.get(Counter::IpPacketsDown), 1);
+        assert_eq!(batch.frames.capacity(), 0);
+        assert!(batch.reservations.capacity() <= BATCH_PACKETS);
+        batch.free();
+        assert!(!batch.has_capacity());
+        drop(open_send);
+        assert_eq!(read.await.unwrap(), FRAME_HEAD_BYTES + jumbo.len());
+    }
+
+    #[tokio::test]
+    async fn download_writer_coalesces_queued_packets_in_order_and_reduces_writes() {
+        let (send, mut recv) = tokio::io::duplex(256 * 1024);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let mut counting = CountingSend { inner: send, writes: writes.clone() };
+        let policy = Metered::default();
+        let metrics = Metrics::default();
+        let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
+        let queued_packets = AtomicUsize::new(0);
+        let flush = Notify::new();
+        let (queue, rx) = mpsc::unbounded_channel();
+
+        const COUNT: usize = 100;
+        let expected: Vec<Vec<u8>> = (0..COUNT)
+            .map(|i| {
+                let mut p = vec![(i & 0xff) as u8; 100];
+                p[..2].copy_from_slice(&(i as u16).to_be_bytes());
+                p
+            })
+            .collect();
+        for pkt in &expected {
+            let permit = budget.clone().try_acquire_many_owned(pkt.len() as u32).unwrap();
+            queued_packets.fetch_add(1, Ordering::Relaxed);
+            queue.send((pkt.clone(), permit)).unwrap();
+        }
+        drop(queue);
+
+        write_downloads(&mut counting, &policy, &metrics, &budget, &queued_packets, &flush, rx).await;
+        drop(counting);
+        for want in &expected {
+            assert_eq!(read_frame(&mut recv).await.as_ref(), Some(want));
+        }
+        assert!(read_frame(&mut recv).await.is_none());
+        assert!(writes.load(Ordering::Relaxed) <= 4, "writes={}", writes.load(Ordering::Relaxed));
+        assert_eq!(metrics.get(Counter::IpPacketsDown), COUNT as u64);
+        assert_eq!(metrics.get(Counter::BytesDown), (COUNT * 100) as u64);
+    }
+
+    #[tokio::test]
+    async fn download_pacing_flushes_pending_batch_first_while_holding_paced_packet_in_queue() {
+        let gate = Arc::new(Semaphore::new(0));
+        let mut harness = tunnelling(1).await;
+        let mut tunnel = harness.open(1, 0).await;
+        tunnel.send(&udp_from(0)).await;
+        harness.forwarder.sent(1).await;
+
+        *harness.policy.pace_down_gate.lock().unwrap() = Some(gate.clone());
+        // Hold packet 0 on `gate` while queuing 1 and 2, then release two permits (`0` and `1`):
+        // packet 0 and 1 join one batch, packet 2 is pending in `poll_fn`, so `[0, 1]` must flush
+        // immediately while packet 2 stays held in its queue slot.
+        assert!(harness.forwarder.deliver(0, toward_client(0, 0, 1400)));
+        eventually(|| harness.policy.metered()[1] == 1400).await;
+        assert!(harness.forwarder.deliver(0, toward_client(0, 1, 1400)));
+        assert!(harness.forwarder.deliver(0, toward_client(0, 2, 1400)));
+        eventually(|| harness.forwarder.waiting(0) == 0).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        gate.add_permits(2);
+        let p0 = tunnel.next().await;
+        let p1 = tunnel.next().await;
+        assert_eq!(u16::from_be_bytes([p0[28], p0[29]]), 0);
+        assert_eq!(u16::from_be_bytes([p1[28], p1[29]]), 1);
+        eventually(|| harness.count(Counter::IpPacketsDown) == 2).await;
+
+        const MORE: u16 = 150;
+        for index in 3..(MORE + 3) {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, 1400)));
+        }
+        eventually(|| harness.forwarder.waiting(0) == 0).await;
+        // Packet 2 holds one `1400` slot across `gate.acquire()`, leaving `QUEUE_BYTES / 1400 - 1` slots for `MORE`.
+        let fitted = (QUEUE_BYTES / 1400) as u64;
+        assert_eq!(harness.count(Counter::IpDroppedQueueFull), u64::from(MORE) - (fitted - 1));
+        assert_eq!(harness.count(Counter::IpPacketsDown), 2);
+        assert_eq!(harness.policy.metered()[1] as u64, 3 * 1400);
+
+        gate.add_permits(MORE as usize);
+        let mut got = vec![0u16, 1u16];
+        for _ in 0..fitted {
+            let p = tunnel.next().await;
+            got.push(u16::from_be_bytes([p[28], p[29]]));
+        }
+        assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
+        eventually(|| harness.count(Counter::IpPacketsDown) == fitted + 2).await;
+    }
+
+    #[tokio::test]
+    async fn busy_download_wakes_early_for_bursts_with_zero_queue_drops() {
+        let mut harness = tunnelling(1).await;
+        let mut tunnel = harness.open(1, 0).await;
+        tunnel.send(&udp_from(0)).await;
+        harness.forwarder.sent(1).await;
+
+        const COUNT: usize = 200;
+        for index in 0..COUNT {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index as u16, 400)));
+        }
+        for expected in 0..COUNT as u16 {
+            let packet = tunnel.next().await;
+            let seq = u16::from_be_bytes([packet[28], packet[29]]);
+            assert_eq!(seq, expected);
+        }
+        eventually(|| harness.count(Counter::IpPacketsDown) == COUNT as u64).await;
+        assert_eq!(harness.count(Counter::IpDroppedQueueFull), 0);
+        assert_eq!(harness.count(Counter::BytesDown), (COUNT * 400) as u64);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_pause_wakes_immediately_when_flush_threshold_hits() {
+        let (send, mut recv) = tokio::io::duplex(256 * 1024);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let mut counting = CountingSend { inner: send, writes: writes.clone() };
+        let policy = Metered::default();
+        let metrics = Metrics::default();
+        let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
+        let queued_packets = Arc::new(AtomicUsize::new(0));
+        let flush = Arc::new(Notify::new());
+        let (queue, rx) = mpsc::unbounded_channel();
+
+        let b = budget.clone();
+        let qp = queued_packets.clone();
+        let fl = flush.clone();
+        let writer = tokio::spawn(async move {
+            write_downloads(&mut counting, &policy, &metrics, &b, &qp, &fl, rx).await;
+        });
+
+        let push = |seq: u16, len: usize| {
+            let mut pkt = vec![0x30u8; len];
+            pkt[..2].copy_from_slice(&seq.to_be_bytes());
+            let permit = budget.clone().try_acquire_many_owned(len as u32).unwrap();
+            queued_packets.fetch_add(1, Ordering::Release);
+            queue.send((pkt, permit)).unwrap();
+        };
+
+        // 1 packet initializes `Busy.since`, then 2 ms later 10 packets (`5,000/s`) set `is_busy = true`.
+        push(0, 64);
+        assert_eq!(read_frame(&mut recv).await.as_deref().map(|p| &p[..2]), Some(&0u16.to_be_bytes()[..]));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        for seq in 1..=10u16 {
+            push(seq, 64);
+        }
+        for _ in 1..=10 {
+            assert!(read_frame(&mut recv).await.is_some());
+        }
+        // Let `write_downloads` finish `Busy::read` and park on `BUSY_PAUSE` (`500 us`).
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        let paused_at = Instant::now();
+        // Enqueue > QUEUE_BYTES / 2 (`25 x 1400 B = 35,000 B`) and notify without advancing the clock past BUSY_PAUSE.
+        for seq in 11..36u16 {
+            push(seq, 1400);
+        }
+        flush.notify_waiters();
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+
+        assert!(Instant::now().saturating_duration_since(paused_at) < BUSY_PAUSE);
+        for seq in 11..36u16 {
+            let p = read_frame(&mut recv).await.unwrap();
+            assert_eq!(u16::from_be_bytes([p[0], p[1]]), seq);
+        }
+        drop(queue);
+        writer.await.unwrap();
     }
 }
