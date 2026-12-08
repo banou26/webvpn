@@ -124,13 +124,33 @@ pub(crate) async fn bind<T: Transport, S: Session>(
         let mut batch = Batch::default();
         let mut busy = Busy::new(Instant::now());
         loop {
-            let mut next = match udp.recv_from(&mut buffer).await {
-                Ok(received) => Some(received),
-                Err(failure) => {
-                    debug!(socket, "a UDP receive failed: {:?}", failure.kind());
-                    continue;
+            // Release a retained batch buffer before parking idle: busy sockets that went quiet and sockets that
+            // stopped on BATCH_DATAGRAMS probe once without waiting and free it on WouldBlock.
+            let mut next = if batch.has_capacity() {
+                tokio::task::coop::consume_budget().await;
+                match udp.try_recv_from(&mut buffer) {
+                    Ok(received) => Some(received),
+                    Err(failure) if failure.kind() == ErrorKind::WouldBlock => {
+                        batch.free();
+                        None
+                    }
+                    Err(failure) => {
+                        debug!(socket, "a UDP receive failed: {:?}", failure.kind());
+                        continue;
+                    }
                 }
+            } else {
+                None
             };
+            if next.is_none() {
+                next = match udp.recv_from(&mut buffer).await {
+                    Ok(received) => Some(received),
+                    Err(failure) => {
+                        debug!(socket, "a UDP receive failed: {:?}", failure.kind());
+                        continue;
+                    }
+                };
+            }
             // What the socket holds already is read without waiting, at most a batch, and written in one write, in
             // the order it came.
             let (mut taken, mut emptied) = (0, false);
@@ -393,6 +413,10 @@ impl Batch {
         self.frames.is_empty()
     }
 
+    fn has_capacity(&self) -> bool {
+        self.frames.capacity() > 0
+    }
+
     /// Whether the frame of a payload of `size` bytes goes in with the frames held. Any frame goes into an empty batch.
     fn fits(&self, size: usize) -> bool {
         self.frames.is_empty() || self.frames.len() + FRAME_HEAD_BYTES + size <= BATCH_BYTES
@@ -407,8 +431,8 @@ impl Batch {
         self.payload += packet.data.len() as u64;
     }
 
-    /// Writes the frames held, if any, and says whether the stream took them. A failed write counts each of its
-    /// datagrams as lost, whatever part of it the stream took, since a client drops a frame it did not get whole.
+    /// Writes the frames held, if any, and says whether the stream took them. A failed write counts every datagram of
+    /// the write as lost, whatever part of it the stream took.
     async fn write<W: SendHalf>(&mut self, stream: Option<&mut W>, metrics: &Metrics, socket: u32) -> bool {
         let (Some(stream), false) = (stream, self.frames.is_empty()) else {
             return true;
@@ -1097,6 +1121,7 @@ mod tests {
 
         stream.send(Some(peer_address), b"through").await;
         assert_eq!(receive(&peer).await, (b"through".to_vec(), local));
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let stalled = harness.metric(Counter::BytesDown);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(harness.metric(Counter::BytesDown), stalled);
@@ -2001,6 +2026,7 @@ mod tests {
             harness.handle.policy.down.add_permits(1);
             assert_eq!(stream.next().await, (Some(peer_address), vec![index]));
         }
+        assert_eq!(harness.handle.policy.paced().len(), 10);
     }
 
     #[tokio::test]
@@ -2019,6 +2045,7 @@ mod tests {
         assert_eq!(harness.metric(Counter::BytesDown), 600);
         assert_eq!(harness.metric(Counter::UdpDeliverFailed), 6);
         assert_eq!(harness.metric(Counter::UdpBytesDelivered), 0);
+        assert_eq!(harness.handle.policy.paced().len(), 6);
 
         // Flush failure when a hook waits mid-batch: the batch and the waiting datagram both count as lost.
         let (mut harness, local, stream) = Opening::new(Probe::holding()).bind().await;
@@ -2034,6 +2061,7 @@ mod tests {
         assert_eq!(harness.metric(Counter::BytesDown), 300);
         assert_eq!(harness.metric(Counter::UdpDeliverFailed), 3);
         assert_eq!(harness.metric(Counter::UdpBytesDelivered), 0);
+        assert_eq!(harness.handle.policy.paced().len(), 3);
     }
 
     #[tokio::test]
@@ -2062,14 +2090,45 @@ mod tests {
                 assert_eq!(stream.next().await, (Some(peer_address), payload));
             }
         }
+
+        // Cross the busy-to-idle transition and then receive again once the retained batch buffer is freed.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let mut marker = vec![0x11u8; 100];
+        marker[..4].copy_from_slice(&seq.to_be_bytes());
+        peer.send_to(&marker, local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), marker));
+        seq += 1;
+
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let mut burst = Vec::with_capacity(BATCH_DATAGRAMS);
+        for _ in 0..BATCH_DATAGRAMS {
+            let mut payload = vec![(seq & 0xff) as u8; 100];
+            payload[..4].copy_from_slice(&seq.to_be_bytes());
+            peer.send_to(&payload, local).await.unwrap();
+            burst.push(payload);
+            seq += 1;
+        }
+        for payload in burst {
+            assert_eq!(stream.next().await, (Some(peer_address), payload));
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        for _ in 0..2 {
+            let mut payload = vec![(seq & 0xff) as u8; 100];
+            payload[..4].copy_from_slice(&seq.to_be_bytes());
+            peer.send_to(&payload, local).await.unwrap();
+            assert_eq!(stream.next().await, (Some(peer_address), payload));
+            seq += 1;
+        }
     }
 
     #[tokio::test]
     async fn a_batch_never_passes_its_bound_and_a_frame_adds_at_most_its_head() {
         let remote = Some(sa("[2001:db8::1]:443"));
         let mut batch = Batch::default();
+        assert!(!batch.has_capacity());
         let data = vec![0u8; 100];
         batch.add(&UdpPacket { socket: SOCKET, remote, data: &data });
+        assert!(batch.has_capacity());
         assert_eq!(batch.frames.len(), FRAME_HEAD_BYTES + data.len());
 
         let mut batch = Batch::default();
@@ -2080,6 +2139,24 @@ mod tests {
             assert!(batch.frames.capacity() <= BATCH_BYTES);
         }
         assert!(batch.datagrams > 1);
+        let delivered = batch.datagrams * 1000;
+        let (mut relay_send, mut client_recv) = tokio::io::duplex(256 * 1024);
+        let metrics = Metrics::default();
+        let read = tokio::spawn(async move {
+            let mut total = 0;
+            let mut scratch = [0u8; 8192];
+            loop {
+                let n = client_recv.read(&mut scratch).await.unwrap();
+                if n == 0 {
+                    return total;
+                }
+                total += n;
+            }
+        });
+        assert!(batch.write(Some(&mut relay_send), &metrics, SOCKET).await);
+        assert!(batch.has_capacity());
+        batch.free();
+        assert!(!batch.has_capacity());
 
         let empty = Batch::default();
         assert!(empty.fits(65_000));
@@ -2090,24 +2167,12 @@ mod tests {
         assert!(large.fits(jumbo.len()));
         large.add(&UdpPacket { socket: SOCKET, remote, data: &jumbo });
         assert!(large.frames.capacity() > BATCH_BYTES);
-        let (mut relay_send, mut client_recv) = tokio::io::duplex(128 * 1024);
-        let metrics = Metrics::default();
-        let read = tokio::spawn(async move {
-            let mut out = vec![0u8; 65_536 + FRAME_HEAD_BYTES];
-            let mut total = 0;
-            while total < out.len() {
-                let n = client_recv.read(&mut out[total..]).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                total += n;
-            }
-            total
-        });
         assert!(large.write(Some(&mut relay_send), &metrics, SOCKET).await);
+        assert!(!large.has_capacity());
         assert_eq!(large.frames.capacity(), 0);
-        assert_eq!(metrics.get(Counter::UdpBytesDelivered), 65_536);
-        assert!(read.await.unwrap() > 65_536);
+        drop(relay_send);
+        assert_eq!(metrics.get(Counter::UdpBytesDelivered), delivered + 65_536);
+        assert!(read.await.unwrap() > delivered as usize + 65_536);
     }
 
     #[test]
@@ -2132,6 +2197,11 @@ mod tests {
         assert!(busy.read(1, at(1000)), "5,000/s becomes busy after 1 ms");
         assert!(busy.read(20, at(2000)), "20 after a 1 ms pause stays busy");
         assert!(!busy.read(1, at(1_002_000)), "quiet second clears busy");
+
+        let mut busy = Busy::new(start);
+        assert!(busy.read(4, at(1000)), "4,000/s at 1 ms is busy");
+        let mut busy = Busy::new(start);
+        assert!(!busy.read(4, at(1001)), "just under 4,000/s is not busy");
 
         // A short burst after quiet time does not flip the socket to busy.
         let mut busy = Busy::new(start);
