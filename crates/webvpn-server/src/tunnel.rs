@@ -279,14 +279,15 @@ async fn run<T: Transport, S: Session>(
             let charge = packet.len().max(1) as u32;
             let should_yield = match budget.clone().try_acquire_many_owned(charge) {
                 Ok(reservation) => {
+                    let count = queued_packets.fetch_add(1, Ordering::AcqRel) + 1;
                     if queue.send((packet, reservation)).is_ok() {
-                        let count = queued_packets.fetch_add(1, Ordering::AcqRel) + 1;
                         let needs_flush = queue_needs_flush(count, budget.available_permits());
                         if needs_flush {
                             flush.notify_waiters();
                         }
                         count == 1 || needs_flush
                     } else {
+                        queued_packets.fetch_sub(1, Ordering::AcqRel);
                         false
                     }
                 }
@@ -500,11 +501,11 @@ async fn write_downloads<W: SendHalf, S: Session>(
             return;
         }
         let is_busy = busy.read(taken, Instant::now());
-        let queue_empty = emptied || queued_packets.load(Ordering::Acquire) == 0;
-        if !is_busy && queue_empty {
+        let now_empty = queued_packets.load(Ordering::Acquire) == 0;
+        if !is_busy && now_empty {
             batch.free();
         }
-        if is_busy && queue_empty {
+        if is_busy && (emptied || now_empty) {
             let wake = flush.notified();
             tokio::pin!(wake);
             wake.as_mut().enable();
@@ -1975,9 +1976,21 @@ mod tests {
         assert_eq!(sem.available_permits(), QUEUE_BYTES);
         assert!(batch.has_capacity());
 
-        // Busy-to-idle release frees both allocations; jumbo packet capacity drops on write.
+        // Busy-to-idle release frees both allocations; byte bound below BATCH_PACKETS; jumbo capacity drops on write.
         batch.free();
         assert!(!batch.has_capacity());
+        let large = vec![0x42u8; 1400];
+        while batch.fits(large.len()) {
+            let permit = sem.clone().try_acquire_many_owned(large.len() as u32).unwrap();
+            batch.add(&large, permit);
+            assert!(batch.frames.len() <= BATCH_BYTES);
+            assert!(batch.frames.capacity() <= BATCH_BYTES);
+        }
+        assert_eq!(batch.packets, (BATCH_BYTES / (FRAME_HEAD_BYTES + large.len())) as u64);
+        assert!(batch.packets < BATCH_PACKETS as u64);
+        batch.free();
+        batch.packets = 0;
+        assert_eq!(sem.available_permits(), QUEUE_BYTES);
         let (mut open_send, mut open_recv) = tokio::io::duplex(256 * 1024);
         let read = tokio::spawn(async move {
             let mut n = 0usize;
@@ -2089,25 +2102,60 @@ mod tests {
         eventually(|| harness.count(Counter::IpPacketsDown) == fitted + 2).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn busy_download_wakes_early_for_bursts_with_zero_queue_drops() {
         let mut harness = tunnelling(1).await;
         let mut tunnel = harness.open(1, 0).await;
         tunnel.send(&udp_from(0)).await;
         harness.forwarder.sent(1).await;
 
-        const COUNT: usize = 200;
-        for index in 0..COUNT {
-            assert!(harness.forwarder.deliver(0, toward_client(0, index as u16, 400)));
-        }
-        for expected in 0..COUNT as u16 {
+        // Prime `is_busy = true` deterministically without sub-ms sleeps (Tokio's timer wheel is 1 ms) or multi-packet
+        // `select!` batching ambiguity: reset `Busy.since` with packet 1 after 2 ms, send 10 packets one-by-one at the
+        // same instant (`Busy.read = 10`), then 1 ms later packet 12 evaluates 11 packets in 1..2 ms (>= 5,500/s).
+        const WARMUP: u16 = 13;
+        assert!(harness.forwarder.deliver(0, toward_client(0, 0, 64)));
+        let first = tunnel.next().await;
+        assert_eq!(u16::from_be_bytes([first[28], first[29]]), 0);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        for index in 1..12u16 {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, 64)));
             let packet = tunnel.next().await;
-            let seq = u16::from_be_bytes([packet[28], packet[29]]);
-            assert_eq!(seq, expected);
+            assert_eq!(u16::from_be_bytes([packet[28], packet[29]]), index);
         }
-        eventually(|| harness.count(Counter::IpPacketsDown) == COUNT as u64).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(harness.forwarder.deliver(0, toward_client(0, 12, 64)));
+        let twelfth = tunnel.next().await;
+        assert_eq!(u16::from_be_bytes([twelfth[28], twelfth[29]]), 12);
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        let paused_at = Instant::now();
+
+        // One packet below threshold stays parked in `BUSY_PAUSE`.
+        assert!(harness.forwarder.deliver(0, toward_client(0, WARMUP, 400)));
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(harness.count(Counter::IpPacketsDown), u64::from(WARMUP));
+        assert_eq!(Instant::now(), paused_at);
+
+        // Enqueuing 199 more 400 B packets (200 total = 80,000 B > QUEUE_BYTES) hits threshold and wakes early.
+        const COUNT: usize = 200;
+        for index in (WARMUP + 1)..(WARMUP + COUNT as u16) {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, 400)));
+        }
+        for expected in WARMUP..(WARMUP + BATCH_PACKETS as u16) {
+            let packet = tunnel.next().await;
+            assert_eq!(u16::from_be_bytes([packet[28], packet[29]]), expected);
+        }
+        assert!(Instant::now().saturating_duration_since(paused_at) < BUSY_PAUSE);
+        for expected in (WARMUP + BATCH_PACKETS as u16)..(WARMUP + COUNT as u16) {
+            let packet = tunnel.next().await;
+            assert_eq!(u16::from_be_bytes([packet[28], packet[29]]), expected);
+        }
+        eventually(|| harness.count(Counter::IpPacketsDown) == u64::from(WARMUP) + COUNT as u64).await;
         assert_eq!(harness.count(Counter::IpDroppedQueueFull), 0);
-        assert_eq!(harness.count(Counter::BytesDown), (COUNT * 400) as u64);
+        assert_eq!(harness.count(Counter::BytesDown), u64::from(WARMUP) * 64 + (COUNT * 400) as u64);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2150,21 +2198,28 @@ mod tests {
         // Let `write_downloads` finish `Busy::read` and park on `BUSY_PAUSE` (`500 us`).
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
-
+        let writes_before = writes.load(Ordering::Relaxed);
         let paused_at = Instant::now();
-        // Enqueue > QUEUE_BYTES / 2 (`25 x 1400 B = 35,000 B`) and notify without advancing the clock past BUSY_PAUSE.
-        for seq in 11..36u16 {
+
+        // One packet below threshold stays parked without flushing.
+        push(11, 1400);
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert_eq!(writes.load(Ordering::Relaxed), writes_before);
+        assert_eq!(Instant::now(), paused_at);
+
+        // Enqueue remaining 24 packets (25 x 1400 B = 35,000 B > QUEUE_BYTES / 2) and notify without advancing clock.
+        for seq in 12..36u16 {
             push(seq, 1400);
         }
         flush.notify_waiters();
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
 
-        assert!(Instant::now().saturating_duration_since(paused_at) < BUSY_PAUSE);
         for seq in 11..36u16 {
             let p = read_frame(&mut recv).await.unwrap();
             assert_eq!(u16::from_be_bytes([p[0], p[1]]), seq);
         }
+        assert!(Instant::now().saturating_duration_since(paused_at) < BUSY_PAUSE);
+        assert_eq!(writes.load(Ordering::Relaxed), writes_before + 1);
         drop(queue);
         writer.await.unwrap();
     }

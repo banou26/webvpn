@@ -195,9 +195,9 @@ pub trait Session: Send + Sync + 'static {
 
     /// `bytes` are about to be relayed. The future resolves when they may move, so a policy that paces waits here
     /// and a policy that meters counts here. Called for both directions of every socket, for each packet of an IP
-    /// tunnel with its whole length, and for a DNS answer as `Down`. On a UDP socket it is called per datagram before
-    /// that datagram is written; when the returned future does not resolve at once, the relay first writes any earlier
-    /// batched datagrams so pacing holds nothing back longer than before.
+    /// tunnel with its whole length, and for a DNS answer as `Down`. On a UDP socket or an IP tunnel download it is
+    /// called per packet before that packet is written; when the returned future does not resolve at once, the relay
+    /// first writes any earlier batched packets so pacing holds nothing back longer than before.
     fn relayed(&self, direction: Direction, bytes: usize) -> impl Future<Output = ()> + Send {
         let _ = (direction, bytes);
         std::future::ready(())
