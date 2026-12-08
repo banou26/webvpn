@@ -581,6 +581,7 @@ impl Batch {
     fn free(&mut self) {
         self.frames = Vec::new();
         self.reservations = Vec::new();
+        self.packets = 0;
     }
 }
 
@@ -1989,7 +1990,7 @@ mod tests {
         assert_eq!(batch.packets, (BATCH_BYTES / (FRAME_HEAD_BYTES + large.len())) as u64);
         assert!(batch.packets < BATCH_PACKETS as u64);
         batch.free();
-        batch.packets = 0;
+        assert_eq!(batch.packets, 0);
         assert_eq!(sem.available_permits(), QUEUE_BYTES);
         let (mut open_send, mut open_recv) = tokio::io::duplex(256 * 1024);
         let read = tokio::spawn(async move {
