@@ -1,9 +1,13 @@
 //! A UDP socket: the socket the relay holds for a client, and the two pumps between it and the client.
 
 use std::collections::HashMap;
+use std::future::{poll_fn, Future};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use socket2::{SockAddr, SockRef};
@@ -16,7 +20,7 @@ use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket, UdpOption, UdpPacket, M
 
 use crate::flow::UDP_LIFE;
 use crate::hairpin::{Hairpin, Lease};
-use crate::metrics::Counter;
+use crate::metrics::{Counter, Metrics};
 use crate::policy::{Direction, Proto, Refusal, Session};
 use crate::session::{error, read_upload_stream, QueuedDatagram, SessionHandle, UdpCarrier, PER_SOCKET_CHANNEL_BUFFER};
 use crate::tcp::MAX_CLIENT_SOCKET_BUFFER_BYTES;
@@ -31,6 +35,24 @@ const UDP_PORT_LOCK_ATTEMPTS: usize = 3;
 /// time it was last sent to take 40 bytes and a slot one more, so a socket at the ceiling holds about 82 KiB for them,
 /// 83,976 bytes measured, and 71,680 bytes more for a moment while it makes room.
 const MAX_ASKED: usize = 1792;
+
+/// The most datagrams a socket's download reads at one wake before it writes them, and the most framed bytes it
+/// writes to the stream at once: a frame that would pass `BATCH_BYTES` goes in the next write, and a frame larger
+/// than that alone.
+const BATCH_DATAGRAMS: usize = 64;
+const BATCH_BYTES: usize = 64 * 1024;
+/// The most a frame adds to its payload: the frame's length, the socket id, an IPv6 address with its tag and port,
+/// and the payload's length.
+const FRAME_HEAD_BYTES: usize = 4 + 4 + 19 + 4;
+
+/// A socket's download is busy while it reads a datagram every `BUSY_GAP` or sooner on average, over the last
+/// `BUSY_SPAN` or more: 4,000 datagrams a second.
+const BUSY_GAP: Duration = Duration::from_micros(250);
+const BUSY_SPAN: Duration = Duration::from_millis(1);
+/// How long a busy socket's download waits once it read the socket empty, so that one wake, one stream write and the
+/// connection's next packets carry what came meanwhile. tokio's timer ends a sleep at a millisecond tick, so this
+/// lasts 0.5 to 1.5 ms, 1 ms on average.
+const BUSY_PAUSE: Duration = Duration::from_micros(500);
 
 /// Runs a socket a client asked for. `requests` yields its `UdpBind` first. `datagrams` yields the client's packets
 /// for this socket that came outside its own stream, and `queue` is where the socket puts the ones its stream
@@ -99,46 +121,93 @@ pub(crate) async fn bind<T: Transport, S: Session>(
 
     let mut download = Box::pin(async {
         let mut buffer = vec![0; MAX_UDP_PAYLOAD_BYTES];
+        let mut batch = Batch::default();
+        let mut busy = Busy::new(Instant::now());
         loop {
-            let (size, from) = match udp.recv_from(&mut buffer).await {
-                Ok(received) => received,
+            let mut next = match udp.recv_from(&mut buffer).await {
+                Ok(received) => Some(received),
                 Err(failure) => {
                     debug!(socket, "a UDP receive failed: {:?}", failure.kind());
                     continue;
                 }
             };
-            // The policy first, so that one that takes everything costs nothing more here.
-            if !session.policy.takes_unasked_udp() && !asked.lock().unwrap().answers(from, Instant::now()) {
-                metrics.count(Counter::UdpDroppedUnasked);
-                continue;
-            }
-            metrics.add(Counter::BytesDown, size as u64);
-            session.policy.relayed(Direction::Down, size).await;
-            if lease().is_some_and(|lease| !hairpin.is_live(&lease)) && udp.peer_addr().is_ok() {
-                debug!(socket, "the relay socket a UDP socket is connected to closed, so it closes too");
-                return;
-            }
-            let packet = UdpPacket { socket, remote: Some(hairpin.public_spelling(from)), data: &buffer[..size] };
-            let mut frame = Vec::new();
-            match stream.as_mut() {
-                Some(stream) => {
-                    packet.encode_framed(&mut frame);
-                    if let Err(failure) = stream.write_all(&frame).await {
-                        metrics.count(Counter::UdpDeliverFailed);
-                        debug!(socket, "a UDP socket's stream write failed: {:?}", failure.kind());
+            // What the socket holds already is read without waiting, at most a batch, and written in one write, in
+            // the order it came.
+            let (mut taken, mut emptied) = (0, false);
+            while let Some((size, from)) = next.take() {
+                taken += 1;
+                // The policy first, so that one that takes everything costs nothing more here.
+                if !session.policy.takes_unasked_udp() && !asked.lock().unwrap().answers(from, Instant::now()) {
+                    metrics.count(Counter::UdpDroppedUnasked);
+                } else {
+                    if stream.is_some() && !batch.fits(size) && !batch.write(stream.as_mut(), metrics, socket).await {
                         return;
                     }
-                    metrics.add(Counter::UdpBytesDelivered, size as u64);
-                }
-                None => {
-                    packet.encode(&mut frame);
-                    match session.transport.send_datagram(frame) {
-                        Ok(()) => metrics.add(Counter::UdpBytesDelivered, size as u64),
-                        Err(failure) => {
-                            metrics.count(Counter::UdpDroppedSend);
-                            debug!(socket, "a UDP datagram toward the client was dropped: {failure:#}");
+                    metrics.add(Counter::BytesDown, size as u64);
+                    // A hook that waits has the batch written first, so pacing holds no datagram back longer than it
+                    // did one datagram at a time.
+                    if batch.is_empty() {
+                        session.policy.relayed(Direction::Down, size).await;
+                    } else {
+                        let mut paced = pin!(session.policy.relayed(Direction::Down, size));
+                        if poll_fn(|cx| Poll::Ready(paced.as_mut().poll(cx).is_pending())).await {
+                            if !batch.write(stream.as_mut(), metrics, socket).await {
+                                metrics.count(Counter::UdpDeliverFailed);
+                                return;
+                            }
+                            paced.await;
                         }
                     }
+                    if lease().is_some_and(|lease| !hairpin.is_live(&lease)) && udp.peer_addr().is_ok() {
+                        debug!(socket, "the relay socket a UDP socket is connected to closed, so it closes too");
+                        batch.write(stream.as_mut(), metrics, socket).await;
+                        return;
+                    }
+                    let remote = Some(hairpin.public_spelling(from));
+                    let packet = UdpPacket { socket, remote, data: &buffer[..size] };
+                    if stream.is_some() {
+                        batch.add(&packet);
+                    } else {
+                        let mut frame = Vec::new();
+                        packet.encode(&mut frame);
+                        match session.transport.send_datagram(frame) {
+                            Ok(()) => metrics.add(Counter::UdpBytesDelivered, size as u64),
+                            Err(failure) => {
+                                metrics.count(Counter::UdpDroppedSend);
+                                debug!(socket, "a UDP datagram toward the client was dropped: {failure:#}");
+                            }
+                        }
+                    }
+                }
+                if taken == BATCH_DATAGRAMS {
+                    break;
+                }
+                // One unit of tokio's budget for each datagram, as an awaited read spends, so that a socket its peers
+                // keep full yields to the session's other tasks as often as before.
+                tokio::task::coop::consume_budget().await;
+                next = match udp.try_recv_from(&mut buffer) {
+                    Ok(received) => Some(received),
+                    Err(failure) if failure.kind() == ErrorKind::WouldBlock => {
+                        emptied = true;
+                        None
+                    }
+                    Err(failure) => {
+                        debug!(socket, "a UDP receive failed: {:?}", failure.kind());
+                        None
+                    }
+                };
+            }
+            if stream.is_some() {
+                if !batch.write(stream.as_mut(), metrics, socket).await {
+                    return;
+                }
+                let is_busy = busy.read(taken, Instant::now());
+                if !is_busy && emptied {
+                    batch.free();
+                }
+                // A busy socket read empty waits before it reads again. One that stopped on its bound reads on at once.
+                if is_busy && emptied {
+                    tokio::time::sleep(BUSY_PAUSE).await;
                 }
             }
         }
@@ -309,6 +378,87 @@ pub(crate) async fn bind<T: Transport, S: Session>(
     }
     session.answer_left(&mut requests).await;
     ended
+}
+
+/// Datagrams framed for a socket's stream, which go to it in one write.
+#[derive(Default)]
+struct Batch {
+    frames: Vec<u8>,
+    datagrams: u64,
+    payload: u64,
+}
+
+impl Batch {
+    fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Whether the frame of a payload of `size` bytes goes in with the frames held. Any frame goes into an empty batch.
+    fn fits(&self, size: usize) -> bool {
+        self.frames.is_empty() || self.frames.len() + FRAME_HEAD_BYTES + size <= BATCH_BYTES
+    }
+
+    fn add(&mut self, packet: &UdpPacket) {
+        if !self.frames.is_empty() && self.frames.capacity() < BATCH_BYTES {
+            self.frames.reserve_exact(BATCH_BYTES - self.frames.len());
+        }
+        packet.encode_framed(&mut self.frames);
+        self.datagrams += 1;
+        self.payload += packet.data.len() as u64;
+    }
+
+    /// Writes the frames held, if any, and says whether the stream took them. A failed write counts each of its
+    /// datagrams as lost, whatever part of it the stream took, since a client drops a frame it did not get whole.
+    async fn write<W: SendHalf>(&mut self, stream: Option<&mut W>, metrics: &Metrics, socket: u32) -> bool {
+        let (Some(stream), false) = (stream, self.frames.is_empty()) else {
+            return true;
+        };
+        let written = stream.write_all(&self.frames).await;
+        match &written {
+            Ok(()) => metrics.add(Counter::UdpBytesDelivered, self.payload),
+            Err(failure) => {
+                metrics.add(Counter::UdpDeliverFailed, self.datagrams);
+                debug!(socket, "a UDP socket's stream write failed: {:?}", failure.kind());
+            }
+        }
+        if self.frames.capacity() > BATCH_BYTES {
+            self.frames = Vec::new();
+        } else {
+            self.frames.clear();
+        }
+        (self.datagrams, self.payload) = (0, 0);
+        written.is_ok()
+    }
+
+    /// Gives back the memory of the frames, as a socket that is not busy does after each write.
+    fn free(&mut self) {
+        self.frames = Vec::new();
+    }
+}
+
+/// Whether a socket's download is busy, from the datagrams it read over the last [`BUSY_SPAN`] or more, counted anew
+/// each time that much time passed.
+struct Busy {
+    since: Instant,
+    read: u32,
+    busy: bool,
+}
+
+impl Busy {
+    fn new(now: Instant) -> Self {
+        Self { since: now, read: 0, busy: false }
+    }
+
+    /// Counts `read` datagrams more at `now`, and says whether the socket is busy.
+    fn read(&mut self, read: usize, now: Instant) -> bool {
+        self.read = self.read.saturating_add(read as u32);
+        let counted = now.saturating_duration_since(self.since);
+        if counted >= BUSY_SPAN {
+            self.busy = counted <= BUSY_GAP * self.read;
+            (self.since, self.read) = (now, 0);
+        }
+        self.busy
+    }
 }
 
 /// Binds as BSD does: port 0 takes a free port, any other port is bound exactly or refused. A named port is never
@@ -930,22 +1080,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_client_that_does_not_read_holds_back_only_its_own_direction() {
+    async fn a_client_that_does_not_read_holds_back_its_own_direction_one_batch_past_what_its_stream_took() {
         const PAYLOAD: usize = 1000;
-        let (harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
+        let (mut harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
+        assert_eq!(harness.set(2, UdpOption::RecvBufferSize(256 * 1024)).await, RelayPacket::Ok { id: 2 });
         let (peer, peer_address) = outside().await;
-        // The length, the socket id, an IPv4 address and the payload's length come ahead of each payload. The pump
-        // counts a datagram before it writes it, so it stops on the first one the stream has no room for.
+        // The length, the socket id, an IPv4 address and the payload's length come ahead of each payload. The download
+        // reads and counts up to one batch before it writes it, so it stops within one batch past the first datagram
+        // the stream has no room for.
         let frame = 4 + 4 + 7 + 4 + PAYLOAD;
-        let stalled = ((STREAM_BUFFER / frame + 1) * PAYLOAD) as u64;
-        for _ in 0..STREAM_BUFFER / frame + 5 {
+        let fit = STREAM_BUFFER / frame;
+        for _ in 0..fit + BATCH_DATAGRAMS + 5 {
             peer.send_to(&[0; PAYLOAD], local).await.unwrap();
         }
-        until(|| harness.metric(Counter::BytesDown) == stalled).await;
+        until(|| harness.metric(Counter::BytesDown) > (fit * PAYLOAD) as u64).await;
 
         stream.send(Some(peer_address), b"through").await;
         assert_eq!(receive(&peer).await, (b"through".to_vec(), local));
+        let stalled = harness.metric(Counter::BytesDown);
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(harness.metric(Counter::BytesDown), stalled);
+        assert!(stalled <= ((fit + BATCH_DATAGRAMS) * PAYLOAD) as u64, "read past one batch: {stalled}");
     }
 
     #[tokio::test]
@@ -1831,5 +1986,178 @@ mod tests {
             assert!(asked.0.len() <= MAX_ASKED);
         }
         assert_eq!(asked.0.capacity(), MAX_ASKED);
+    }
+
+    #[tokio::test]
+    async fn a_datagram_the_hook_let_through_goes_out_before_the_hook_waits_again() {
+        let (harness, local, mut stream) = Opening::new(Probe::holding()).bind().await;
+        let (peer, peer_address) = outside().await;
+        for index in 0..10u8 {
+            peer.send_to(&[index], local).await.unwrap();
+        }
+        until(|| harness.handle.policy.paced().len() == 1).await;
+
+        for index in 0..10u8 {
+            harness.handle.policy.down.add_permits(1);
+            assert_eq!(stream.next().await, (Some(peer_address), vec![index]));
+        }
+    }
+
+    #[tokio::test]
+    async fn every_datagram_of_a_failed_write_counts_once_as_read_and_once_as_lost() {
+        // Whole batch write failure once all 6 permits let the batch through.
+        let (mut harness, local, stream) = Opening::new(Probe::holding()).bind().await;
+        let (peer, _) = outside().await;
+        for _ in 0..6 {
+            peer.send_to(&[0; 100], local).await.unwrap();
+        }
+        until(|| harness.handle.policy.paced().len() == 1).await;
+        drop(stream);
+        harness.handle.policy.down.add_permits(6);
+        assert_eq!(harness.reply().await, RelayPacket::Closed { socket: SOCKET, code: ErrorCode::OTHER });
+        assert!(harness.ended().await.is_ok());
+        assert_eq!(harness.metric(Counter::BytesDown), 600);
+        assert_eq!(harness.metric(Counter::UdpDeliverFailed), 6);
+        assert_eq!(harness.metric(Counter::UdpBytesDelivered), 0);
+
+        // Flush failure when a hook waits mid-batch: the batch and the waiting datagram both count as lost.
+        let (mut harness, local, stream) = Opening::new(Probe::holding()).bind().await;
+        let (peer, _) = outside().await;
+        for _ in 0..3 {
+            peer.send_to(&[0; 100], local).await.unwrap();
+        }
+        until(|| harness.handle.policy.paced().len() == 1).await;
+        drop(stream);
+        harness.handle.policy.down.add_permits(2);
+        assert_eq!(harness.reply().await, RelayPacket::Closed { socket: SOCKET, code: ErrorCode::OTHER });
+        assert!(harness.ended().await.is_ok());
+        assert_eq!(harness.metric(Counter::BytesDown), 300);
+        assert_eq!(harness.metric(Counter::UdpDeliverFailed), 3);
+        assert_eq!(harness.metric(Counter::UdpBytesDelivered), 0);
+    }
+
+    #[tokio::test]
+    async fn datagrams_that_wait_together_reach_the_stream_whole_and_in_order() {
+        let (mut harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
+        assert_eq!(harness.set(2, UdpOption::RecvBufferSize(256 * 1024)).await, RelayPacket::Ok { id: 2 });
+        let (peer, peer_address) = outside().await;
+
+        let rounds: [Vec<usize>; 4] = [
+            vec![100; 80],
+            (0..70).map(|i| 800 + (i * 101) % 601).collect(),
+            (0..80).map(|i| 4 + (i * 199) % 1397).collect(),
+            vec![8_000; 10],
+        ];
+        let mut seq = 0u32;
+        for sizes in rounds {
+            let mut expected = Vec::with_capacity(sizes.len());
+            for size in sizes {
+                let mut payload = vec![(seq & 0xff) as u8; size];
+                payload[..4].copy_from_slice(&seq.to_be_bytes());
+                peer.send_to(&payload, local).await.unwrap();
+                expected.push(payload);
+                seq += 1;
+            }
+            for payload in expected {
+                assert_eq!(stream.next().await, (Some(peer_address), payload));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_never_passes_its_bound_and_a_frame_adds_at_most_its_head() {
+        let remote = Some(sa("[2001:db8::1]:443"));
+        let mut batch = Batch::default();
+        let data = vec![0u8; 100];
+        batch.add(&UdpPacket { socket: SOCKET, remote, data: &data });
+        assert_eq!(batch.frames.len(), FRAME_HEAD_BYTES + data.len());
+
+        let mut batch = Batch::default();
+        let chunk = vec![0x5au8; 1000];
+        while batch.fits(chunk.len()) {
+            batch.add(&UdpPacket { socket: SOCKET, remote, data: &chunk });
+            assert!(batch.frames.len() <= BATCH_BYTES);
+            assert!(batch.frames.capacity() <= BATCH_BYTES);
+        }
+        assert!(batch.datagrams > 1);
+
+        let empty = Batch::default();
+        assert!(empty.fits(65_000));
+
+        // A single frame past BATCH_BYTES still fits an empty batch, and its oversized capacity is released on write.
+        let mut large = Batch::default();
+        let jumbo = vec![0x33u8; 65_536];
+        assert!(large.fits(jumbo.len()));
+        large.add(&UdpPacket { socket: SOCKET, remote, data: &jumbo });
+        assert!(large.frames.capacity() > BATCH_BYTES);
+        let (mut relay_send, mut client_recv) = tokio::io::duplex(128 * 1024);
+        let metrics = Metrics::default();
+        let read = tokio::spawn(async move {
+            let mut out = vec![0u8; 65_536 + FRAME_HEAD_BYTES];
+            let mut total = 0;
+            while total < out.len() {
+                let n = client_recv.read(&mut out[total..]).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            total
+        });
+        assert!(large.write(Some(&mut relay_send), &metrics, SOCKET).await);
+        assert_eq!(large.frames.capacity(), 0);
+        assert_eq!(metrics.get(Counter::UdpBytesDelivered), 65_536);
+        assert!(read.await.unwrap() > 65_536);
+    }
+
+    #[test]
+    fn a_socket_is_busy_only_while_it_reads_4000_datagrams_a_second_or_more() {
+        let start = Instant::now();
+        let at = |us: u64| start + Duration::from_micros(us);
+
+        let mut busy = Busy::new(start);
+        for ms in 1..=10 {
+            assert!(!busy.read(1, at(ms * 1000)), "1,000/s at {ms} ms");
+        }
+
+        let mut busy = Busy::new(start);
+        for step in 1..=20 {
+            assert!(!busy.read(1, at(step * 333)), "3,000/s at step {step}");
+        }
+
+        let mut busy = Busy::new(start);
+        for step in 1..=4 {
+            assert!(!busy.read(1, at(step * 200)));
+        }
+        assert!(busy.read(1, at(1000)), "5,000/s becomes busy after 1 ms");
+        assert!(busy.read(20, at(2000)), "20 after a 1 ms pause stays busy");
+        assert!(!busy.read(1, at(1_002_000)), "quiet second clears busy");
+
+        // A short burst after quiet time does not flip the socket to busy.
+        let mut busy = Busy::new(start);
+        assert!(!busy.read(10, at(20_000)));
+        assert!(!busy.read(1, at(20_100)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_socket_that_finds_many_datagrams_waiting_lets_other_tasks_run_every_128() {
+        let (mut harness, reply) = Opening { refuse_streams: true, ..Opening::new(admitted(true)) }.start().await;
+        let RelayPacket::Socket { local, .. } = reply else { panic!("{reply:?}") };
+        assert_eq!(harness.set(2, UdpOption::RecvBufferSize(256 * 1024)).await, RelayPacket::Ok { id: 2 });
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..300 {
+            peer.send_to(&[0; 10], local).unwrap();
+        }
+
+        let mut seen = vec![0];
+        for _ in 0..300 {
+            harness.client.datagram().await;
+            let delivered = harness.metric(Counter::UdpBytesDelivered) / 10;
+            if Some(&delivered) != seen.last() {
+                seen.push(delivered);
+            }
+        }
+        assert!(seen.iter().any(|&n| n > 0 && n < 300), "socket never yielded mid-burst: {seen:?}");
+        assert!(seen.windows(2).all(|w| w[1] - w[0] <= 128), "jumped past one coop budget: {seen:?}");
     }
 }

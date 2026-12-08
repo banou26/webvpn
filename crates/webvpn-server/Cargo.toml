@@ -34,7 +34,7 @@ futures = { version = "0.3", optional = true }
 libc = "0.2.191"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 socket2 = "0.5.7"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"], optional = true }
 tokio-util = { version = "0.7", features = ["rt"] }

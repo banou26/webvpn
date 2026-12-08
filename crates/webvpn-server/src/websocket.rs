@@ -349,7 +349,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::Message;
     use webvpn_proto::mux::{self, kind, stream_type, CONTROL_STREAM};
-    use webvpn_proto::{close, features, ip, ClientPacket, Hello, RelayPacket};
+    use webvpn_proto::{close, features, ip, ClientPacket, Hello, RelayPacket, UdpOption, UdpPacket};
 
     use super::*;
     use crate::held;
@@ -1847,5 +1847,79 @@ mod tests {
             }
         }
         assert_eq!(forwarder.held(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_udp_socket_s_datagrams_reach_a_websocket_client_whole_and_in_order() {
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+
+        client.send(ClientPacket::UdpBind { id: 1, local: "127.0.0.1:0".parse().unwrap() }).await;
+        let (mut socket, mut local, mut stream, mut id) = (None, None, None, Vec::new());
+        while socket.is_none() || id.len() < 4 {
+            match client.next().await {
+                Received::Control(RelayPacket::Socket { id: 1, socket: s, local: l, .. }) => {
+                    socket = Some(s);
+                    local = Some(l);
+                }
+                Received::Frame(kind::OPEN, opened, payload) => {
+                    assert_eq!(payload, [stream_type::UDP_DOWNLOAD]);
+                    stream = Some(opened);
+                }
+                Received::Frame(kind::DATA, on, payload) if Some(on) == stream => {
+                    client.frame(kind::CREDIT, on, &(payload.len() as u32).to_be_bytes()).await;
+                    id.extend(payload);
+                }
+                other => panic!("expected the socket and its stream, got {other:?}"),
+            }
+        }
+        let (socket, local, stream) = (socket.unwrap(), local.unwrap(), stream.unwrap());
+        assert_eq!(id, socket.to_be_bytes());
+        client.send(ClientPacket::UdpSetOption { id: 2, socket, option: UdpOption::RecvBufferSize(256 * 1024) }).await;
+        assert_eq!(client.next().await, Received::Control(RelayPacket::Ok { id: 2 }));
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_address = peer.local_addr().unwrap();
+        let mut buf = Vec::new();
+        let mut seq = 0u32;
+        for _round in 0..4 {
+            let mut expected = Vec::with_capacity(50);
+            for _ in 0..50 {
+                let size = 100 + ((seq as usize * 197) % 7901);
+                let mut payload = vec![(seq & 0xff) as u8; size];
+                payload[..4].copy_from_slice(&seq.to_be_bytes());
+                peer.send_to(&payload, local).await.unwrap();
+                expected.push(payload);
+                seq += 1;
+            }
+            for want in expected {
+                while buf.len() < 4 {
+                    match client.next().await {
+                        Received::Frame(kind::DATA, on, payload) if on == stream => {
+                            client.frame(kind::CREDIT, on, &(payload.len() as u32).to_be_bytes()).await;
+                            buf.extend(payload);
+                        }
+                        other => panic!("expected DATA on stream {stream}, got {other:?}"),
+                    }
+                }
+                let frame_len = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+                while buf.len() < 4 + frame_len {
+                    match client.next().await {
+                        Received::Frame(kind::DATA, on, payload) if on == stream => {
+                            client.frame(kind::CREDIT, on, &(payload.len() as u32).to_be_bytes()).await;
+                            buf.extend(payload);
+                        }
+                        other => panic!("expected DATA on stream {stream}, got {other:?}"),
+                    }
+                }
+                let packet = UdpPacket::decode(&buf[4..4 + frame_len]).unwrap();
+                assert_eq!((packet.socket, packet.remote), (socket, Some(peer_address)));
+                assert_eq!(packet.data, want.as_slice());
+                buf.drain(..4 + frame_len);
+            }
+        }
+        assert!(buf.is_empty());
     }
 }
