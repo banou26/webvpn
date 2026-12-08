@@ -168,7 +168,7 @@ Its methods take `&self`, and the relay may call them from several sockets' task
 - **`check_bind(proto, local)`** decides whether the session may bind `local`, for a UDP socket or a listener. Port `0` asks for any free port. The relay also asks it about each of an IP tunnel's public ports, in TCP and in UDP at the relay's public IPv4 address, the first IPv4 address of `Config::own_addresses`: the tunnel is given its ports only when every answer is `Ok`, and has none otherwise. It has no default, so a policy that wraps another one forwards it or decides itself.
 - **`takes_unasked_udp()`** decides whether the session's UDP sockets take datagrams nobody asked for, as [unasked datagrams](#unasked-datagrams) says. The default, `true`, takes them, so a policy that wraps another one forwards it.
 - **`keeps_after_clear_auth(kind)`** decides whether the session keeps its listeners and its IP tunnels once it gives its identity up, as [giving an identity up](#giving-an-identity-up) says. The default, `true`, keeps them, so a policy that wraps another one forwards it.
-- **`relayed(direction, bytes)`** is called before `bytes` move, in both directions of every socket, for each packet of an IP tunnel, and for a DNS answer as `Direction::Down`. The bytes move once the returned future resolves. The default resolves at once.
+- **`relayed(direction, bytes)`** is called before `bytes` move, in both directions of every socket, for each packet of an IP tunnel, and for a DNS answer as `Direction::Down`. The bytes move once the returned future resolves. The default resolves at once. For a UDP socket it is called for each datagram before the datagram is written. A busy socket may pass up to 64 datagrams to it before it writes them together. When the returned future does not resolve at once, the relay first writes the datagrams it already passed, so a policy that paces holds back no more than before.
 
 ### Permits
 
@@ -184,7 +184,7 @@ A refusal is `Refusal::new(code, message)`. The code is a `webvpn_proto::ErrorCo
 
 ### Pacing and counting
 
-Both go in `relayed`. A policy that meters adds `bytes` to its count and resolves at once. A policy that paces waits in the returned future until the bytes may move, for example on a budget for each session or each credential. `Direction::Up` is from the client toward its peer, and `Direction::Down` from the peer toward the client.
+Both go in `relayed`. A policy that meters adds `bytes` to its count and resolves at once. A policy that paces waits in the returned future until the bytes may move, for example on a budget for each session or each credential. `Direction::Up` is from the client toward its peer, and `Direction::Down` from the peer toward the client. A policy that paces with a wait on each datagram gets one write for each datagram, as before. One that only counts lets the relay write a busy socket's datagrams in batches.
 
 ### Unasked datagrams
 
