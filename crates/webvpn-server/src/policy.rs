@@ -197,7 +197,11 @@ pub trait Session: Send + Sync + 'static {
     /// and a policy that meters counts here. Called for both directions of every socket, for each packet of an IP
     /// tunnel with its whole length, and for a DNS answer as `Down`. On a UDP socket or an IP tunnel download it is
     /// called per packet before that packet is written; when the returned future does not resolve at once, the relay
-    /// first writes any earlier batched packets so pacing holds nothing back longer than before.
+    /// first writes any earlier batched packets so pacing holds nothing back longer than before, and keeps polling
+    /// the future while that write waits on the client.
+    ///
+    /// The future is dropped before it resolved when the stream write ahead of it fails or its socket or tunnel
+    /// ends, so what it holds while it waits, a lock or a place in a queue, must be given back on drop.
     fn relayed(&self, direction: Direction, bytes: usize) -> impl Future<Output = ()> + Send {
         let _ = (direction, bytes);
         std::future::ready(())

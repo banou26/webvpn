@@ -1,5 +1,9 @@
-//! Download batching bounds and busy-rate detector shared by UDP sockets and IP tunnels.
+//! Download batching bounds and busy-rate detector shared by UDP sockets and IP tunnels, and how a policy's hook waits
+//! behind a stream write.
 
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -44,8 +48,46 @@ impl Busy {
     }
 }
 
+/// Waits for `hook`, a policy's answer for a packet that is about to join the frames a download holds. A hook that
+/// answers at its first poll leaves those frames where they are. One that waits has them written by `flush` first, so
+/// that pacing holds no packet back longer than it did one packet at a time, and it is polled on while that write
+/// waits on the client: what a hook holds for its turn, such as a lock on a budget that sessions share, is free as
+/// soon as it answers, whatever that client reads.
+///
+/// `flush` resolves to whether the stream took the frames. Returns whether the packet may go on: when the stream did
+/// not take them, the hook is dropped without its answer.
+pub(crate) async fn pace(hook: impl Future<Output = ()>, flush: impl Future<Output = bool>) -> bool {
+    let (mut hook, mut flush) = (pin!(hook), pin!(flush));
+    let (mut waits, mut flushing, mut flushed) = (true, false, false);
+    poll_fn(|cx| {
+        // never polled again once it answered
+        if waits {
+            waits = hook.as_mut().poll(cx).is_pending();
+        }
+        // a write that began runs to its end, also once the hook answered
+        flushing |= waits;
+        if flushing && !flushed {
+            match flush.as_mut().poll(cx) {
+                Poll::Ready(true) => flushed = true,
+                Poll::Ready(false) => return Poll::Ready(false),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        match waits {
+            true => Poll::Pending,
+            false => Poll::Ready(true),
+        }
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use tokio::sync::{Notify, Semaphore};
+
     use super::*;
 
     #[test]
@@ -80,5 +122,86 @@ mod tests {
         let mut busy = Busy::new(start);
         assert!(!busy.read(10, at(20_000)));
         assert!(!busy.read(1, at(20_100)));
+    }
+
+    /// A hook that takes a turn, waits under it for a permit, and gives the turn back when it answers or is dropped.
+    async fn hook(turn: &tokio::sync::Mutex<()>, permits: &Semaphore, answered: &AtomicUsize) {
+        let _turn = turn.lock().await;
+        permits.acquire().await.unwrap().forget();
+        answered.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_answers_at_once_leaves_the_frames_unwritten() {
+        let (turn, permits, answered) = (tokio::sync::Mutex::new(()), Semaphore::new(1), AtomicUsize::new(0));
+        let flushes = AtomicUsize::new(0);
+        let flush = async {
+            flushes.fetch_add(1, Ordering::Relaxed);
+            true
+        };
+        assert!(pace(hook(&turn, &permits, &answered), flush).await);
+        assert_eq!((answered.load(Ordering::Relaxed), flushes.load(Ordering::Relaxed)), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_waits_is_polled_on_while_the_write_before_it_waits() {
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        let (permits, answered) = (Arc::new(Semaphore::new(0)), Arc::new(AtomicUsize::new(0)));
+        let stream = Arc::new(Notify::new());
+        let paced = {
+            let (turn, permits, answered, stream) = (turn.clone(), permits.clone(), answered.clone(), stream.clone());
+            tokio::spawn(async move {
+                let flush = async {
+                    stream.notified().await;
+                    true
+                };
+                pace(hook(&turn, &permits, &answered), flush).await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(turn.try_lock().is_err(), "the hook holds its turn while it waits");
+
+        // The hook answers while the stream takes nothing: its turn is free, and the packet still waits for the write.
+        permits.add_permits(1);
+        tokio::task::yield_now().await;
+        assert_eq!(answered.load(Ordering::Relaxed), 1);
+        assert!(turn.try_lock().is_ok(), "the hook kept its turn while the write waited");
+        assert!(!paced.is_finished());
+
+        stream.notify_one();
+        assert!(paced.await.unwrap());
+        assert_eq!(answered.load(Ordering::Relaxed), 1, "the hook was polled after it answered");
+    }
+
+    #[tokio::test]
+    async fn a_hook_is_waited_for_once_the_write_before_it_ended_and_dropped_when_that_write_fails() {
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        let (permits, answered) = (Arc::new(Semaphore::new(0)), Arc::new(AtomicUsize::new(0)));
+        let paced = {
+            let (turn, permits, answered) = (turn.clone(), permits.clone(), answered.clone());
+            tokio::spawn(async move { pace(hook(&turn, &permits, &answered), async { true }).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!paced.is_finished(), "the packet went on before its hook answered");
+        permits.add_permits(1);
+        assert!(paced.await.unwrap());
+
+        let stream = Arc::new(Notify::new());
+        let failed = {
+            let (turn, permits, answered, stream) = (turn.clone(), permits.clone(), answered.clone(), stream.clone());
+            tokio::spawn(async move {
+                let flush = async {
+                    stream.notified().await;
+                    false
+                };
+                pace(hook(&turn, &permits, &answered), flush).await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(turn.try_lock().is_err());
+        stream.notify_one();
+        assert!(!failed.await.unwrap());
+        assert!(turn.try_lock().is_ok(), "a hook dropped without its answer gives its turn back");
+        assert_eq!(answered.load(Ordering::Relaxed), 1, "the hook of the failed write answered");
     }
 }

@@ -1,12 +1,9 @@
 //! A UDP socket: the socket the relay holds for a client, and the two pumps between it and the client.
 
 use std::collections::HashMap;
-use std::future::{poll_fn, Future};
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::pin::pin;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 
 use anyhow::{anyhow, bail, Result};
 use socket2::{SockAddr, SockRef};
@@ -17,7 +14,7 @@ use tokio::time::Instant;
 use tracing::debug;
 use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket, UdpOption, UdpPacket, MAX_UDP_PAYLOAD_BYTES};
 
-use crate::batch::{Busy, BATCH_BYTES, BATCH_PACKETS as BATCH_DATAGRAMS, BUSY_PAUSE};
+use crate::batch::{pace, Busy, BATCH_BYTES, BATCH_PACKETS as BATCH_DATAGRAMS, BUSY_PAUSE};
 use crate::flow::UDP_LIFE;
 use crate::hairpin::{Hairpin, Lease};
 use crate::metrics::{Counter, Metrics};
@@ -150,19 +147,10 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                         return;
                     }
                     metrics.add(Counter::BytesDown, size as u64);
-                    // A hook that waits has the batch written first, so pacing holds no datagram back longer than it
-                    // did one datagram at a time.
-                    if batch.is_empty() {
-                        session.policy.relayed(Direction::Down, size).await;
-                    } else {
-                        let mut paced = pin!(session.policy.relayed(Direction::Down, size));
-                        if poll_fn(|cx| Poll::Ready(paced.as_mut().poll(cx).is_pending())).await {
-                            if !batch.write(stream.as_mut(), metrics, socket).await {
-                                metrics.count(Counter::UdpDeliverFailed);
-                                return;
-                            }
-                            paced.await;
-                        }
+                    let paced = session.policy.relayed(Direction::Down, size);
+                    if !pace(paced, batch.write(stream.as_mut(), metrics, socket)).await {
+                        metrics.count(Counter::UdpDeliverFailed);
+                        return;
                     }
                     if lease().is_some_and(|lease| !hairpin.is_live(&lease)) && udp.peer_addr().is_ok() {
                         debug!(socket, "the relay socket a UDP socket is connected to closed, so it closes too");
@@ -395,10 +383,6 @@ struct Batch {
 }
 
 impl Batch {
-    fn is_empty(&self) -> bool {
-        self.frames.is_empty()
-    }
-
     fn has_capacity(&self) -> bool {
         self.frames.capacity() > 0
     }
@@ -685,7 +669,7 @@ fn endpoint(address: SocketAddr) -> (IpAddr, u16) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, DuplexStream};
@@ -2023,6 +2007,108 @@ mod tests {
         assert_eq!(harness.metric(Counter::UdpDeliverFailed), 3);
         assert_eq!(harness.metric(Counter::UdpBytesDelivered), 0);
         assert_eq!(harness.handle.policy.paced().len(), 3);
+    }
+
+    /// What sessions that pace in turn share: the turn, the tokens, and the calls made.
+    struct Bucket {
+        turn: tokio::sync::Mutex<()>,
+        tokens: Semaphore,
+        calls: AtomicUsize,
+    }
+
+    /// A policy whose sessions pace on one bucket in turn, as a relay with one budget for several sessions may: a call
+    /// takes the turn, waits under it for a token, and gives the turn back when it returns.
+    struct Turns(Arc<Bucket>);
+
+    impl Session for Turns {
+        type Permit = ();
+
+        fn open_socket(&self, _kind: SocketKind) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        fn check_egress(&self, _proto: Proto, _target: SocketAddr) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        fn check_bind(&self, _proto: Proto, _local: SocketAddr) -> Result<(), Refusal> {
+            Ok(())
+        }
+
+        async fn relayed(&self, direction: Direction, _bytes: usize) {
+            if direction == Direction::Down {
+                self.0.calls.fetch_add(1, Ordering::Relaxed);
+                let _turn = self.0.turn.lock().await;
+                self.0.tokens.acquire().await.expect("the bucket stays open").forget();
+            }
+        }
+    }
+
+    const TURN_PAYLOAD: usize = 1000;
+    /// The datagrams of `TURN_PAYLOAD` bytes a socket's stream holds unread: 64 frames of 1019 bytes, which leave room
+    /// for 320 bytes more.
+    const TURN_FIT: usize = STREAM_BUFFER / (4 + 4 + 7 + 4 + TURN_PAYLOAD);
+
+    /// Two sockets that pace on one bucket, and a peer. The first socket's client reads nothing: its stream is full,
+    /// the relay waits on it to write one datagram more, and the hook of the datagram behind that one holds the turn
+    /// and waits for a token.
+    async fn a_hook_holding_the_turn_behind_a_write_that_waits(
+    ) -> (Arc<Bucket>, [Harness<Turns>; 2], [UdpStream; 2], SocketAddr, UdpSocket, SocketAddr) {
+        let bucket =
+            Arc::new(Bucket { turn: Default::default(), tokens: Semaphore::new(0), calls: AtomicUsize::new(0) });
+        let (mut stalled, stalled_local, stalled_stream) = Opening::new(Turns(bucket.clone())).bind().await;
+        assert_eq!(stalled.set(2, UdpOption::RecvBufferSize(256 * 1024)).await, RelayPacket::Ok { id: 2 });
+        let (reading, reading_local, reading_stream) = Opening::new(Turns(bucket.clone())).bind().await;
+        let (peer, peer_address) = outside().await;
+
+        bucket.tokens.add_permits(TURN_FIT);
+        for _ in 0..TURN_FIT {
+            peer.send_to(&[0; TURN_PAYLOAD], stalled_local).await.unwrap();
+        }
+        until(|| stalled.metric(Counter::UdpBytesDelivered) == (TURN_FIT * TURN_PAYLOAD) as u64).await;
+
+        // Two more and one token. The first waits for the token and passes. The hook of the second takes the turn and
+        // waits for a token, so the relay writes the first, which the full stream does not take.
+        peer.send_to(&[1; TURN_PAYLOAD], stalled_local).await.unwrap();
+        peer.send_to(&[2; TURN_PAYLOAD], stalled_local).await.unwrap();
+        until(|| bucket.calls.load(Ordering::Relaxed) == TURN_FIT + 1).await;
+        bucket.tokens.add_permits(1);
+        until(|| bucket.calls.load(Ordering::Relaxed) == TURN_FIT + 2).await;
+        assert!(bucket.turn.try_lock().is_err(), "the hook that waits holds the turn");
+        assert_eq!(stalled.metric(Counter::UdpBytesDelivered), (TURN_FIT * TURN_PAYLOAD) as u64);
+        (bucket, [stalled, reading], [stalled_stream, reading_stream], reading_local, peer, peer_address)
+    }
+
+    // In 0.6.2 the hook was polled once, then only the write: the turn stayed with a hook nobody polled for as long
+    // as the first client read nothing, and every socket on the bucket stopped.
+    #[tokio::test]
+    async fn a_client_that_does_not_read_one_socket_does_not_keep_the_pacing_turn_from_another_socket() {
+        let (bucket, [stalled, _reading], [_never_read, mut stream], local, peer, peer_address) =
+            a_hook_holding_the_turn_behind_a_write_that_waits().await;
+
+        // Tokens for everyone: the hook answers while the write before it still waits, and gives the turn back.
+        bucket.tokens.add_permits(1000);
+        peer.send_to(b"for the other", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), b"for the other".to_vec()));
+        assert_eq!(stalled.metric(Counter::UdpBytesDelivered), (TURN_FIT * TURN_PAYLOAD) as u64, "it still waits");
+    }
+
+    #[tokio::test]
+    async fn a_datagram_whose_hook_answered_while_the_write_before_it_waited_goes_out_behind_that_write() {
+        let (bucket, [stalled, _reading], [mut stalled_stream, mut stream], local, peer, peer_address) =
+            a_hook_holding_the_turn_behind_a_write_that_waits().await;
+        bucket.tokens.add_permits(1000);
+        peer.send_to(b"for the other", local).await.unwrap();
+        assert_eq!(stream.next().await, (Some(peer_address), b"for the other".to_vec()));
+
+        // The first client reads at last: all it was sent comes, in the order it came.
+        for index in 0..TURN_FIT + 2 {
+            let mark = index.saturating_sub(TURN_FIT - 1) as u8;
+            assert_eq!(stalled_stream.next().await, (Some(peer_address), vec![mark; TURN_PAYLOAD]), "datagram {index}");
+        }
+        until(|| stalled.metric(Counter::UdpBytesDelivered) == ((TURN_FIT + 2) * TURN_PAYLOAD) as u64).await;
+        assert_eq!(bucket.calls.load(Ordering::Relaxed), TURN_FIT + 3, "one call for each datagram");
+        assert_eq!(stalled.metric(Counter::UdpDeliverFailed), 0);
     }
 
     #[tokio::test]

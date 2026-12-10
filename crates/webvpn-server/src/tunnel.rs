@@ -1,13 +1,10 @@
 //! An IP tunnel: the end a forwarder gave a client, and the pumps between it and the tunnel's stream.
 
 use std::collections::VecDeque;
-use std::future::{poll_fn, Future};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
-use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 
 use anyhow::{bail, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15,7 +12,7 @@ use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Instant};
 use webvpn_proto::{ip, ClientPacket, ErrorCode, RelayPacket};
 
-use crate::batch::{Busy, BATCH_BYTES, BATCH_PACKETS, BUSY_PAUSE};
+use crate::batch::{pace, Busy, BATCH_BYTES, BATCH_PACKETS, BUSY_PAUSE};
 use crate::flow::{Flows, MAX_FLOWS};
 use crate::held::Watched;
 use crate::metrics::{Counter, Metrics};
@@ -472,16 +469,8 @@ async fn write_downloads<W: SendHalf, S: Session>(
             // policy that paces waits here, any earlier frames flush first and this packet keeps its place in the
             // queue, so the queue fills and drops the newest, and the forwarder's channel stays empty.
             metrics.add(Counter::BytesDown, packet.len() as u64);
-            if batch.is_empty() {
-                policy.relayed(Direction::Down, packet.len()).await;
-            } else {
-                let mut paced = pin!(policy.relayed(Direction::Down, packet.len()));
-                if poll_fn(|cx| Poll::Ready(paced.as_mut().poll(cx).is_pending())).await {
-                    if !batch.write(to_client, metrics).await {
-                        return;
-                    }
-                    paced.await;
-                }
+            if !pace(policy.relayed(Direction::Down, packet.len()), batch.write(to_client, metrics)).await {
+                return;
             }
             batch.add(&packet, reservation);
             if taken == BATCH_PACKETS {
@@ -528,10 +517,6 @@ struct Batch {
 }
 
 impl Batch {
-    fn is_empty(&self) -> bool {
-        self.frames.is_empty()
-    }
-
     fn has_capacity(&self) -> bool {
         self.frames.capacity() > 0 || self.reservations.capacity() > 0
     }
@@ -618,6 +603,7 @@ mod tests {
     use std::net::{IpAddr, SocketAddr};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::task::Poll;
     use std::time::Duration;
 
     use tokio::io::{AsyncRead, DuplexStream};
@@ -656,6 +642,9 @@ mod tests {
         pace_down: Arc<Mutex<Option<Duration>>>,
         /// When set, each downward `relayed` call blocks on this semaphore instead of a sleep.
         pace_down_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
+        /// When set, a downward call waits on its gate under this turn, which it keeps until it returns, as a policy
+        /// whose sessions pace on one budget in turn.
+        pace_down_turn: Arc<Mutex<Option<Arc<tokio::sync::Mutex<()>>>>>,
         /// The same for each packet from the client.
         pace_up: Arc<Mutex<Option<Duration>>>,
         /// When set, it keeps no tunnel once the session gave its identity up.
@@ -719,12 +708,16 @@ mod tests {
             metered.fetch_add(bytes, Ordering::SeqCst);
             let pace = if direction == Direction::Up { &self.pace_up } else { &self.pace_down };
             let pace = *pace.lock().unwrap();
-            let gate = if direction == Direction::Down {
-                self.pace_down_gate.lock().unwrap().clone()
+            let (gate, turn) = if direction == Direction::Down {
+                (self.pace_down_gate.lock().unwrap().clone(), self.pace_down_turn.lock().unwrap().clone())
             } else {
-                None
+                (None, None)
             };
             async move {
+                let _turn = match &turn {
+                    Some(turn) => Some(turn.lock().await),
+                    None => None,
+                };
                 if let Some(gate) = gate {
                     gate.acquire().await.unwrap().forget();
                 } else if let Some(pace) = pace {
@@ -2101,6 +2094,53 @@ mod tests {
         }
         assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
         eventually(|| harness.count(Counter::IpPacketsDown) == fitted + 2).await;
+    }
+
+    // As a UDP socket's: a hook that waits is polled on while the write before it waits on the client, so the turn it
+    // holds is free once it answers, and the packet it answered for goes out behind that write.
+    #[tokio::test]
+    async fn a_client_that_does_not_read_one_tunnel_does_not_keep_the_pacing_turn_from_another_tunnel() {
+        const PACKET: usize = 1000;
+        // 65 frames of 1002 bytes, which leave the stream room for 406 bytes more
+        const FIT: usize = testing::STREAM_BUFFER / (FRAME_HEAD_BYTES + PACKET);
+        let config = Config { max_tunnels_per_session: 2, ..Config::default() };
+        let mut harness = start(config, Some(TestForwarder::new(MTU, 2)), Auth::None, false).await;
+        let (mut stalled, mut reading) = (harness.open(1, 0).await, harness.open(2, 1).await);
+        stalled.send(&udp_from(0)).await;
+        reading.send(&udp_from(1)).await;
+        harness.forwarder.sent(2).await;
+        let (gate, turn) = (Arc::new(Semaphore::new(FIT)), Arc::new(tokio::sync::Mutex::new(())));
+        *harness.policy.pace_down_gate.lock().unwrap() = Some(gate.clone());
+        *harness.policy.pace_down_turn.lock().unwrap() = Some(turn.clone());
+
+        for index in 0..FIT as u16 {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, PACKET)));
+        }
+        eventually(|| harness.count(Counter::IpPacketsDown) == FIT as u64).await;
+
+        // Two more and one token. The first waits for the token and passes. The hook of the second takes the turn and
+        // waits for a token, so the relay writes the first, which the full stream does not take.
+        for index in [FIT, FIT + 1] {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index as u16, PACKET)));
+        }
+        eventually(|| harness.policy.metered()[1] == (FIT + 1) * PACKET).await;
+        gate.add_permits(1);
+        eventually(|| harness.policy.metered()[1] == (FIT + 2) * PACKET).await;
+        assert!(turn.try_lock().is_err(), "the hook that waits holds the turn");
+        assert_eq!(harness.count(Counter::IpPacketsDown), FIT as u64);
+
+        // Tokens for everyone: the hook answers while the write before it still waits, and gives the turn back.
+        gate.add_permits(1000);
+        assert!(harness.forwarder.deliver(1, toward_client(1, 7, 100)));
+        assert_eq!(reading.next().await, toward_client(1, 7, 100));
+        assert_eq!(harness.count(Counter::IpPacketsDown), FIT as u64 + 1, "the first tunnel still waits");
+
+        // The first client reads at last: all it was sent comes, in the order it came.
+        for index in 0..FIT as u16 + 2 {
+            assert_eq!(stalled.next().await, toward_client(0, index, PACKET));
+        }
+        eventually(|| harness.count(Counter::IpPacketsDown) == FIT as u64 + 3).await;
+        assert_eq!(harness.policy.metered()[1], (FIT + 2) * PACKET + 100, "one call for each packet");
     }
 
     #[tokio::test(start_paused = true)]
