@@ -538,9 +538,13 @@ impl Batch {
     }
 
     fn add(&mut self, packet: &[u8], reservation: OwnedSemaphorePermit) {
-        if !self.frames.is_empty() && self.frames.capacity() < BATCH_BYTES {
-            self.frames.reserve_exact(BATCH_BYTES - self.frames.len());
-        }
+        // Room is taken exactly, for one frame in an empty batch and up to the bound once a second one joins it. Left
+        // to grow by itself the buffer doubles, past the bound when it was kept from a frame of over half the bound.
+        let room = match self.frames.is_empty() {
+            true => FRAME_HEAD_BYTES + packet.len(),
+            false => BATCH_BYTES.saturating_sub(self.frames.len()),
+        };
+        self.frames.reserve_exact(room);
         ip::encode(packet, &mut self.frames);
         match &mut self.reservation {
             Some(held) => held.merge(reservation),
@@ -1971,6 +1975,29 @@ mod tests {
         assert_eq!((batch.packets, sem.available_permits()), (0, QUEUE_BYTES));
         drop(open_send);
         assert_eq!(read.await.unwrap(), FRAME_HEAD_BYTES + jumbo.len());
+    }
+
+    // As a UDP socket's: a batch keeps its buffer between the writes of one wake, and a busy tunnel's between wakes.
+    #[tokio::test]
+    async fn a_batch_that_kept_its_buffer_stays_within_its_bound_for_a_larger_packet() {
+        let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
+        let place = |bytes: u32| budget.clone().try_acquire_many_owned(bytes).unwrap();
+        let (mut stream, _client) = tokio::io::duplex(1 << 20);
+        let (mut batch, metrics) = (Batch::default(), Metrics::default());
+
+        batch.add(&[1; 9000], place(9000));
+        assert_eq!(batch.frames.capacity(), FRAME_HEAD_BYTES + 9000);
+        // the next packet does not fit beside it, so the writer writes the batch, which keeps its buffer
+        assert!(!batch.fits(12_000));
+        assert!(batch.write(&mut stream, &metrics).await);
+        assert!(batch.has_capacity() && batch.fits(12_000));
+
+        batch.add(&[2; 12_000], place(12_000));
+        let (held, room) = (batch.frames.len(), batch.frames.capacity());
+        assert!(room <= BATCH_BYTES, "a frame of {held} bytes took a buffer of {room} bytes, over a batch's bound");
+        // a second joins it: the buffer is the bound, and stays it
+        batch.add(&[3; 100], place(100));
+        assert_eq!(batch.frames.capacity(), BATCH_BYTES);
     }
 
     // As when each packet was a write of its own: a packet keeps its place in the queue until the stream took it, so

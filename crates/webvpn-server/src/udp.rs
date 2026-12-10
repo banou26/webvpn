@@ -396,9 +396,13 @@ impl Batch {
     }
 
     fn add(&mut self, packet: &UdpPacket) {
-        if !self.frames.is_empty() && self.frames.capacity() < BATCH_BYTES {
-            self.frames.reserve_exact(BATCH_BYTES - self.frames.len());
-        }
+        // Room is taken exactly, for one frame in an empty batch and up to the bound once a second one joins it. Left
+        // to grow by itself the buffer doubles, past the bound when it was kept from a frame of over half the bound.
+        let room = match self.frames.is_empty() {
+            true => FRAME_HEAD_BYTES + packet.data.len(),
+            false => BATCH_BYTES.saturating_sub(self.frames.len()),
+        };
+        self.frames.reserve_exact(room);
         packet.encode_framed(&mut self.frames);
         self.datagrams += 1;
         self.payload += packet.data.len() as u64;
@@ -2277,6 +2281,31 @@ mod tests {
         drop(relay_send);
         assert_eq!(metrics.get(Counter::UdpBytesDelivered), delivered + 65_536);
         assert!(read.await.unwrap() > delivered as usize + 65_536);
+    }
+
+    // A batch keeps its buffer between the writes of one wake, and a busy socket's between wakes.
+    #[tokio::test]
+    async fn a_batch_that_kept_its_buffer_stays_within_its_bound_for_a_larger_frame() {
+        let remote = Some(sa("192.0.2.1:443"));
+        let (mut relay_send, _client_recv) = tokio::io::duplex(1 << 20);
+        let metrics = Metrics::default();
+        let mut batch = Batch::default();
+
+        let first = vec![1; 40_000];
+        batch.add(&UdpPacket { socket: SOCKET, remote, data: &first });
+        assert!(batch.frames.capacity() <= FRAME_HEAD_BYTES + first.len());
+        // the next datagram does not fit beside it, so the download writes the batch, which keeps its buffer
+        let second = vec![2; 50_000];
+        assert!(!batch.fits(second.len()));
+        assert!(batch.write(Some(&mut relay_send), &metrics, SOCKET).await);
+        assert!(batch.has_capacity() && batch.fits(second.len()));
+
+        batch.add(&UdpPacket { socket: SOCKET, remote, data: &second });
+        let (held, room) = (batch.frames.len(), batch.frames.capacity());
+        assert!(room <= BATCH_BYTES, "a frame of {held} bytes took a buffer of {room} bytes, over a batch's bound");
+        // a third joins them: the buffer is the bound, and stays it
+        batch.add(&UdpPacket { socket: SOCKET, remote, data: &[3; 100] });
+        assert_eq!(batch.frames.capacity(), BATCH_BYTES);
     }
 
     #[tokio::test(flavor = "current_thread")]
