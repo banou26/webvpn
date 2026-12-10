@@ -284,7 +284,7 @@ async fn run<T: Transport, S: Session>(
                 Ok(reservation) => {
                     let count = queued_packets.fetch_add(1, Ordering::AcqRel) + 1;
                     if queue.send((packet, reservation)).is_ok() {
-                        let needs_flush = queue_needs_flush(count, budget.available_permits());
+                        let needs_flush = queue_needs_flush(count, budget.available_permits(), mtu);
                         if needs_flush {
                             flush.notify_waiters();
                         }
@@ -312,7 +312,7 @@ async fn run<T: Transport, S: Session>(
         &mut send,
         &*session.policy,
         metrics,
-        &budget,
+        (&budget, mtu),
         &queued_packets,
         &flush,
         queued,
@@ -425,16 +425,19 @@ async fn run<T: Transport, S: Session>(
     session.answer_left(&mut requests).await;
 }
 
-/// Wakes a busy tunnel's pause before the short queue fills and drops a burst.
-fn queue_needs_flush(queued_packets: usize, available_permits: usize) -> bool {
-    queued_packets >= BATCH_PACKETS || available_permits <= QUEUE_BYTES / 2
+/// Wakes a busy tunnel's pause before the short queue fills and drops a burst: at a wake's worth of packets, at half
+/// the queue, and once the queue has no room left for a packet of the tunnel's `mtu`, which comes first on a tunnel
+/// whose mtu is over half the queue.
+fn queue_needs_flush(queued_packets: usize, available_permits: usize, mtu: usize) -> bool {
+    queued_packets >= BATCH_PACKETS || available_permits <= QUEUE_BYTES / 2 || available_permits < mtu
 }
 
+/// Writes a tunnel's queued packets to its stream. `budget` is the queue's room, with the tunnel's mtu.
 async fn write_downloads<W: SendHalf, S: Session>(
     to_client: &mut W,
     policy: &S,
     metrics: &Metrics,
-    budget: &Arc<Semaphore>,
+    (budget, mtu): (&Arc<Semaphore>, usize),
     queued_packets: &AtomicUsize,
     flush: &Notify,
     mut queued: mpsc::UnboundedReceiver<(Vec<u8>, OwnedSemaphorePermit)>,
@@ -504,7 +507,7 @@ async fn write_downloads<W: SendHalf, S: Session>(
             let wake = flush.notified();
             tokio::pin!(wake);
             wake.as_mut().enable();
-            if !queue_needs_flush(queued_packets.load(Ordering::Acquire), budget.available_permits()) {
+            if !queue_needs_flush(queued_packets.load(Ordering::Acquire), budget.available_permits(), mtu) {
                 tokio::select! {
                     biased;
                     () = wake => {}
@@ -2064,7 +2067,7 @@ mod tests {
         }
         drop(queue);
 
-        write_downloads(&mut send, &policy, &metrics, &budget, &queued_packets, &flush, rx).await;
+        write_downloads(&mut send, &policy, &metrics, (&budget, MTU.into()), &queued_packets, &flush, rx).await;
         drop(send);
         for want in &expected {
             assert_eq!(read_frame(&mut recv).await.as_ref(), Some(want));
@@ -2249,6 +2252,57 @@ mod tests {
         assert_eq!(harness.count(Counter::BytesDown), u64::from(WARMUP) * 64 + (COUNT * 400) as u64);
     }
 
+    // On a tunnel whose mtu is over half the queue, a packet may find no room while over half the queue is free: the
+    // pause of a busy tunnel then ends at the packet before it, which leaves less room than the mtu. Woken at half
+    // the queue alone, the writer slept on, and the second packet was dropped with one packet ahead of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_packet_over_half_the_queue_is_not_dropped_while_a_busy_tunnel_pauses() {
+        const JUMBO_MTU: u16 = 60_000;
+        let forwarder = TestForwarder::new(JUMBO_MTU, 1);
+        let mut harness = start(Config::default(), Some(forwarder), Auth::None, false).await;
+        let RelayPacket::IpTunnel { socket, mtu, .. } = harness.ask(ClientPacket::IpOpen { id: 1 }).await else {
+            panic!("the open was not answered with its tunnel");
+        };
+        assert_eq!(mtu, JUMBO_MTU);
+        let stream = harness.client.next_stream().await;
+        let (mut send, mut recv) = (stream.send.expect("a tunnel's stream goes both ways"), stream.recv);
+        let mut named = [0; 4];
+        recv.read_exact(&mut named).await.unwrap();
+        assert_eq!(u32::from_be_bytes(named), socket);
+        let mut frame = Vec::new();
+        ip::encode(&udp_from(0), &mut frame);
+        send.write_all(&frame).await.unwrap();
+        harness.forwarder.sent(1).await;
+
+        // made busy as in `busy_download_wakes_early_for_bursts_with_zero_queue_drops`
+        assert!(harness.forwarder.deliver(0, toward_client(0, 0, 64)));
+        assert_eq!(read_frame(&mut recv).await.unwrap().len(), 64);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        for index in 1..12u16 {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, 64)));
+            assert_eq!(read_frame(&mut recv).await.unwrap().len(), 64);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(harness.forwarder.deliver(0, toward_client(0, 12, 64)));
+        assert_eq!(read_frame(&mut recv).await.unwrap().len(), 64);
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+
+        // 30,000 bytes leave 35,536 of the queue free, over half of it and under the mtu. 40,000 more need room.
+        let paused_at = Instant::now();
+        for (index, bytes) in [(13, 30_000), (14, 40_000)] {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, bytes)));
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(read_frame(&mut recv).await.unwrap().len(), 30_000);
+        assert_eq!(harness.count(Counter::IpDroppedQueueFull), 0, "dropped with one packet ahead of it");
+        assert_eq!(read_frame(&mut recv).await.unwrap().len(), 40_000);
+        assert_eq!(Instant::now(), paused_at, "the packets waited for the pause to end");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn busy_pause_wakes_immediately_when_flush_threshold_hits() {
         let (mut send, mut recv, writes) = testing::recording(256 * 1024);
@@ -2263,7 +2317,7 @@ mod tests {
         let qp = queued_packets.clone();
         let fl = flush.clone();
         let writer = tokio::spawn(async move {
-            write_downloads(&mut send, &policy, &metrics, &b, &qp, &fl, rx).await;
+            write_downloads(&mut send, &policy, &metrics, (&b, MTU.into()), &qp, &fl, rx).await;
         });
 
         let push = |seq: u16, len: usize| {
