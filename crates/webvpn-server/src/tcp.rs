@@ -808,7 +808,7 @@ pub(crate) mod tests {
     }
 
     /// What the peer reads until its end: the byte count at a clean end, the error at a reset.
-    async fn count_until_end(mut peer: TcpStream) -> std::io::Result<usize> {
+    async fn count_until_end(mut peer: impl AsyncRead + Unpin) -> std::io::Result<usize> {
         let mut buf = vec![0; 64 * 1024];
         let mut total = 0;
         loop {
@@ -1309,15 +1309,25 @@ pub(crate) mod tests {
         // paced to 1 MiB a second, so the limit lands while the peer keeps up with what it gets
         let paced = Probe { pace: Some(MIB as f64), ..Probe::open() };
         let Relayed { mut control, upload, peer, task, .. } = relayed(paced, pair(false).await, NO_RTT).await;
-        let peer = tokio::spawn(count_until_end(peer));
+        let (peer, mut toward_relay) = peer.into_split();
+        let mut peer = tokio::spawn(count_until_end(peer));
         // 10 MiB, which the pace moves in 10 seconds, past the limit
         let writer = flood(upload, 160);
         sleep(Duration::from_millis(200)).await;
 
         control.end(false).await;
         ends(task, DRAIN_LIMIT + WAIT).await;
-        let end = within(peer).await.unwrap();
-        assert_eq!(end.expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset);
+        let end = match timeout(WAIT, &mut peer).await {
+            Ok(end) => end,
+            // A loaded macOS loses a reset on its loopback now and then, 14 times in 960 runs beside 24 others, and
+            // nothing sends it again. A byte toward the socket the relay closed brings another. A socket the relay
+            // left open would take the byte and answer nothing, and a clean end would have come within the first wait.
+            Err(_) => {
+                let _ = toward_relay.write_all(b"x").await;
+                within(&mut peer).await
+            }
+        };
+        assert_eq!(end.unwrap().expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset);
         within(writer).await.unwrap();
     }
 
