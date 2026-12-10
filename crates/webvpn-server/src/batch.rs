@@ -22,6 +22,13 @@ const BUSY_SPAN: Duration = Duration::from_millis(1);
 /// connection's next packets carry what came meanwhile. tokio's timer ends a sleep at a millisecond tick, so this
 /// lasts 0.5 to 1.5 ms, 1 ms on average.
 pub(crate) const BUSY_PAUSE: Duration = Duration::from_micros(500);
+/// How long a download is not judged busy again once a pause brought it less than a busy rate, the first time and at
+/// the most: the time doubles each time the next pause brings as little, and starts over once a pause brought a busy
+/// rate. Such a download came fast only while the relay did not pause, as an exchange of one packet at a time does,
+/// whose next packet is sent once the last one arrived: paused after every read it would be held at 4,000 packets a
+/// second, and this way it pays one pause each time the doubt ends.
+const DOUBT_LEAST: Duration = Duration::from_millis(4);
+const DOUBT_MOST: Duration = Duration::from_millis(256);
 
 /// Whether a download is busy, from the packets it read over the last [`BUSY_SPAN`] or more, counted anew each time
 /// that much time passed.
@@ -29,11 +36,15 @@ pub(crate) struct Busy {
     since: Instant,
     read: u32,
     busy: bool,
+    /// Not busy before this time, whatever it reads.
+    doubted_until: Instant,
+    /// The doubt the next pause that brings too little is answered with.
+    doubt: Duration,
 }
 
 impl Busy {
     pub(crate) fn new(now: Instant) -> Self {
-        Self { since: now, read: 0, busy: false }
+        Self { since: now, read: 0, busy: false, doubted_until: now, doubt: DOUBT_LEAST }
     }
 
     /// Counts `read` packets more at `now`, and says whether the download is busy.
@@ -41,7 +52,16 @@ impl Busy {
         self.read = self.read.saturating_add(read as u32);
         let counted = now.saturating_duration_since(self.since);
         if counted >= BUSY_SPAN {
-            self.busy = counted <= BUSY_GAP * self.read;
+            let fast = counted <= BUSY_GAP * self.read;
+            if self.busy && fast {
+                self.doubt = DOUBT_LEAST;
+            } else if self.busy {
+                // Counted from when the pause began, so that a silence after it, as between two bursts, uses the
+                // doubt up: the next burst is judged anew.
+                self.doubted_until = self.since + self.doubt;
+                self.doubt = (self.doubt * 2).min(DOUBT_MOST);
+            }
+            self.busy = fast && now >= self.doubted_until;
             (self.since, self.read) = (now, 0);
         }
         self.busy
@@ -122,6 +142,146 @@ mod tests {
         let mut busy = Busy::new(start);
         assert!(!busy.read(10, at(20_000)));
         assert!(!busy.read(1, at(20_100)));
+    }
+
+    /// Where a download's packets come from, on a clock in microseconds.
+    trait Source {
+        /// The packets that wait at `now`, which the download takes, at most `most` of them.
+        fn take(&mut self, now: u64, most: usize) -> usize;
+        /// When the next packet comes, with none waiting now.
+        fn next(&self) -> Option<u64>;
+    }
+
+    /// Packets that come at their times whatever the download does.
+    struct Open(std::collections::VecDeque<u64>);
+
+    impl Source for Open {
+        fn take(&mut self, now: u64, most: usize) -> usize {
+            let waiting = self.0.iter().take_while(|at| **at <= now).count().min(most);
+            self.0.drain(..waiting);
+            waiting
+        }
+
+        fn next(&self) -> Option<u64> {
+            self.0.front().copied()
+        }
+    }
+
+    /// One packet at a time: the next one comes `round_trip` after the download took the last one, `left` times.
+    struct Exchange {
+        round_trip: u64,
+        next: u64,
+        left: usize,
+    }
+
+    impl Source for Exchange {
+        fn take(&mut self, now: u64, _most: usize) -> usize {
+            if self.left == 0 || self.next > now {
+                return 0;
+            }
+            (self.next, self.left) = (now + self.round_trip, self.left - 1);
+            1
+        }
+
+        fn next(&self) -> Option<u64> {
+            (self.left > 0).then_some(self.next)
+        }
+    }
+
+    /// Runs a download over `source` as the relay's loops do, with a pause of `pause` microseconds, and returns when
+    /// each pause began and when the last packet was taken.
+    fn pauses(mut source: impl Source, pause: u64) -> (Vec<u64>, u64) {
+        let start = Instant::now();
+        let mut busy = Busy::new(start);
+        let (mut now, mut ended, mut paused) = (0, 0, Vec::new());
+        loop {
+            let mut taken = source.take(now, BATCH_PACKETS);
+            if taken == 0 {
+                let Some(next) = source.next() else { return (paused, ended) };
+                now = next.max(now);
+                taken = source.take(now, BATCH_PACKETS);
+            }
+            ended = now;
+            if busy.read(taken, start + Duration::from_micros(now)) && taken < BATCH_PACKETS {
+                paused.push(now);
+                now += pause;
+            }
+        }
+    }
+
+    fn every(gap: u64, count: u64) -> Open {
+        Open((1..=count).map(|index| index * gap).collect())
+    }
+
+    #[test]
+    fn a_steady_stream_of_5000_to_100000_packets_a_second_pauses_after_every_read() {
+        for (rate, pause) in [(5_000, 1000), (5_000, 2000), (20_000, 1000), (100_000, 1000), (100_000, 2000)] {
+            let gap = 1_000_000 / rate;
+            let (paused, ended) = pauses(every(gap, rate), pause);
+            // busy from the first evaluation on, a millisecond in, and a pause after each read from then on
+            let expected = (ended - 1000) / pause;
+            assert!(paused[0] <= 1000 + gap, "{rate}/s: the first pause at {} us", paused[0]);
+            assert!(paused.len() as u64 >= expected, "{rate}/s: {} pauses of {pause} us in a second", paused.len());
+            assert!(paused.windows(2).all(|pair| pair[1] - pair[0] == pause), "{rate}/s: a read that did not pause");
+        }
+    }
+
+    #[test]
+    fn a_stream_in_bursts_pauses_in_every_burst() {
+        // 30 bursts a second, each of 20 packets over 3 ms, as the frames of a video are
+        let bursts = 30;
+        let packets = (0..bursts).flat_map(|burst| (0..20).map(move |index| burst * 33_000 + index * 150));
+        let (paused, _) = pauses(Open(packets.collect()), 1000);
+        for burst in 0..bursts {
+            let within = paused.iter().filter(|at| (burst * 33_000..burst * 33_000 + 4000).contains(at)).count();
+            assert!(within >= 2, "burst {burst} had {within} pauses: {paused:?}");
+        }
+    }
+
+    #[test]
+    fn an_exchange_of_one_packet_at_a_time_pays_a_pause_only_when_its_doubt_ends() {
+        // 10,000 exchanges a second while the relay does not pause, for a second of them
+        for pause in [1000, 2000] {
+            let (paused, ended) = pauses(Exchange { round_trip: 100, next: 0, left: 10_000 }, pause);
+            // 4, 8, 16, 32, 64, 128 and 256 ms of doubt are 508 ms, and each later pause comes 256 ms after the last
+            assert!((8..=10).contains(&paused.len()), "{} pauses, the first at {:?}", paused.len(), paused.first());
+            let gaps: Vec<u64> = paused.windows(2).map(|pair| (pair[1] - pair[0]) / 1000).collect();
+            assert!(gaps.windows(2).all(|pair| pair[1] >= pair[0]), "the doubt shrank: {gaps:?}");
+            assert!(gaps.iter().all(|gap| *gap <= 256 + 4), "a doubt past its ceiling: {gaps:?}");
+            assert!(ended <= 1_000_000 + 10 * pause, "the exchanges took {ended} us");
+        }
+    }
+
+    #[test]
+    fn a_doubt_doubles_until_a_pause_brings_a_busy_rate_and_then_starts_over() {
+        let start = Instant::now();
+        let at = |us: u64| start + Duration::from_micros(us);
+        let mut busy = Busy::new(start);
+        assert!(busy.read(5, at(1000)));
+        assert!(!busy.read(1, at(2000)), "the pause brought one packet");
+        assert!(!busy.read(5, at(3000)) && !busy.read(5, at(4000)), "doubted for 4 ms from when the pause began");
+        assert!(busy.read(5, at(5000)), "busy once the doubt ended");
+        assert!(!busy.read(1, at(6000)), "the pause brought one packet again");
+        assert!(!busy.read(40, at(12_000)), "doubted for 8 ms the second time");
+        assert!(busy.read(5, at(13_000)));
+        assert!(busy.read(5, at(14_000)), "the pause brought a busy rate");
+        assert!(!busy.read(1, at(15_000)));
+        assert!(!busy.read(5, at(16_000)) && !busy.read(5, at(17_000)));
+        assert!(busy.read(5, at(18_000)), "doubted for 4 ms again");
+
+        // The doubt has a ceiling: a pause every 256 ms at the least, for a download that reads fast between them.
+        let mut busy = Busy::new(start);
+        let (mut now, mut paused) = (0, Vec::new());
+        while now < 3_000_000 {
+            now += 1000;
+            if busy.read(5, at(now)) {
+                paused.push(now);
+                now += 1000;
+                assert!(!busy.read(1, at(now)));
+            }
+        }
+        let last = paused.windows(2).map(|pair| pair[1] - pair[0]).next_back().unwrap();
+        assert!((256_000..=258_000).contains(&last), "the last two pauses were {last} us apart");
     }
 
     /// A hook that takes a turn, waits under it for a permit, and gives the turn back when it answers or is dropped.

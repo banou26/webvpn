@@ -2143,6 +2143,29 @@ mod tests {
         assert_eq!(harness.policy.metered()[1], (FIT + 2) * PACKET + 100, "one call for each packet");
     }
 
+    // As a UDP socket's: one packet at a time, the next one 100 us after the client read the last one, comes at 10,000
+    // packets a second only while the relay does not pause, so a pause brings one packet and the tunnel is paused
+    // only now and then.
+    #[tokio::test(start_paused = true)]
+    async fn an_exchange_of_one_packet_at_a_time_is_paused_only_now_and_then() {
+        const EXCHANGES: u16 = 10_000;
+        const ROUND_TRIP: Duration = Duration::from_micros(100);
+        let mut harness = tunnelling(1).await;
+        let mut tunnel = harness.open(1, 0).await;
+        tunnel.send(&udp_from(0)).await;
+        harness.forwarder.sent(1).await;
+
+        let start = Instant::now();
+        for index in 0..EXCHANGES {
+            tokio::time::advance(ROUND_TRIP).await;
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, 100)));
+            assert_eq!(tunnel.next().await, toward_client(0, index, 100));
+        }
+        let (took, unpaused) = (start.elapsed(), ROUND_TRIP * u32::from(EXCHANGES));
+        assert!(took > unpaused, "the tunnel never counted as busy");
+        assert!(took <= unpaused.mul_f64(1.03), "{EXCHANGES} exchanges took {took:?}, and {unpaused:?} with no pause");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn busy_download_wakes_early_for_bursts_with_zero_queue_drops() {
         let mut harness = tunnelling(1).await;

@@ -669,6 +669,7 @@ fn endpoint(address: SocketAddr) -> (IpAddr, u16) {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -900,16 +901,18 @@ mod tests {
         }
 
         async fn next(&mut self) -> (Option<SocketAddr>, Vec<u8>) {
-            let read = async {
-                let mut length = [0; 4];
-                self.recv.read_exact(&mut length).await.unwrap();
-                let mut frame = vec![0; u32::from_be_bytes(length) as usize];
-                self.recv.read_exact(&mut frame).await.unwrap();
-                let packet = UdpPacket::decode(&frame).unwrap();
-                assert_eq!(packet.socket, SOCKET);
-                (packet.remote, packet.data.to_vec())
-            };
-            timeout(WAIT, read).await.expect("a packet in time")
+            timeout(WAIT, self.next_untimed()).await.expect("a packet in time")
+        }
+
+        /// The next packet, however long it takes to come: for a test under [`paused`].
+        async fn next_untimed(&mut self) -> (Option<SocketAddr>, Vec<u8>) {
+            let mut length = [0; 4];
+            self.recv.read_exact(&mut length).await.unwrap();
+            let mut frame = vec![0; u32::from_be_bytes(length) as usize];
+            self.recv.read_exact(&mut frame).await.unwrap();
+            let packet = UdpPacket::decode(&frame).unwrap();
+            assert_eq!(packet.socket, SOCKET);
+            (packet.remote, packet.data.to_vec())
         }
     }
 
@@ -1523,6 +1526,28 @@ mod tests {
         tokio::time::resume();
     }
 
+    /// Runs `run` with the runtime's clock paused, so that the clock tells what the relay slept: it moves only as `run`
+    /// advances it, and to the end of the relay's next sleep whenever the runtime has nothing left to do, which is at
+    /// once. A timeout of the runtime's would end at once too while `run` waits on a socket, so `run` uses none, and
+    /// the test fails when `run` takes a minute of real time.
+    async fn paused<F: Future>(run: F) -> F::Output {
+        let (expired, expiry) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            while !expired.is_closed() && started.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = expired.send(());
+        });
+        tokio::time::pause();
+        let output = tokio::select! {
+            output = run => output,
+            _ = expiry => panic!("a minute passed under the paused clock"),
+        };
+        tokio::time::resume();
+        output
+    }
+
     #[tokio::test]
     async fn under_the_default_policy_a_socket_takes_a_datagram_from_anyone() {
         let (harness, local, mut stream) = Opening::new(admitted(true)).bind().await;
@@ -2109,6 +2134,35 @@ mod tests {
         until(|| stalled.metric(Counter::UdpBytesDelivered) == ((TURN_FIT + 2) * TURN_PAYLOAD) as u64).await;
         assert_eq!(bucket.calls.load(Ordering::Relaxed), TURN_FIT + 3, "one call for each datagram");
         assert_eq!(stalled.metric(Counter::UdpDeliverFailed), 0);
+    }
+
+    // One datagram at a time: a peer answers each datagram the client sends, and the client sends the next one 100 us
+    // after it read the answer, as on a path with a short round trip. The datagrams come at 10,000 a second only while
+    // the relay does not pause, so a pause brings one of them. In 0.6.2 a socket that counted as busy paused after
+    // every read, which held this exchange at about 4,000 a second: it took 2.5 times as long as with no pause.
+    #[tokio::test]
+    async fn an_exchange_of_one_datagram_at_a_time_is_paused_only_now_and_then() {
+        const EXCHANGES: u32 = 10_000;
+        const ROUND_TRIP: Duration = Duration::from_micros(100);
+        let (_harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
+        let (echo, echo_address) = outside().await;
+
+        let took = paused(async {
+            let (start, mut buffer) = (Instant::now(), [0; 16]);
+            for index in 0..EXCHANGES {
+                tokio::time::advance(ROUND_TRIP).await;
+                stream.send(Some(echo_address), &index.to_be_bytes()).await;
+                let (size, from) = echo.recv_from(&mut buffer).await.unwrap();
+                assert_eq!((&buffer[..size], from), (&index.to_be_bytes()[..], local));
+                echo.send_to(&buffer[..size], from).await.unwrap();
+                assert_eq!(stream.next_untimed().await, (Some(echo_address), index.to_be_bytes().to_vec()));
+            }
+            start.elapsed()
+        })
+        .await;
+        let unpaused = ROUND_TRIP * EXCHANGES;
+        assert!(took > unpaused, "the socket never counted as busy");
+        assert!(took <= unpaused.mul_f64(1.03), "{EXCHANGES} exchanges took {took:?}, and {unpaused:?} with no pause");
     }
 
     #[tokio::test]
