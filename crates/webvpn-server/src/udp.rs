@@ -711,12 +711,16 @@ mod tests {
         up: Semaphore,
         down: Semaphore,
         paced: Mutex<Vec<(Direction, usize)>>,
+        /// What a pacing call does first once this many calls were made, once.
+        at_call: Mutex<Option<(usize, Act)>>,
     }
+
+    type Act = Box<dyn FnOnce() + Send>;
 
     impl Probe {
         fn with_gates(permits: usize) -> Self {
-            let gate = || Semaphore::new(permits);
-            Self { refuses: None, unasked: AtomicBool::new(true), up: gate(), down: gate(), paced: Mutex::default() }
+            let (gate, unasked, paced) = (|| Semaphore::new(permits), AtomicBool::new(true), Mutex::default());
+            Self { refuses: None, unasked, up: gate(), down: gate(), paced, at_call: Mutex::default() }
         }
 
         fn answers_only() -> Self {
@@ -768,7 +772,15 @@ mod tests {
         }
 
         async fn relayed(&self, direction: Direction, bytes: usize) {
-            self.paced.lock().unwrap().push((direction, bytes));
+            let calls = {
+                let mut paced = self.paced.lock().unwrap();
+                paced.push((direction, bytes));
+                paced.len()
+            };
+            let due = self.at_call.lock().unwrap().take_if(|(at, _)| *at == calls);
+            if let Some((_, act)) = due {
+                act();
+            }
             let gate = match direction {
                 Direction::Up => &self.up,
                 Direction::Down => &self.down,
@@ -879,6 +891,8 @@ mod tests {
     struct UdpStream {
         send: Option<DuplexStream>,
         recv: DuplexStream,
+        /// What the relay wrote on it, the socket id first.
+        writes: testing::Writes,
     }
 
     impl UdpStream {
@@ -887,7 +901,7 @@ mod tests {
         async fn take(client: &mut Client, opened: Opened) -> Self {
             let stream = client.next_stream().await;
             assert_eq!(stream.opened, opened);
-            let mut stream = Self { send: stream.send, recv: stream.recv };
+            let mut stream = Self { send: stream.send, recv: stream.recv, writes: stream.writes };
             let mut prefix = [0; 4];
             timeout(WAIT, stream.recv.read_exact(&mut prefix)).await.unwrap().unwrap();
             assert_eq!(u32::from_be_bytes(prefix), SOCKET);
@@ -927,6 +941,25 @@ mod tests {
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = udp.local_addr().unwrap();
         (udp, address)
+    }
+
+    /// A peer for the tests that need what it sent to be in the relay's socket before the relay runs again.
+    fn outside_blocking() -> (std::net::UdpSocket, SocketAddr) {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(WAIT)).unwrap();
+        let address = udp.local_addr().unwrap();
+        (udp, address)
+    }
+
+    /// Sends each of `datagrams` from `peer` to `to`, and returns once they are all in the socket at `to`: the
+    /// loopback interface hands over what it carries in order, and a datagram `peer` sent to itself behind them came.
+    /// Nothing else runs on the test's thread meanwhile, so the relay finds them together.
+    fn send_all(peer: &std::net::UdpSocket, to: SocketAddr, datagrams: impl IntoIterator<Item = Vec<u8>>) {
+        for datagram in datagrams {
+            peer.send_to(&datagram, to).unwrap();
+        }
+        peer.send_to(b"behind", peer.local_addr().unwrap()).unwrap();
+        assert_eq!(peer.recv(&mut [0; 8]).expect("the peer's own datagram in time"), 6);
     }
 
     async fn receive(udp: &UdpSocket) -> (Vec<u8>, SocketAddr) {
@@ -2306,6 +2339,156 @@ mod tests {
         // a third joins them: the buffer is the bound, and stays it
         batch.add(&UdpPacket { socket: SOCKET, remote, data: &[3; 100] });
         assert_eq!(batch.frames.capacity(), BATCH_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_socket_under_4000_datagrams_a_second_is_never_paused() {
+        let (_harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
+        let (peer, peer_address) = outside_blocking();
+        paused(async {
+            let start = Instant::now();
+            for round in 0..20u8 {
+                // two datagrams a millisecond, each read alone: a pause after the first would hold the second
+                for _ in 0..2 {
+                    send_all(&peer, local, [vec![round]]);
+                    assert_eq!(stream.next_untimed().await, (Some(peer_address), vec![round]));
+                }
+                assert_eq!(start.elapsed(), Duration::from_millis(round.into()), "the relay slept: the socket paused");
+                tokio::time::advance(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+    }
+
+    const BUSY_ROUND: u8 = 16;
+
+    /// Sends a round of `BUSY_ROUND` datagrams that reach the socket together, and reads them.
+    async fn round(peer: &std::net::UdpSocket, local: SocketAddr, stream: &mut UdpStream, round: u8) {
+        send_all(peer, local, (0..BUSY_ROUND).map(|index| vec![round, index]));
+        for index in 0..BUSY_ROUND {
+            assert_eq!(stream.next_untimed().await.1, [round, index]);
+        }
+    }
+
+    /// Under [`paused`]: makes a socket's download count as busy. It has then read a round of datagrams at one wake,
+    /// written them at once, and waits in its pause with the batch's buffer kept.
+    async fn make_busy(peer: &std::net::UdpSocket, local: SocketAddr, stream: &mut UdpStream) {
+        // A first read ends the count that began with the socket, a round is counted with the clock held, and the
+        // round that comes a millisecond later finds 4,000 a second or more.
+        send_all(peer, local, [vec![0]]);
+        assert_eq!(stream.next_untimed().await.1, [0]);
+        round(peer, local, stream, 0).await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        round(peer, local, stream, 1).await;
+    }
+
+    // The clock moves only as the relay sleeps: 500 us, which tokio ends 1 or 2 ms later on a thread nothing else
+    // wakes. A round comes while the socket pauses, and is read at one wake once the pause ended.
+    #[tokio::test]
+    async fn a_busy_socket_is_read_once_a_pause_and_a_pause_lasts_a_millisecond_or_two() {
+        const ROUNDS: u8 = 10;
+        let (_harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
+        let (peer, _) = outside_blocking();
+        paused(async {
+            make_busy(&peer, local, &mut stream).await;
+            let (start, written) = (Instant::now(), stream.writes.count());
+            for at in 0..ROUNDS {
+                round(&peer, local, &mut stream, 2 + at).await;
+            }
+            assert_eq!(stream.writes.count() - written, usize::from(ROUNDS), "one write for each round");
+            let (slept, pause) = (start.elapsed(), Duration::from_millis(1));
+            assert!(slept >= pause * ROUNDS.into(), "{ROUNDS} rounds, and the relay slept {slept:?}: it did not pause");
+            assert!(slept <= 2 * pause * ROUNDS.into(), "{ROUNDS} pauses took {slept:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_socket_that_went_quiet_holds_no_batch_buffer() {
+        let (_harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
+        let (peer, _) = outside_blocking();
+        paused(async {
+            make_busy(&peer, local, &mut stream).await;
+            let pausing = testing::live();
+            // the pause ends on a socket with nothing to read
+            tokio::time::advance(Duration::from_millis(2)).await;
+            tokio::task::yield_now().await;
+            let quiet = testing::live();
+            assert!(pausing - quiet >= BATCH_BYTES as isize, "a quiet socket gave back {} bytes", pausing - quiet);
+        })
+        .await;
+    }
+
+    // Under a policy whose hook answers at once. One that takes a permit of tokio's, as the test's own does, waits
+    // each time the task's budget is spent, which cuts a wake's write in two there.
+    #[tokio::test]
+    async fn datagrams_that_wait_together_go_out_in_writes_of_at_most_64_datagrams_and_64_kib() {
+        let (mut harness, local, mut stream) = Opening::new(admitted(true)).bind().await;
+        assert_eq!(harness.set(2, UdpOption::RecvBufferSize(256 * 1024)).await, RelayPacket::Ok { id: 2 });
+        let (peer, _) = outside_blocking();
+        // an IPv4 address: the length, the socket id, the address and the payload's length come ahead of a payload
+        let head = 4 + 4 + 7 + 4;
+        let written = stream.writes.count();
+
+        send_all(&peer, local, (0..200).map(|_| vec![0; 10]));
+        for _ in 0..200 {
+            stream.next().await;
+        }
+        let small = [64, 64, 64, 8].map(|datagrams| datagrams * (head + 10));
+        assert_eq!(stream.writes.sizes()[written..], small);
+
+        send_all(&peer, local, (0..10).map(|_| vec![0; 8000]));
+        for _ in 0..10 {
+            stream.next().await;
+        }
+        assert_eq!(stream.writes.sizes()[written + small.len()..], [8 * (head + 8000), 2 * (head + 8000)]);
+    }
+
+    // The datagram that does not fit goes into the next write: it is counted, and passed to the hook, only once the
+    // write before it ended, so that a client that does not read holds back nothing that was counted for it yet.
+    #[tokio::test]
+    async fn a_datagram_that_does_not_fit_a_batch_is_not_counted_before_that_batch_is_written() {
+        const PAYLOAD: usize = 8000;
+        let (mut harness, local, _never_read) = Opening::new(Probe::open()).bind().await;
+        assert_eq!(harness.set(2, UdpOption::RecvBufferSize(256 * 1024)).await, RelayPacket::Ok { id: 2 });
+        let (peer, _) = outside_blocking();
+
+        // 8 frames of 8019 bytes fill the stream but for 1384 bytes
+        send_all(&peer, local, (0..8).map(|_| vec![0; PAYLOAD]));
+        until(|| harness.metric(Counter::UdpBytesDelivered) == (8 * PAYLOAD) as u64).await;
+        // 9 more: 8 make a batch, which the stream does not take, and the ninth waits for that write
+        send_all(&peer, local, (0..9).map(|_| vec![1; PAYLOAD]));
+        until(|| harness.metric(Counter::BytesDown) >= (16 * PAYLOAD) as u64).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(harness.metric(Counter::BytesDown), (16 * PAYLOAD) as u64);
+        assert_eq!(harness.handle.policy.paced().len(), 16);
+        assert_eq!(harness.metric(Counter::UdpBytesDelivered), (8 * PAYLOAD) as u64);
+    }
+
+    // The relay socket a socket is connected to closes between two datagrams of one wake: here the hook closes it as
+    // it is asked about the third. The two before it were counted and passed to the hook, so they are written.
+    #[tokio::test]
+    async fn a_socket_that_ends_for_its_relay_peer_s_close_first_writes_the_datagrams_it_took_before() {
+        let relay = Shared::new(Config { own_addresses: vec![ip(OWN)], ..Config::default() });
+        let (target, target_address) = outside_blocking();
+        let registered = relay.hairpin.register(Proto::Udp, target_address);
+        let closes = Mutex::new(Some((3, Box::new(move || drop(registered)) as Act)));
+        let policy = Probe { at_call: closes, ..Probe::open() };
+        let (mut harness, local, mut stream) = Opening { relay, ..Opening::new(policy) }.bind().await;
+        let remote = sa(&format!("{OWN}:{}", target_address.port()));
+        let connect = ClientPacket::UdpConnect { id: 2, socket: SOCKET, remote };
+        assert_eq!(harness.ask(connect).await, RelayPacket::Ok { id: 2 });
+
+        let local = sa(&format!("127.0.0.1:{}", local.port()));
+        send_all(&target, local, [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]);
+        assert_eq!(stream.next().await.1, b"one");
+        assert_eq!(stream.next().await.1, b"two");
+        assert_eq!(harness.reply().await, RelayPacket::Closed { socket: SOCKET, code: ErrorCode::OTHER });
+        let read = timeout(WAIT, stream.recv.read(&mut [0; 1])).await.expect("the stream ends in time");
+        assert_eq!(read.unwrap(), 0, "the third datagram was delivered");
+        assert_eq!(stream.writes.count(), 2, "the socket id, then both datagrams at once");
+        let counted = [Counter::BytesDown, Counter::UdpBytesDelivered].map(|counter| harness.metric(counter));
+        assert_eq!(counted, [11, 6]);
     }
 
     #[tokio::test(flavor = "current_thread")]

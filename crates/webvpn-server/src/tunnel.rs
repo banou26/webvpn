@@ -2223,6 +2223,150 @@ mod tests {
         assert!(took <= unpaused.mul_f64(1.03), "{EXCHANGES} exchanges took {took:?}, and {unpaused:?} with no pause");
     }
 
+    /// A tunnel's writer on a stream of its own, with the test in the place of the forwarder's side.
+    struct Writer {
+        budget: Arc<Semaphore>,
+        queued_packets: Arc<AtomicUsize>,
+        flush: Arc<Notify>,
+        queue: mpsc::UnboundedSender<(Vec<u8>, OwnedSemaphorePermit)>,
+        client: DuplexStream,
+    }
+
+    impl Writer {
+        /// Starts a writer toward a client whose stream holds `buffer` bytes unread.
+        fn start(buffer: usize) -> Self {
+            let (mut stream, client) = tokio::io::duplex(buffer);
+            let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
+            let (queued_packets, flush) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+            let (queue, queued) = mpsc::unbounded_channel();
+            let writer = Self {
+                budget: budget.clone(),
+                queued_packets: queued_packets.clone(),
+                flush: flush.clone(),
+                queue,
+                client,
+            };
+            tokio::spawn(async move {
+                let (policy, metrics, room) = (Metered::default(), Metrics::default(), (&budget, MTU.into()));
+                write_downloads(&mut stream, &policy, &metrics, room, &queued_packets, &flush, queued).await;
+            });
+            writer
+        }
+
+        /// Queues a packet of `bytes` bytes that begins with `index`, as the forwarder's side does.
+        fn push(&self, index: u16, bytes: usize) {
+            let mut packet = vec![0; bytes];
+            packet[..2].copy_from_slice(&index.to_be_bytes());
+            let place = self.budget.clone().try_acquire_many_owned(bytes as u32).expect("room in the queue");
+            let count = self.queued_packets.fetch_add(1, Ordering::AcqRel) + 1;
+            self.queue.send((packet, place)).expect("a writer");
+            if queue_needs_flush(count, self.budget.available_permits(), MTU.into()) {
+                self.flush.notify_waiters();
+            }
+        }
+
+        /// What the next packet the client reads begins with.
+        async fn next(&mut self) -> u16 {
+            let packet = read_frame(&mut self.client).await.expect("a packet");
+            u16::from_be_bytes([packet[0], packet[1]])
+        }
+    }
+
+    // A count that only rose would say, from the 64th packet on, that a wake's worth of packets waits: no pause would
+    // begin any more, and a busy tunnel would write each packet alone again.
+    #[tokio::test(start_paused = true)]
+    async fn the_count_of_queued_packets_is_0_again_after_packets_taken_one_at_a_time() {
+        let mut writer = Writer::start(testing::STREAM_BUFFER);
+        for index in 0..BATCH_PACKETS as u16 + 6 {
+            writer.push(index, 100);
+            assert_eq!(writer.next().await, index);
+        }
+        assert_eq!(writer.queued_packets.load(Ordering::Acquire), 0);
+    }
+
+    // The wake of a pause is for a writer that pauses. Packets that reach the threshold while the writer waits on its
+    // stream find nobody to wake, so the writer looks at the queue itself before it pauses.
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_tunnel_whose_queue_is_at_the_threshold_when_a_write_returns_does_not_pause() {
+        // a stream that holds 1000 bytes: a write of more waits on the client
+        let mut writer = Writer::start(1000);
+        // busy: 11 packets in 2 ms
+        writer.push(0, 64);
+        assert_eq!(writer.next().await, 0);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        for index in 1..=10 {
+            writer.push(index, 64);
+        }
+        for index in 1..=10 {
+            assert_eq!(writer.next().await, index);
+        }
+        // It pauses. 20 packets come meanwhile, under the threshold, and their write waits on the client once the
+        // pause ended. A wake's worth of packets comes while it waits.
+        for index in 11..31 {
+            writer.push(index, 100);
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        for index in 31..31 + BATCH_PACKETS as u16 {
+            writer.push(index, 100);
+        }
+        let reading = Instant::now();
+        for index in 11..31 + BATCH_PACKETS as u16 {
+            assert_eq!(writer.next().await, index);
+        }
+        assert_eq!(Instant::now(), reading, "the writer paused with a wake's worth of packets waiting");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_under_4000_packets_a_second_is_never_paused() {
+        let mut harness = tunnelling(1).await;
+        let mut tunnel = harness.open(1, 0).await;
+        tunnel.send(&udp_from(0)).await;
+        harness.forwarder.sent(1).await;
+
+        let start = Instant::now();
+        for round in 0..20u16 {
+            // two packets a millisecond, each read alone: a pause after the first would hold the second
+            for index in [2 * round, 2 * round + 1] {
+                assert!(harness.forwarder.deliver(0, toward_client(0, index, 100)));
+                assert_eq!(tunnel.next().await, toward_client(0, index, 100));
+            }
+            assert_eq!(start.elapsed(), Duration::from_millis(round.into()), "the relay slept: the tunnel paused");
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_tunnel_that_went_quiet_holds_no_batch_buffer() {
+        let mut harness = tunnelling(1).await;
+        let mut tunnel = harness.open(1, 0).await;
+        tunnel.send(&udp_from(0)).await;
+        harness.forwarder.sent(1).await;
+
+        // made busy as in `busy_download_wakes_early_for_bursts_with_zero_queue_drops`, a packet at a time
+        for index in 0..13u16 {
+            match index {
+                1 => tokio::time::sleep(Duration::from_millis(2)).await,
+                12 => tokio::time::sleep(Duration::from_millis(1)).await,
+                _ => {}
+            }
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, 100)));
+            assert_eq!(tunnel.next().await, toward_client(0, index, 100));
+        }
+        // It pauses. 20 packets come meanwhile and are written at once when the pause ends, and it pauses again with
+        // the buffer that held them.
+        for index in 13..33 {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, 100)));
+        }
+        for index in 13..33 {
+            assert_eq!(tunnel.next().await, toward_client(0, index, 100));
+        }
+        let pausing = testing::live();
+        // the pause ends on an empty queue
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        let quiet = testing::live();
+        assert!(pausing - quiet >= BATCH_BYTES as isize, "a quiet tunnel gave back {} bytes", pausing - quiet);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn busy_download_wakes_early_for_bursts_with_zero_queue_drops() {
         let mut harness = tunnelling(1).await;

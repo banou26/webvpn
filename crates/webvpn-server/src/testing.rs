@@ -1,6 +1,8 @@
 //! An in-memory carrier for tests. [`MemoryTransport`] is the relay's side of a session, a [`Transport`] over
 //! `tokio::io::duplex` streams, and [`Client`] holds the client's side of the same streams.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -34,6 +36,46 @@ pub(crate) async fn settled(what: &str, done: impl Fn() -> bool) {
 }
 
 impl SendHalf for DuplexStream {}
+
+thread_local! {
+    /// The bytes this thread allocated and has not freed.
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+}
+
+/// The bytes the calling thread allocated and has not freed: what a test on a runtime of one thread, as `tokio::test`
+/// makes, and the relay's tasks under it hold. A test compares two readings of it, so that what other tests hold on
+/// their threads does not count.
+pub(crate) fn live() -> isize {
+    LIVE.get()
+}
+
+/// The system's allocator, counting for [`live`].
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        LIVE.set(LIVE.get() + layout.size() as isize);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        LIVE.set(LIVE.get() + layout.size() as isize);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.set(LIVE.get() - layout.size() as isize);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        LIVE.set(LIVE.get() + new_size as isize - layout.size() as isize);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
 
 /// The writes the relay made on a stream, in order: the runtime's time when the stream took the first bytes of each,
 /// and its length. A write the stream took in parts is one write.
@@ -120,6 +162,8 @@ pub(crate) struct Stream {
     /// What the client writes. `None` on a stream toward the client only.
     pub send: Option<DuplexStream>,
     pub recv: DuplexStream,
+    /// What the relay wrote on it, the socket id first.
+    pub writes: Writes,
 }
 
 /// The code and reason the session was closed with, once it was.
@@ -173,20 +217,21 @@ pub(crate) fn session(peer: IpAddr) -> (MemoryTransport, Client) {
 }
 
 impl MemoryTransport {
-    fn open(&self, opened: Opened) -> Result<(DuplexStream, DuplexStream)> {
+    fn open(&self, opened: Opened) -> Result<(Recording, DuplexStream)> {
         if self.refuse_streams && opened != Opened::Control {
             bail!("the session has no room for more streams");
         }
-        let (relay_send, client_recv) = duplex(STREAM_BUFFER);
+        let (relay_send, client_recv, writes) = recording(STREAM_BUFFER);
         let (client_send, relay_recv) = duplex(STREAM_BUFFER);
         let send = (opened != Opened::Uni).then_some(client_send);
-        self.opened.send(Stream { opened, send, recv: client_recv }).map_err(|_| anyhow!("the client is gone"))?;
+        let stream = Stream { opened, send, recv: client_recv, writes };
+        self.opened.send(stream).map_err(|_| anyhow!("the client is gone"))?;
         Ok((relay_send, relay_recv))
     }
 }
 
 impl Transport for MemoryTransport {
-    type Send = DuplexStream;
+    type Send = Recording;
     type Recv = DuplexStream;
 
     fn remote_ip(&self) -> IpAddr {
@@ -208,23 +253,23 @@ impl Transport for MemoryTransport {
         self.to_client.send(data).map_err(|_| anyhow!("the client is gone"))
     }
 
-    async fn control_stream(&self) -> Result<(DuplexStream, DuplexStream)> {
+    async fn control_stream(&self) -> Result<(Recording, DuplexStream)> {
         self.open(Opened::Control)
     }
 
-    async fn open_bi(&self) -> Result<(DuplexStream, DuplexStream)> {
+    async fn open_bi(&self) -> Result<(Recording, DuplexStream)> {
         self.open(Opened::Bi)
     }
 
-    async fn open_uni(&self) -> Result<DuplexStream> {
+    async fn open_uni(&self) -> Result<Recording> {
         Ok(self.open(Opened::Uni)?.0)
     }
 
-    async fn open_udp_bi(&self) -> Result<(DuplexStream, DuplexStream)> {
+    async fn open_udp_bi(&self) -> Result<(Recording, DuplexStream)> {
         self.open(Opened::UdpBi)
     }
 
-    async fn open_ip_bi(&self) -> Result<(DuplexStream, DuplexStream)> {
+    async fn open_ip_bi(&self) -> Result<(Recording, DuplexStream)> {
         self.open(Opened::IpBi)
     }
 
