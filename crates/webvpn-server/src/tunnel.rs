@@ -427,7 +427,8 @@ async fn run<T: Transport, S: Session>(
 
 /// Wakes a busy tunnel's pause before the short queue fills and drops a burst: at a wake's worth of packets, at half
 /// the queue, and once the queue has no room left for a packet of the tunnel's `mtu`, which comes first on a tunnel
-/// whose mtu is over half the queue.
+/// whose mtu is over half the queue. At the largest mtu, 65,535, that is every packet, so such a tunnel writes each
+/// packet alone, as it did before its packets were written together. A TUN device has 1500.
 fn queue_needs_flush(queued_packets: usize, available_permits: usize, mtu: usize) -> bool {
     queued_packets >= BATCH_PACKETS || available_permits <= QUEUE_BYTES / 2 || available_permits < mtu
 }
@@ -2026,8 +2027,8 @@ mod tests {
     }
 
     // What the limits of the embedding page say of a tunnel: toward a client that reads slowly it holds its queue's
-    // 64 KiB beyond what its stream holds. With the places of a write given back before the write ended it held
-    // 96 KiB there, a write of 64 KiB past the queue.
+    // 64 KiB beyond what its stream holds. With the places of a write given back before the write ended, and writes
+    // of 64 KiB, it held 107 KB there.
     #[tokio::test(start_paused = true)]
     async fn a_tunnel_holds_its_queue_and_no_more_beyond_its_stream_toward_a_client_that_reads_slowly() {
         const PACKET: usize = 1400;
@@ -2537,5 +2538,67 @@ mod tests {
         assert_eq!(writes.sizes()[writes_before..], [11 * 1402, 11 * 1402, 3 * 1402]);
         drop(queue);
         writer.await.unwrap();
+    }
+
+    // The other half of the wake below the mtu: the forwarder's side wakes a writer that pauses, and finds nobody to
+    // wake while the writer waits on its stream. A packet queued then leaves less room than the mtu with over half
+    // the queue free, so the writer must look at the mtu itself before it pauses, or the next large packet is dropped
+    // with one packet ahead of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_packet_queued_during_a_write_is_taken_before_a_busy_tunnel_of_a_large_mtu_pauses() {
+        const JUMBO_MTU: u16 = 60_000;
+        let forwarder = TestForwarder::new(JUMBO_MTU, 1);
+        let mut harness = start(Config::default(), Some(forwarder), Auth::None, false).await;
+        let RelayPacket::IpTunnel { socket, mtu, .. } = harness.ask(ClientPacket::IpOpen { id: 1 }).await else {
+            panic!("the open was not answered with its tunnel");
+        };
+        assert_eq!(mtu, JUMBO_MTU);
+        let stream = harness.client.next_stream().await;
+        let (mut send, mut recv) = (stream.send.expect("a tunnel's stream goes both ways"), stream.recv);
+        let mut named = [0; 4];
+        recv.read_exact(&mut named).await.unwrap();
+        assert_eq!(u32::from_be_bytes(named), socket);
+        let mut frame = Vec::new();
+        ip::encode(&udp_from(0), &mut frame);
+        send.write_all(&frame).await.unwrap();
+        harness.forwarder.sent(1).await;
+
+        // made busy as in `a_packet_over_half_the_queue_is_not_dropped_while_a_busy_tunnel_pauses`
+        assert!(harness.forwarder.deliver(0, toward_client(0, 0, 64)));
+        assert_eq!(read_frame(&mut recv).await.unwrap().len(), 64);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        for index in 1..12u16 {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, 64)));
+            assert_eq!(read_frame(&mut recv).await.unwrap().len(), 64);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(harness.forwarder.deliver(0, toward_client(0, 12, 64)));
+        assert_eq!(read_frame(&mut recv).await.unwrap().len(), 64);
+        let turns = || async {
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+        };
+        turns().await;
+
+        // 40,000 bytes go into the stream, which holds 64 KiB. The 30,000 behind them do not fit: their write waits
+        // on the client. 30,000 more are queued meanwhile: nobody pauses, so the wake wakes nobody.
+        let paused_at = Instant::now();
+        for (index, bytes) in [(13, 40_000), (14, 30_000), (15, 30_000)] {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, bytes)));
+            turns().await;
+        }
+        assert_eq!(harness.count(Counter::IpDroppedQueueFull), 0);
+        // The client reads the first: the write that waited ends, with 30,000 bytes queued, 35,536 of the queue free.
+        assert_eq!(read_frame(&mut recv).await.unwrap().len(), 40_000);
+        turns().await;
+        // 40,000 more need room, which they have only if the writer took the queued packet in place of pausing.
+        assert!(harness.forwarder.deliver(0, toward_client(0, 16, 40_000)));
+        turns().await;
+        assert_eq!(Instant::now(), paused_at, "the clock moved: the test no longer shows what the writer did");
+        assert_eq!(harness.count(Counter::IpDroppedQueueFull), 0, "dropped with one packet ahead of it");
+        for bytes in [30_000, 30_000, 40_000] {
+            assert_eq!(read_frame(&mut recv).await.unwrap().len(), bytes);
+        }
     }
 }
