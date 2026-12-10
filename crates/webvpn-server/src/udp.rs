@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use tracing::debug;
 use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket, UdpOption, UdpPacket, MAX_UDP_PAYLOAD_BYTES};
 
-use crate::batch::{pace, Busy, BATCH_BYTES, BATCH_PACKETS as BATCH_DATAGRAMS, BUSY_PAUSE};
+use crate::batch::{pace, Busy, BATCH_PACKETS as BATCH_DATAGRAMS, BUSY_PAUSE};
 use crate::flow::UDP_LIFE;
 use crate::hairpin::{Hairpin, Lease};
 use crate::metrics::{Counter, Metrics};
@@ -33,6 +33,9 @@ const UDP_PORT_LOCK_ATTEMPTS: usize = 3;
 /// 83,976 bytes measured, and 71,680 bytes more for a moment while it makes room.
 const MAX_ASKED: usize = 1792;
 
+/// The most framed bytes a socket's download writes to the stream at once: a frame that would pass it goes in the
+/// next write, and a frame larger than that alone.
+const BATCH_BYTES: usize = 64 * 1024;
 /// The most a frame adds to its payload: the frame's length, the socket id, an IPv6 address with its tag and port,
 /// and the payload's length.
 const FRAME_HEAD_BYTES: usize = 4 + 4 + 19 + 4;

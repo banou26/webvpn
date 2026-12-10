@@ -2,12 +2,15 @@
 //! `tokio::io::duplex` streams, and [`Client`] holds the client's side of the same streams.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{duplex, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, watch, Mutex};
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket};
 
 use crate::policy::Refusal;
@@ -31,6 +34,75 @@ pub(crate) async fn settled(what: &str, done: impl Fn() -> bool) {
 }
 
 impl SendHalf for DuplexStream {}
+
+/// The writes the relay made on a stream, in order: the runtime's time when the stream took the first bytes of each,
+/// and its length. A write the stream took in parts is one write.
+#[derive(Clone, Default)]
+pub(crate) struct Writes(Arc<std::sync::Mutex<WritesNoted>>);
+
+#[derive(Default)]
+struct WritesNoted {
+    writes: Vec<(Instant, usize)>,
+    /// What the stream has not taken yet of the last write.
+    left: usize,
+}
+
+impl Writes {
+    pub(crate) fn all(&self) -> Vec<(Instant, usize)> {
+        self.0.lock().unwrap().writes.clone()
+    }
+
+    pub(crate) fn sizes(&self) -> Vec<usize> {
+        self.all().into_iter().map(|(_, size)| size).collect()
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.0.lock().unwrap().writes.len()
+    }
+
+    /// The stream took `taken` bytes of the `offered` ones: a new write, or the rest of the last one.
+    fn note(&self, offered: usize, taken: usize) {
+        let mut noted = self.0.lock().unwrap();
+        if noted.left == 0 {
+            noted.writes.push((Instant::now(), offered));
+            noted.left = offered;
+        }
+        noted.left -= taken;
+    }
+}
+
+/// The relay's side of an in-memory stream toward the client, which notes the relay's writes.
+pub(crate) struct Recording {
+    stream: DuplexStream,
+    writes: Writes,
+}
+
+/// A stream toward a client that holds `buffer` bytes unread: the relay's side, the client's, and the relay's writes.
+pub(crate) fn recording(buffer: usize) -> (Recording, DuplexStream, Writes) {
+    let (stream, client) = duplex(buffer);
+    let writes = Writes::default();
+    (Recording { stream, writes: writes.clone() }, client, writes)
+}
+
+impl AsyncWrite for Recording {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        let polled = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if let Poll::Ready(Ok(taken)) = polled {
+            self.writes.note(buf.len(), taken);
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+impl SendHalf for Recording {}
 
 /// Which [`Transport`] method opened a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

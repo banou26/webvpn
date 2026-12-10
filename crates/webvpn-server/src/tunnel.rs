@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Instant};
 use webvpn_proto::{ip, ClientPacket, ErrorCode, RelayPacket};
 
-use crate::batch::{pace, Busy, BATCH_BYTES, BATCH_PACKETS, BUSY_PAUSE};
+use crate::batch::{pace, Busy, BATCH_PACKETS, BUSY_PAUSE};
 use crate::flow::{Flows, MAX_FLOWS};
 use crate::held::Watched;
 use crate::metrics::{Counter, Metrics};
@@ -120,10 +120,16 @@ pub struct TunnelEnd {
     pub packets: mpsc::Receiver<Vec<u8>>,
 }
 
-/// The bytes of packets one tunnel holds toward its client, beyond what its stream holds. Short, as a link's queue
-/// is, so that what flows through the tunnel learns of a slow client from loss within a few dozen milliseconds:
-/// about 44 packets of 1500 bytes, 50 ms at 10 Mbit/s.
+/// The bytes of packets one tunnel holds toward its client, beyond what its stream holds: the packets that wait and
+/// those of the write its stream has not taken yet. Short, as a link's queue is, so that what flows through the
+/// tunnel learns of a slow client from loss within a few dozen milliseconds: 43 packets of 1500 bytes, 52 ms at
+/// 10 Mbit/s.
 const QUEUE_BYTES: usize = 64 * 1024;
+/// The most framed bytes a tunnel's download writes to the stream at once: a packet that would pass it goes in the
+/// next write, and a packet larger than that alone. It is what one DATA frame of the WebSocket mux carries, so a
+/// write is one frame there. The packets of a write keep their places in the queue until the stream took it, so a
+/// write that waits on a slow client is a quarter of what the queue holds at the most, or one packet.
+const BATCH_BYTES: usize = 16 * 1024;
 const FRAME_HEAD_BYTES: usize = 2;
 
 /// The packets a forwarder's channel for one tunnel holds, as [`TunnelEnd::packets`] asks. Bursts reach it faster
@@ -509,45 +515,46 @@ async fn write_downloads<W: SendHalf, S: Session>(
     }
 }
 
+/// Packets framed for a tunnel's stream, which go to it in one write.
 #[derive(Default)]
 struct Batch {
     frames: Vec<u8>,
-    reservations: Vec<OwnedSemaphorePermit>,
+    /// The places in the queue of the packets held, as one.
+    reservation: Option<OwnedSemaphorePermit>,
     packets: u64,
 }
 
 impl Batch {
     fn has_capacity(&self) -> bool {
-        self.frames.capacity() > 0 || self.reservations.capacity() > 0
+        self.frames.capacity() > 0
     }
 
+    /// Whether a packet of `packet_len` bytes goes in with the frames held. Any packet goes into an empty batch.
     fn fits(&self, packet_len: usize) -> bool {
-        self.frames.is_empty()
-            || (self.packets < BATCH_PACKETS as u64 && self.frames.len() + FRAME_HEAD_BYTES + packet_len <= BATCH_BYTES)
+        self.frames.is_empty() || self.frames.len() + FRAME_HEAD_BYTES + packet_len <= BATCH_BYTES
     }
 
     fn add(&mut self, packet: &[u8], reservation: OwnedSemaphorePermit) {
-        if !self.frames.is_empty() {
-            if self.frames.capacity() < BATCH_BYTES {
-                self.frames.reserve_exact(BATCH_BYTES - self.frames.len());
-            }
-            if self.reservations.capacity() < BATCH_PACKETS {
-                self.reservations.reserve_exact(BATCH_PACKETS - self.reservations.len());
-            }
+        if !self.frames.is_empty() && self.frames.capacity() < BATCH_BYTES {
+            self.frames.reserve_exact(BATCH_BYTES - self.frames.len());
         }
         ip::encode(packet, &mut self.frames);
-        self.reservations.push(reservation);
+        match &mut self.reservation {
+            Some(held) => held.merge(reservation),
+            None => self.reservation = Some(reservation),
+        }
         self.packets += 1;
     }
 
+    /// Writes the frames held, if any, and says whether the stream took them. The packets give their places in the
+    /// queue back once the write ended and not before, as a packet did when each was a write of its own: the queue
+    /// and the write that waits on the client never hold more than `QUEUE_BYTES` together.
     async fn write<W: SendHalf>(&mut self, stream: &mut W, metrics: &Metrics) -> bool {
         if self.frames.is_empty() {
             return true;
         }
-        // Packets are out of the queue and metered once handed to the stream, so freeing reservations before
-        // `write_all` avoids shrinking `QUEUE_BYTES` while the stream drains.
-        self.reservations.clear();
         let written = stream.write_all(&self.frames).await;
+        self.reservation = None;
         if written.is_ok() {
             metrics.add(Counter::IpPacketsDown, self.packets);
         }
@@ -556,17 +563,13 @@ impl Batch {
         } else {
             self.frames.clear();
         }
-        if self.reservations.capacity() > BATCH_PACKETS {
-            self.reservations = Vec::new();
-        }
         self.packets = 0;
         written.is_ok()
     }
 
+    /// Gives back the memory of the frames, as a tunnel that is not busy does after each write.
     fn free(&mut self) {
         self.frames = Vec::new();
-        self.reservations = Vec::new();
-        self.packets = 0;
     }
 }
 
@@ -603,7 +606,6 @@ mod tests {
     use std::net::{IpAddr, SocketAddr};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use std::task::Poll;
     use std::time::Duration;
 
     use tokio::io::{AsyncRead, DuplexStream};
@@ -1914,35 +1916,6 @@ mod tests {
         assert_eq!(harness.count(Counter::IpDroppedUnasked), 1);
     }
 
-    struct CountingSend {
-        inner: DuplexStream,
-        writes: Arc<AtomicUsize>,
-    }
-
-    impl tokio::io::AsyncWrite for CountingSend {
-        fn poll_write(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            buf: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            self.writes.fetch_add(1, Ordering::Relaxed);
-            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
-        }
-
-        fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<std::io::Result<()>> {
-            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-        }
-
-        fn poll_shutdown(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-        }
-    }
-
-    impl SendHalf for CountingSend {}
-
     #[tokio::test]
     async fn download_batch_bounds_memory_counts_on_success_only_and_frees_idle() {
         let sem = Arc::new(Semaphore::new(QUEUE_BYTES));
@@ -1956,10 +1929,9 @@ mod tests {
             assert!(batch.has_capacity());
             assert!(batch.frames.len() <= BATCH_BYTES);
             assert!(batch.frames.capacity() <= BATCH_BYTES);
-            assert!(batch.reservations.capacity() <= BATCH_PACKETS);
         }
-        assert_eq!(batch.packets, BATCH_PACKETS as u64);
-        assert!(sem.available_permits() < QUEUE_BYTES);
+        assert_eq!(batch.packets, (BATCH_BYTES / (FRAME_HEAD_BYTES + pkt.len())) as u64);
+        assert_eq!(sem.available_permits(), QUEUE_BYTES - batch.packets as usize * pkt.len());
 
         // Failed write: permits return, `IpPacketsDown` stays 0, and subsequent retry on an open stream starts clean.
         let (mut closed_send, closed_recv) = tokio::io::duplex(64);
@@ -1970,21 +1942,9 @@ mod tests {
         assert_eq!(sem.available_permits(), QUEUE_BYTES);
         assert!(batch.has_capacity());
 
-        // Busy-to-idle release frees both allocations; byte bound below BATCH_PACKETS; jumbo capacity drops on write.
+        // Busy-to-idle release frees the buffer; a packet over the bound goes alone, and its buffer goes on write.
         batch.free();
         assert!(!batch.has_capacity());
-        let large = vec![0x42u8; 1400];
-        while batch.fits(large.len()) {
-            let permit = sem.clone().try_acquire_many_owned(large.len() as u32).unwrap();
-            batch.add(&large, permit);
-            assert!(batch.frames.len() <= BATCH_BYTES);
-            assert!(batch.frames.capacity() <= BATCH_BYTES);
-        }
-        assert_eq!(batch.packets, (BATCH_BYTES / (FRAME_HEAD_BYTES + large.len())) as u64);
-        assert!(batch.packets < BATCH_PACKETS as u64);
-        batch.free();
-        assert_eq!(batch.packets, 0);
-        assert_eq!(sem.available_permits(), QUEUE_BYTES);
         let (mut open_send, mut open_recv) = tokio::io::duplex(256 * 1024);
         let read = tokio::spawn(async move {
             let mut n = 0usize;
@@ -2000,22 +1960,88 @@ mod tests {
         let jumbo = vec![0x55u8; 65_535];
         assert!(batch.fits(jumbo.len()));
         batch.add(&jumbo, sem.clone().try_acquire_many_owned(jumbo.len() as u32).unwrap());
+        assert!(!batch.fits(0), "a packet joined one that is over the bound alone");
         assert!(batch.frames.capacity() > BATCH_BYTES);
         assert!(batch.write(&mut open_send, &metrics).await);
         assert_eq!(metrics.get(Counter::IpPacketsDown), 1);
-        assert_eq!(batch.frames.capacity(), 0);
-        assert!(batch.reservations.capacity() <= BATCH_PACKETS);
-        batch.free();
         assert!(!batch.has_capacity());
+        assert_eq!((batch.packets, sem.available_permits()), (0, QUEUE_BYTES));
         drop(open_send);
         assert_eq!(read.await.unwrap(), FRAME_HEAD_BYTES + jumbo.len());
     }
 
+    // As when each packet was a write of its own: a packet keeps its place in the queue until the stream took it, so
+    // the queue and the write that waits on a slow client hold `QUEUE_BYTES` together and no more.
+    #[tokio::test]
+    async fn the_packets_of_a_write_keep_their_places_in_the_queue_until_the_stream_took_it() {
+        let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
+        let (mut stream, mut client) = tokio::io::duplex(1000);
+        let (mut batch, metrics) = (Batch::default(), Metrics::default());
+        for _ in 0..3 {
+            batch.add(&[7; 1400], budget.clone().try_acquire_many_owned(1400).unwrap());
+        }
+
+        let mut written = std::pin::pin!(batch.write(&mut stream, &metrics));
+        tokio::select! {
+            biased;
+            _ = &mut written => panic!("the stream took more than it holds"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(budget.available_permits(), QUEUE_BYTES - 3 * 1400, "a place was given back before the write ended");
+        let mut frames = [0; 3 * 1402];
+        let read = async { tokio::join!(written, client.read_exact(&mut frames)) };
+        let (written, read) = timeout(WAIT, read).await.expect("the stream takes the write once the client reads");
+        assert!(written && read.is_ok());
+        assert_eq!((budget.available_permits(), metrics.get(Counter::IpPacketsDown)), (QUEUE_BYTES, 3));
+    }
+
+    // What the limits of the embedding page say of a tunnel: toward a client that reads slowly it holds its queue's
+    // 64 KiB beyond what its stream holds. With the places of a write given back before the write ended it held
+    // 96 KiB there, a write of 64 KiB past the queue.
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_holds_its_queue_and_no_more_beyond_its_stream_toward_a_client_that_reads_slowly() {
+        const PACKET: usize = 1400;
+        const FRAME: usize = FRAME_HEAD_BYTES + PACKET;
+        const ROUNDS: usize = 300;
+        let mut harness = tunnelling(1).await;
+        let mut tunnel = harness.open(1, 0).await;
+        tunnel.send(&udp_from(0)).await;
+        harness.forwarder.sent(1).await;
+
+        // The client reads nothing at first: one packet at a time, each given the time to go as far as it can, until
+        // the queue drops one.
+        let dropped = || harness.count(Counter::IpDroppedQueueFull) as usize;
+        let mut delivered = 0;
+        while dropped() == 0 {
+            assert!(delivered < 1000, "1000 packets and no drop");
+            assert!(harness.forwarder.deliver(0, toward_client(0, delivered as u16, PACKET)));
+            delivered += 1;
+            eventually(|| harness.forwarder.waiting(0) == 0).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let stalled = (delivered - dropped()) * FRAME;
+
+        // Then it reads one packet at a time while three more come for each, as on a link slower than the sender.
+        let mut most = stalled;
+        for round in 1..=ROUNDS {
+            tunnel.next().await;
+            for _ in 0..3 {
+                assert!(harness.forwarder.deliver(0, toward_client(0, delivered as u16, PACKET)));
+                delivered += 1;
+            }
+            eventually(|| harness.forwarder.waiting(0) == 0).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            most = most.max((delivered - dropped() - round) * FRAME);
+        }
+        // the queue, and the frame the writer holds while the stream has no room
+        let beyond = most.saturating_sub(testing::STREAM_BUFFER);
+        assert!(beyond <= QUEUE_BYTES + FRAME, "the tunnel held {beyond} bytes beyond its stream, over its queue");
+        assert!(beyond >= QUEUE_BYTES - 2 * FRAME, "the tunnel held {beyond} bytes: its queue never filled");
+    }
+
     #[tokio::test]
     async fn download_writer_coalesces_queued_packets_in_order_and_reduces_writes() {
-        let (send, mut recv) = tokio::io::duplex(256 * 1024);
-        let writes = Arc::new(AtomicUsize::new(0));
-        let mut counting = CountingSend { inner: send, writes: writes.clone() };
+        let (mut send, mut recv, writes) = testing::recording(256 * 1024);
         let policy = Metered::default();
         let metrics = Metrics::default();
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
@@ -2038,13 +2064,14 @@ mod tests {
         }
         drop(queue);
 
-        write_downloads(&mut counting, &policy, &metrics, &budget, &queued_packets, &flush, rx).await;
-        drop(counting);
+        write_downloads(&mut send, &policy, &metrics, &budget, &queued_packets, &flush, rx).await;
+        drop(send);
         for want in &expected {
             assert_eq!(read_frame(&mut recv).await.as_ref(), Some(want));
         }
         assert!(read_frame(&mut recv).await.is_none());
-        assert!(writes.load(Ordering::Relaxed) <= 4, "writes={}", writes.load(Ordering::Relaxed));
+        // a wake takes 64 packets, of 102 bytes each with their frames
+        assert_eq!(writes.sizes(), [64 * 102, 36 * 102]);
         assert_eq!(metrics.get(Counter::IpPacketsDown), COUNT as u64);
         assert_eq!(metrics.get(Counter::BytesDown), (COUNT * 100) as u64);
     }
@@ -2224,9 +2251,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn busy_pause_wakes_immediately_when_flush_threshold_hits() {
-        let (send, mut recv) = tokio::io::duplex(256 * 1024);
-        let writes = Arc::new(AtomicUsize::new(0));
-        let mut counting = CountingSend { inner: send, writes: writes.clone() };
+        let (mut send, mut recv, writes) = testing::recording(256 * 1024);
         let policy = Metered::default();
         let metrics = Metrics::default();
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
@@ -2238,7 +2263,7 @@ mod tests {
         let qp = queued_packets.clone();
         let fl = flush.clone();
         let writer = tokio::spawn(async move {
-            write_downloads(&mut counting, &policy, &metrics, &b, &qp, &fl, rx).await;
+            write_downloads(&mut send, &policy, &metrics, &b, &qp, &fl, rx).await;
         });
 
         let push = |seq: u16, len: usize| {
@@ -2262,14 +2287,14 @@ mod tests {
         // Let `write_downloads` finish `Busy::read` and park on `BUSY_PAUSE` (`500 us`).
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
-        let writes_before = writes.load(Ordering::Relaxed);
+        let writes_before = writes.count();
         let paused_at = Instant::now();
 
         // One packet below threshold stays parked without flushing.
         push(11, 1400);
         tokio::task::yield_now().await;
         tokio::task::yield_now().await;
-        assert_eq!(writes.load(Ordering::Relaxed), writes_before);
+        assert_eq!(writes.count(), writes_before);
         assert_eq!(Instant::now(), paused_at);
 
         // Enqueue remaining 24 packets (25 x 1400 B = 35,000 B > QUEUE_BYTES / 2) and notify without advancing clock.
@@ -2283,7 +2308,8 @@ mod tests {
             assert_eq!(u16::from_be_bytes([p[0], p[1]]), seq);
         }
         assert!(Instant::now().saturating_duration_since(paused_at) < BUSY_PAUSE);
-        assert_eq!(writes.load(Ordering::Relaxed), writes_before + 1);
+        // 25 packets of 1402 bytes with their frames, 11 to a write
+        assert_eq!(writes.sizes()[writes_before..], [11 * 1402, 11 * 1402, 3 * 1402]);
         drop(queue);
         writer.await.unwrap();
     }

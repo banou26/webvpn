@@ -8,11 +8,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// The most packets a busy download reads at one wake before it writes them, and the most framed bytes it writes to
-/// the stream at once: a frame that would pass `BATCH_BYTES` goes in the next write, and a frame larger than that
-/// alone.
+/// The most packets a download reads at one wake before it writes them. What waits together goes to the stream
+/// together at any rate, within the bound in bytes of its kind of download: only the pause is for a busy one.
 pub(crate) const BATCH_PACKETS: usize = 64;
-pub(crate) const BATCH_BYTES: usize = 64 * 1024;
 
 /// A download is busy while it reads a packet every `BUSY_GAP` or sooner on average, over the last [`BUSY_SPAN`] or
 /// more: 4,000 packets a second.

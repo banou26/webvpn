@@ -337,6 +337,7 @@ mod tests {
     use std::time::Duration;
 
     use futures::{SinkExt, StreamExt};
+    use tokio::io::DuplexStream;
     use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::net::TcpSocket;
     use tokio::sync::mpsc;
@@ -346,7 +347,7 @@ mod tests {
     use tokio_rustls::rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
     use tokio_rustls::rustls::{ClientConfig, RootCertStore};
     use tokio_rustls::TlsConnector;
-    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
     use tokio_tungstenite::tungstenite::Message;
     use webvpn_proto::mux::{self, kind, stream_type, CONTROL_STREAM};
     use webvpn_proto::{close, features, ip, ClientPacket, Hello, RelayPacket, UdpOption, UdpPacket};
@@ -434,6 +435,21 @@ mod tests {
         upgrade(within(TcpStream::connect(address)).await.unwrap()).await
     }
 
+    /// The client's side of a session on `relay` whose connection holds `unsent` bytes each way that the other end has
+    /// not read, as a short socket buffer does.
+    async fn connect_holding<P: Policy>(relay: &Relay<P>, unsent: usize) -> Client<DuplexStream> {
+        let (server, client) = tokio::io::duplex(unsent);
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, Some(ws::websocket_config())).await;
+        let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+        let (relay, setup) = (relay.clone(), relay.pending().expect("a place among the sessions setting up"));
+        let (transport, tasks) = ws::spawn_session(server, [127, 0, 0, 1].into(), relay.shared_metrics());
+        tokio::spawn(async move {
+            relay.serve_setup(transport, UdpCarrier::UniStreamRequired, setup).await;
+            tasks.shutdown().await;
+        });
+        Client { ws: client, control: Vec::new() }
+    }
+
     impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         async fn frame(&mut self, frame_kind: u8, stream: u32, payload: &[u8]) {
             within(self.ws.send(Message::Binary(mux::encode(frame_kind, stream, payload).into()))).await.unwrap();
@@ -518,6 +534,41 @@ mod tests {
                 }
             }
             (socket.unwrap(), stream.unwrap(), window, data)
+        }
+
+        /// Opens an IP tunnel with request 1 and sends a packet to 192.0.2.7 at port 53 through it, which the relay
+        /// then takes answers to: the tunnel's stream.
+        async fn ip_open(&mut self, forwarder: &TestForwarder) -> u32 {
+            self.send(ClientPacket::IpOpen { id: 1 }).await;
+            let (mut opened, mut stream, mut id) = (false, None, 0);
+            while !opened || id < 4 {
+                match self.next().await {
+                    Received::Control(RelayPacket::IpTunnel { id: 1, .. }) => opened = true,
+                    Received::Frame(kind::OPEN, on, _) => stream = Some(on),
+                    Received::Frame(kind::DATA, on, payload) if Some(on) == stream => id += payload.len(),
+                    other => panic!("expected the tunnel and its stream, got {other:?}"),
+                }
+            }
+            let stream = stream.expect("the tunnel's stream");
+            let mut frame = Vec::new();
+            ip::encode(&v4(CLIENT_V4, [192, 0, 2, 7].into(), 17, 0, &[], &ports(53)), &mut frame);
+            self.frame(kind::DATA, stream, &frame).await;
+            forwarder.sent(1).await;
+            stream
+        }
+
+        /// The next DATA frame on `stream`, which the client credits as it reads it.
+        async fn credited(&mut self, stream: u32) -> Vec<u8> {
+            loop {
+                match self.next().await {
+                    Received::Frame(kind::DATA, on, payload) if on == stream => {
+                        self.frame(kind::CREDIT, stream, &(payload.len() as u32).to_be_bytes()).await;
+                        return payload;
+                    }
+                    Received::Frame(..) => {}
+                    other => panic!("expected DATA on stream {stream}, got {other:?}"),
+                }
+            }
         }
 
         /// The bytes of DATA frames on `stream` until there are `bytes` of them.
@@ -1921,5 +1972,126 @@ mod tests {
             }
         }
         assert!(buf.is_empty());
+    }
+
+    /// The answer to the packet [`Client::ip_open`] sent, `bytes` long, holding `index` past its header.
+    fn tunnel_answer(index: u16, bytes: usize) -> Vec<u8> {
+        let mut payload = ports_back(53);
+        payload.extend(index.to_be_bytes());
+        payload.resize(bytes - 20, 0);
+        v4([192, 0, 2, 7].into(), CLIENT_V4, 17, 0, &[], &payload)
+    }
+
+    /// What a test's connection holds unread each way, as a short socket buffer.
+    const SLOW_CONNECTION: usize = 16 * 1024;
+    const TUNNEL_PACKET: usize = 1400;
+    /// A packet as the tunnel's stream carries it, behind its 2 bytes of length.
+    const TUNNEL_FRAME: usize = 2 + TUNNEL_PACKET;
+    /// A tunnel's queue toward its client (`QUEUE_BYTES` in tunnel.rs).
+    const TUNNEL_QUEUE: usize = 64 * 1024;
+    /// What the bulk lane held of a tunnel while each of its packets was a frame of the mux: 64 of them, each with
+    /// the mux's 5 bytes and up to 14 of the WebSocket's.
+    const LANE_OF_PACKETS: usize = 64 * (TUNNEL_FRAME + 5 + 14);
+    /// The most a frame of the mux carries (`MAX_DATA_PAYLOAD` in ws.rs), which a write of a tunnel now fills.
+    const MUX_FRAME: usize = 16 * 1024;
+
+    // A tunnel writes up to a frame of the mux at once, and the lane counts frames: without a share of it in bytes a
+    // tunnel filled the lane's 64 frames with 16 KiB each, and a slow client had 1 MiB of it waiting where it had
+    // 171 KiB while each packet was a frame.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_websocket_client_holds_no_more_of_a_tunnel_than_its_queue_and_its_share_of_the_lane() {
+        const ROUNDS: usize = 300;
+        let forwarder = Arc::new(TestForwarder::new(1500, 1));
+        let relay = relay(Config { forwarder: Some(forwarder.clone()), ..Config::default() });
+        let mut client = connect_holding(&relay, SLOW_CONNECTION).await;
+        client.hello().await;
+        let stream = client.ip_open(&forwarder).await;
+
+        // The client reads nothing at first. One packet at a time, each given the time to go as far as it can, until
+        // the tunnel's queue drops one: everything before it is held somewhere between the forwarder and the client.
+        let dropped = || relay.metrics().get(Counter::IpDroppedQueueFull) as usize;
+        let mut delivered = 0;
+        while dropped() == 0 {
+            assert!(delivered < 1000, "1000 packets and no drop: the tunnel holds over {} bytes", delivered * 1400);
+            assert!(forwarder.deliver(0, tunnel_answer(delivered as u16, TUNNEL_PACKET)));
+            delivered += 1;
+            settled("the forwarder's channel", || forwarder.waiting(0) == 0).await;
+            sleep(Duration::from_millis(1)).await;
+        }
+        let stalled = (delivered - dropped()) * TUNNEL_FRAME;
+
+        // Then it reads slowly, a frame at a time with its credit, while packets keep coming faster than it reads: as
+        // a download through the tunnel does on a slow link, whose sender fills the queue until it loses a packet.
+        let mut received = 0;
+        for _ in 0..ROUNDS {
+            let payload = client.credited(stream).await;
+            received += payload.len();
+            for _ in 0..payload.len().div_ceil(TUNNEL_FRAME) + 2 {
+                assert!(forwarder.deliver(0, tunnel_answer(delivered as u16, TUNNEL_PACKET)));
+                delivered += 1;
+            }
+            settled("the forwarder's channel", || forwarder.waiting(0) == 0).await;
+            sleep(Duration::from_millis(1)).await;
+        }
+        let held = (delivered - dropped()) * TUNNEL_FRAME - received;
+
+        // What it held while each packet was a frame: the tunnel's queue, the lane full of packets, the connection's
+        // buffer, and a packet in the hand of the mux's writer and one in the tunnel's.
+        let before = TUNNEL_QUEUE + LANE_OF_PACKETS + SLOW_CONNECTION + 2 * (TUNNEL_FRAME + 5 + 14);
+        assert!(stalled <= before, "the tunnel held {stalled} bytes toward a client that read nothing, over {before}");
+        // Toward a client that reads, the frames are full: the tunnel's share of the lane (80 KiB) and the frame that
+        // may pass it, and in the hand of the mux's writer a frame where it was a packet.
+        let bound = TUNNEL_QUEUE + (5 + 1 + 1) * (MUX_FRAME + 5 + 14) + SLOW_CONNECTION;
+        assert!(held <= bound, "the tunnel holds {held} bytes toward a client that reads slowly, over {bound}");
+    }
+
+    // The same client, on a link that carries 2 MB a second (16 Mbit/s), while 3,000 packets a second come, twice what
+    // the link carries: a packet waits behind what the relay holds for the tunnel, and no longer than it did while
+    // each packet was a frame.
+    #[tokio::test(start_paused = true)]
+    async fn a_packet_toward_a_slow_websocket_client_waits_no_longer_than_its_queue_and_a_lane_of_packets() {
+        const LINK: usize = 2_000_000;
+        const SENDING: Duration = Duration::from_secs(3);
+        let forwarder = Arc::new(TestForwarder::new(1500, 1));
+        let relay = relay(Config { forwarder: Some(forwarder.clone()), ..Config::default() });
+        let mut client = connect_holding(&relay, SLOW_CONNECTION).await;
+        client.hello().await;
+        let stream = client.ip_open(&forwarder).await;
+
+        // the sender: 3 packets each millisecond, each noted with the time it was handed over
+        let start = Instant::now();
+        let count = 3 * SENDING.as_millis() as usize;
+        let sender = forwarder.clone();
+        tokio::spawn(async move {
+            for index in 0..count {
+                sleep_until(start + Duration::from_millis(index as u64 / 3)).await;
+                sender.deliver(0, tunnel_answer(index as u16, TUNNEL_PACKET));
+            }
+        });
+
+        // the client: reads a frame, credits it, and waits for as long as its link takes to carry it
+        let (mut read, mut bytes, mut waits) = (0, Vec::new(), Vec::new());
+        while start.elapsed() < SENDING {
+            let payload = client.credited(stream).await;
+            read += payload.len();
+            bytes.extend(payload);
+            while let Some((packet, taken)) = ip::decode(&bytes).map(|(packet, taken)| (packet.to_vec(), taken)) {
+                bytes.drain(..taken);
+                let sent = Duration::from_millis(u64::from(u16::from_be_bytes([packet[28], packet[29]])) / 3);
+                // the packets sent in the last second, once the queues stood
+                if sent >= SENDING - Duration::from_secs(1) {
+                    waits.push(start.elapsed() - sent);
+                }
+            }
+            sleep_until(start + Duration::from_secs_f64(read as f64 / LINK as f64)).await;
+        }
+        waits.sort();
+        let median = waits[waits.len() / 2];
+
+        // What stood ahead of a packet while each was a frame, at the link's rate: the tunnel's queue, the lane full of
+        // packets and the connection. A tenth more for the frame in the hand of the mux's writer, 16 KiB now.
+        let ahead = TUNNEL_QUEUE + LANE_OF_PACKETS + SLOW_CONNECTION;
+        let bound = Duration::from_secs_f64(ahead as f64 / LINK as f64 * 1.1);
+        assert!(median <= bound, "a packet waits {median:?} at the median toward a slow client, over {bound:?}");
     }
 }

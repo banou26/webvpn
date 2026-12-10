@@ -4,11 +4,11 @@
 //! framing), so the session and socket code runs unchanged over [`Transport`].
 //!
 //! The reader never pauses, since that would stop the control stream with the rest and can deadlock the session.
-//! Backpressure toward the client comes from stream credit, each socket stream's share of the small bulk lane (in
-//! bytes, see [`MAX_DATA_PAYLOAD`]), the lane filling and [`MuxSend`] pending. On a TCP socket's stream, the relay's
-//! CREDIT holds back what the client sends: the stream's OPEN gives the client a window, and the relay credits each
-//! frame once it has read it. What the client sends is held within byte bounds per stream and per session, and going
-//! over resets the streams that hold the most rather than stalling the session.
+//! Backpressure toward the client comes from stream credit, each socket or tunnel stream's share of the small bulk
+//! lane (in bytes, see [`MAX_DATA_PAYLOAD`]), the lane filling and [`MuxSend`] pending. On a TCP socket's stream, the
+//! relay's CREDIT holds back what the client sends: the stream's OPEN gives the client a window, and the relay credits
+//! each frame once it has read it. What the client sends is held within byte bounds per stream and per session, and
+//! going over resets the streams that hold the most rather than stalling the session.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -44,17 +44,23 @@ use crate::transport::{Ended, SendHalf, Transport};
 /// stream that writes whole frames holds one frame in the lane, so busy streams take turns one frame each. A stream
 /// holds less than twice this there (two frames when a write ends in a short one, or many short frames), so a stream
 /// that becomes busy waits in the mux behind the frame being written, less than 32 KiB of each busy socket stream and
-/// what a tunnel's stream holds in the lane, and on the connection behind what it holds unsent (see websocket.rs).
+/// less than 96 KiB of a tunnel's stream, and on the connection behind what it holds unsent (see websocket.rs).
 ///
 /// With the share, 16 KiB frames and the unsent bound together, on a link with a 60 ms round trip and 0.1% loss, an
 /// echo beside a download took a median of 227 ms against 824 ms as released (64 KiB frames, neither share nor bound),
 /// and the longest gap among 8 downloads at once was 220 ms against 2014 ms. A short lane, counted in frames, in place
 /// of the share gave the same echo time but cost a tunnel its queue, since a tunnel's packets are frames too.
 ///
-/// A tunnel's stream is outside the share, and so is the control stream, which has the priority lane. A tunnel's
-/// packets wait in the lane itself, since its sender holds only a short queue ahead of the stream and drops what does
-/// not fit: under the share, a tunnel lost packets in single downloads that lost none outside it.
+/// The control stream is outside the share: it has the priority lane. A tunnel's stream has a larger share,
+/// [`TUNNEL_SHARE`].
 const MAX_DATA_PAYLOAD: usize = 16 * 1024;
+/// The share of the bulk lane a tunnel's stream may hold, in bytes: five frames' worth, so that it holds less than
+/// 96 KiB there, what 64 packets of 1500 bytes took while each packet was a frame of its own. A tunnel's packets wait
+/// in the lane, since its sender holds only a short queue ahead of the stream and drops what does not fit: under a
+/// socket's share, a tunnel lost packets in single downloads that lost none with the lane to itself. Its sender now
+/// writes up to a frame's worth of packets at once, so with no share in bytes a tunnel filled the lane's 64 frames
+/// with 16 KiB each, and a client that read slowly had 1 MiB of it waiting.
+const TUNNEL_SHARE: usize = 5 * MAX_DATA_PAYLOAD;
 /// The window every stream but the control stream starts with, in bytes.
 const INITIAL_STREAM_WINDOW: u64 = 1_048_576;
 
@@ -444,8 +450,8 @@ pub(crate) struct MuxSend {
     state: Arc<SendState>,
     terminals: Arc<Terminals>,
     fin_sent: bool,
-    /// Whether the stream has a share of the bulk lane (see [`MAX_DATA_PAYLOAD`]).
-    shared: bool,
+    /// The stream's share of the bulk lane in bytes (see [`MAX_DATA_PAYLOAD`]), which the control stream has none of.
+    share: Option<usize>,
 }
 
 impl MuxSend {
@@ -456,7 +462,7 @@ impl MuxSend {
             return Poll::Ready(Err(broken_pipe()));
         }
         // The writer's release of the share wakes it.
-        if self.shared && flow.in_lane >= MAX_DATA_PAYLOAD {
+        if self.share.is_some_and(|share| flow.in_lane >= share) {
             return Poll::Pending;
         }
         if flow.granted > flow.sent {
@@ -515,7 +521,7 @@ impl AsyncWrite for MuxSend {
         let result = match this.lane.send_item(mux::encode(kind::DATA, this.id, &buf[..n])) {
             Ok(()) => {
                 flow.sent = flow.sent.saturating_add(n as u64);
-                if this.shared {
+                if this.share.is_some() {
                     flow.in_lane += n;
                 }
                 Ok(n)
@@ -724,7 +730,7 @@ impl WsTransport {
             state,
             terminals: self.inner.terminals.clone(),
             fin_sent: false,
-            shared: !control,
+            share: (!control).then_some(MAX_DATA_PAYLOAD),
         }
     }
 
@@ -802,7 +808,7 @@ impl Transport for WsTransport {
     async fn open_ip_bi(&self) -> Result<(Self::Send, Self::Recv)> {
         let id = self.alloc_id()?;
         let (mut send, recv) = self.register_bidi(id, false);
-        send.shared = false;
+        send.share = Some(TUNNEL_SHARE);
         self.open(id, &[stream_type::IP]).await?;
         Ok((send, recv))
     }
@@ -1562,26 +1568,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tunnel_s_stream_may_fill_the_bulk_lane_and_a_socket_s_stream_only_its_share() {
+    async fn a_tunnel_s_stream_holds_five_frames_worth_of_the_bulk_lane_and_a_socket_s_stream_one() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
             let (mut socket, _socket_recv) = transport.open_bi().await.unwrap();
             let (mut tunnel, _tunnel_recv) = transport.open_ip_bi().await.unwrap();
             next_open(&mut client).await;
             next_open(&mut client).await;
-            let packet = [0; 1500];
-
             // Nothing here yields on a current-thread runtime, so the writer takes no frame off the lane meanwhile.
-            let mut queued = 0;
-            while queued < BULK_LANE_CAP && socket.write_all(&packet).now_or_never().is_some() {
-                queued += 1;
-            }
-            assert_eq!(queued, MAX_DATA_PAYLOAD.div_ceil(packet.len()), "a socket's stream queued past its share");
-            for _ in queued..BULK_LANE_CAP {
-                let write = tunnel.write_all(&packet).now_or_never();
-                write.expect("a tunnel's packet waited with room in the lane").unwrap();
-            }
-            assert_eq!(transport.inner.bulk_tx.capacity(), 0);
+            let queued = |stream: &mut MuxSend, write: &[u8]| {
+                let mut queued = 0;
+                while queued < BULK_LANE_CAP && stream.write_all(write).now_or_never().is_some() {
+                    queued += 1;
+                }
+                queued
+            };
+
+            let packet = [0; 1500];
+            assert_eq!(queued(&mut socket, &packet), MAX_DATA_PAYLOAD.div_ceil(packet.len()), "past a socket's share");
+            // a tunnel's writer hands the stream up to a frame of packets at once
+            let packets = [0; 10 * 1502];
+            assert_eq!(queued(&mut tunnel, &packets), TUNNEL_SHARE.div_ceil(packets.len()), "past a tunnel's share");
+            let held = tunnel.state.flow.lock().unwrap().in_lane;
+            assert!((TUNNEL_SHARE..TUNNEL_SHARE + MAX_DATA_PAYLOAD).contains(&held), "a tunnel holds {held} bytes");
+            assert!(transport.inner.bulk_tx.capacity() > 0, "the lane filled before the shares did");
         })
         .await
         .expect("the lane never filled");
@@ -1707,7 +1717,7 @@ mod tests {
                 state: state.clone(),
                 terminals: Arc::default(),
                 fin_sent: false,
-                shared: true,
+                share: Some(MAX_DATA_PAYLOAD),
             };
 
             let write = tokio::spawn(async move { send.write_all(b"x").await });
