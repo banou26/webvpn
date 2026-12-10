@@ -699,6 +699,14 @@ mod tests {
         text.parse().unwrap()
     }
 
+    /// The IPv6 wildcard at a port that no socket holds at 127.0.0.1. macOS gives `[::]:0` a port without a look at
+    /// the sockets bound to 127.0.0.1, and a datagram to 127.0.0.1 at that port then goes to the other socket, a
+    /// test's that runs beside this one. A named port it refuses while 127.0.0.1 holds it.
+    fn wildcard() -> SocketAddr {
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        sa(&format!("[::]:{free}"))
+    }
+
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
     }
@@ -1193,7 +1201,7 @@ mod tests {
     #[tokio::test]
     async fn a_hairpin_reply_comes_from_the_address_the_sender_dialed() {
         let relay = Shared::new(Config { own_addresses: vec![ip(OWN), ip("3000:1:2::1")], ..Config::default() });
-        let opening = || Opening { relay: relay.clone(), local: sa("[::]:0"), ..Opening::new(Probe::open()) };
+        let opening = || Opening { relay: relay.clone(), local: wildcard(), ..Opening::new(Probe::open()) };
         let (_a, _, mut a) = opening().bind().await;
         let (_b, b_local, mut b) = opening().bind().await;
         let b_port = b_local.port();
@@ -1599,7 +1607,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_socket_that_takes_answers_only_drops_and_counts_what_comes_unasked_and_meters_none_of_it() {
-        let opening = Opening { local: sa("[::]:0"), ..Opening::new(Probe::answers_only()) };
+        let opening = Opening { local: wildcard(), ..Opening::new(Probe::answers_only()) };
         let (harness, local, mut stream) = opening.bind().await;
         let port = local.port();
         let (peer, peer_address) = outside().await;
@@ -1813,7 +1821,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_send_in_the_ipv4_mapped_spelling_is_answered() {
-        let opening = Opening { local: sa("[::]:0"), ..Opening::new(Probe::answers_only()) };
+        let opening = Opening { local: wildcard(), ..Opening::new(Probe::answers_only()) };
         let (harness, local, mut stream) = opening.bind().await;
         let (peer, peer_address) = outside().await;
         let mapped = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), peer_address.port()));
@@ -1860,7 +1868,7 @@ mod tests {
     #[tokio::test]
     async fn a_send_the_relay_turns_onto_another_session_s_socket_is_answered_by_that_socket() {
         let relay = Shared::new(Config { own_addresses: vec![ip(OWN), ip("3000:1:2::1")], ..Config::default() });
-        let opening = |policy| Opening { relay: relay.clone(), local: sa("[::]:0"), ..Opening::new(policy) };
+        let opening = |policy| Opening { relay: relay.clone(), local: wildcard(), ..Opening::new(policy) };
         let (a, a_local, mut a_stream) = opening(Probe::answers_only()).bind().await;
         let (_b, b_local, mut b_stream) = opening(Probe::open()).bind().await;
 
