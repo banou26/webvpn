@@ -17,8 +17,9 @@ pub(crate) const BATCH_PACKETS: usize = 64;
 const BUSY_GAP: Duration = Duration::from_micros(250);
 const BUSY_SPAN: Duration = Duration::from_millis(1);
 /// How long a busy download waits once it read the source empty, so that one wake, one stream write and the
-/// connection's next packets carry what came meanwhile. tokio's timer ends a sleep at a millisecond tick, so this
-/// lasts 0.5 to 1.5 ms, 1 ms on average.
+/// connection's next packets carry what came meanwhile. tokio ends a sleep at a millisecond tick and parks a thread
+/// for whole milliseconds, so the pause lasts about 1 ms under a steady stream, whose packets wake the thread, and
+/// 1 or 2 ms on a thread nothing else wakes.
 pub(crate) const BUSY_PAUSE: Duration = Duration::from_micros(500);
 /// How long a download is not judged busy again once a pause brought it less than a busy rate, the first time and at
 /// the most: the time doubles each time the next pause brings as little, and starts over once a pause brought a busy
