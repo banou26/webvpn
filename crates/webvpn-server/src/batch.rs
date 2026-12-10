@@ -74,7 +74,7 @@ impl Busy {
 /// soon as it answers, whatever that client reads.
 ///
 /// `flush` resolves to whether the stream took the frames. Returns whether the packet may go on: when the stream did
-/// not take them, the hook is dropped without its answer.
+/// not take them, the hook is dropped, answered or not.
 pub(crate) async fn pace(hook: impl Future<Output = ()>, flush: impl Future<Output = bool>) -> bool {
     let (mut hook, mut flush) = (pin!(hook), pin!(flush));
     let (mut waits, mut flushing, mut flushed) = (true, false, false);
@@ -106,6 +106,7 @@ mod tests {
     use std::sync::Arc;
 
     use tokio::sync::{Notify, Semaphore};
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -359,7 +360,8 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(turn.try_lock().is_err());
         stream.notify_one();
-        assert!(!failed.await.unwrap());
+        // within a limit: a `pace` that went on after the failed write would wait for a permit nobody adds
+        assert!(!timeout(Duration::from_secs(5), failed).await.expect("the failed write ends the wait").unwrap());
         assert!(turn.try_lock().is_ok(), "a hook dropped without its answer gives its turn back");
         assert_eq!(answered.load(Ordering::Relaxed), 1, "the hook of the failed write answered");
     }

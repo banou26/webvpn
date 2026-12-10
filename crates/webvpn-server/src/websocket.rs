@@ -1997,7 +1997,7 @@ mod tests {
 
     // A tunnel writes up to a frame of the mux at once, and the lane counts frames: without a share of it in bytes a
     // tunnel filled the lane's 64 frames with 16 KiB each, and a slow client had 1 MiB of it waiting where it had
-    // 171 KiB while each packet was a frame.
+    // 171 KB while each packet was a frame.
     #[tokio::test(start_paused = true)]
     async fn a_slow_websocket_client_holds_no_more_of_a_tunnel_than_its_queue_and_its_share_of_the_lane() {
         const ROUNDS: usize = 300;
