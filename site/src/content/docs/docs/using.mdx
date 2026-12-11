@@ -120,11 +120,11 @@ An address's `ip` holds 4 bytes for IPv4 or 16 for IPv6. `parseIp(text)` reads a
 
 <Code code={listenExample} lang="ts" />
 
-`{ ip: new Uint8Array(4), port: 0 }` is `0.0.0.0` with a free port: every IPv4 address of the relay. A listener needs the relay's `LISTEN` feature. `webvpnd` binds ports from 1024 up, and refuses a lower one with `REFUSED`. With IP tunnels, it also refuses the tunnels' public ports, and 61000 to 65535, the ports the tunnels' connections leave from, with `ADDRESS_IN_USE`. `listener.close()` stops listening, and `connections` ends.
+`{ ip: new Uint8Array(4), port: 0 }` is `0.0.0.0` with a free port: every IPv4 address of the relay. A listener needs the relay's `LISTEN` feature. `webvpnd` binds ports from 1024 up by default, and refuses a lower one with `REFUSED`. A relay refuses with `ADDRESS_IN_USE` a port that another of its sockets of the same kind holds, a listener beside a listener or a UDP socket beside a UDP socket, of any session, at the same address or an overlapping one: `::` overlaps every address, and `0.0.0.0` every IPv4 address and `::`. It also refuses, at any address, the port one of its carriers serves on: a listener on its WebSocket port, 8443 on `webvpnd` by default, and a UDP socket on its WebTransport port, 4433. With IP tunnels, `webvpnd` also refuses the tunnels' public ports, and 61000 to 65535, the ports the tunnels' connections leave from, with `ADDRESS_IN_USE`. `listener.close()` stops listening, and `connections` ends.
 
 ## Use UDP
 
-`session.udpBind(local)` binds a UDP socket on the relay. Port `0` takes a free port. `webvpnd` refuses the ports it refuses a listener, as above. Other computers send to the relay's address on `socket.local.port`, though a relay may deliver only the answers to what the socket sent, as below.
+`session.udpBind(local)` binds a UDP socket on the relay. Port `0` takes a free port. A relay refuses the ports that [Listen on a port](#listen-on-a-port) lists. Other computers send to the relay's address on `socket.local.port`, though a relay may deliver only the answers to what the socket sent, as below.
 
 <Code code={udpExample} lang="ts" />
 

@@ -61,7 +61,7 @@ For each socket the relay opens a real operating system socket, from its own add
 - **A name** is looked up by the relay. The client sends a whole DNS query. The relay sends it to the resolver its operator set, a DNS over HTTPS endpoint or one DNS server, and passes the whole answer back, or, set to its computer's own resolver, asks that resolver for the name's addresses and builds the answer. A relay with no resolver set looks no name up.
 - **An IP tunnel** is routed by the relay. It forwards the client's packets as a router does, under the same rules as a socket's destination, and sends back only what answers them, or a datagram or a new TCP connection to a public port it gave the tunnel.
 
-The relay's policy decides which addresses a session may reach and which ports it may bind, and may pace and count its bytes. The default rules of `webvpnd` reach public addresses only, bind ports from 1024 up, and neither pace nor count: see [what the default rules allow](/docs/running-a-relay/#what-the-default-rules-allow).
+The relay's policy decides which addresses a session may reach and which ports it may bind, and may pace and count its bytes. Whatever the policy says, the relay keeps a session's sockets off the port one of its carriers serves on, and off a port another of its sockets holds at an overlapping address, as [Listen on a port](/docs/using/#listen-on-a-port) says. The default rules of `webvpnd` reach public addresses only, bind ports from 1024 up, and neither pace nor count: see [what the default rules allow](/docs/running-a-relay/#what-the-default-rules-allow).
 
 ## Who sees what
 
