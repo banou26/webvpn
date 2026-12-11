@@ -228,10 +228,14 @@ socket id is complete; a client discards such a stream.
 
 ### TCP listeners
 
-`TcpListen` binds as a BSD socket does: port 0 takes a free port, any other port is bound exactly or refused. `Socket`
-carries the bound address and no remote address. For each connection the listener accepts, the relay sends `Accepted`
-and opens that socket's stream. A connection the relay had to turn away is told with `AcceptRefused`. A listener the
-relay has to end on its own is told with `Closed`, and is gone from then on.
+`TcpListen` binds as a BSD socket does: port 0 takes a free port, any other port is bound exactly or refused. A port is
+refused with `ADDRESS_IN_USE` where a carrier of the relay serves on it in that protocol, at any address, and where
+another socket of the relay holds it at an address that overlaps the one asked for: `::` overlaps every address of both
+families, `0.0.0.0` every IPv4 address and `::`, and two other addresses overlap when they are one address, an
+IPv4-mapped one read as its IPv4 address. `Socket` carries the bound address and no remote address. For each connection
+the listener accepts, the relay sends `Accepted` and opens that socket's stream. A connection the relay had to turn away
+is told with `AcceptRefused`. A listener the relay has to end on its own is told with `Closed`, and is gone from then
+on.
 
 ### UDP
 
