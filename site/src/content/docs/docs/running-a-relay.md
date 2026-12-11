@@ -3,7 +3,7 @@ title: Running a relay
 description: Host a WebVPN relay with webvpnd, installed with cargo or built with its Dockerfile, with its ports, its certificate, its settings and its endpoints.
 ---
 
-`webvpnd` is the WebVPN relay as a program. It runs one relay on WebTransport and on a WebSocket, under the default rules, and takes every setting from an environment variable.
+`webvpnd` is the WebVPN relay as a program. It runs one relay on WebTransport and on a WebSocket, under the default rules, and takes every setting from an environment variable. It runs on Linux and macOS. On Windows, [embed the relay](/docs/embedding/#on-windows) in a program of your own.
 
 ## Start it
 

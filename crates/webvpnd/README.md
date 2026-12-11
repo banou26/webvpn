@@ -1,7 +1,8 @@
 # webvpnd
 
 The WebVPN relay as a program. It runs one relay on WebTransport and on WebSocket, with the default policy, and takes
-its settings from environment variables only.
+its settings from environment variables only. It runs on Linux and macOS. On Windows, embed the relay with the
+`webvpn-server` library in a program of your own.
 
 ```sh
 cargo install webvpnd
