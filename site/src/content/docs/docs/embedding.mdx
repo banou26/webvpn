@@ -13,8 +13,8 @@ The dependencies of the [example](#an-example) are:
 
 ```toml
 [dependencies]
-webvpn-server = "0.5"
-webvpn-proto = "0.5"
+webvpn-server = "0.6"
+webvpn-proto = "0.6"
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
 ```
@@ -32,7 +32,7 @@ Each carrier re-exports the crate its types come from, at the version `webvpn-se
 - `policy()` returns the policy, for a program that reads what its policy counted.
 - `sessions()` is the number of sessions the policy admitted that have not ended, the ones still in their hello exchange included. A client still in its carrier's handshake is not counted.
 - `metrics()` returns the relay's counters, which `get(counter)` reads one by one. `render_metrics()` renders them all in the Prometheus text format. A later release may add counters, as it may add kinds of socket, UDP carriers and ways a client ends its session, so a `match` over `Counter`, `SocketKind`, `UdpCarrier` or `Ended` has a wildcard arm.
-- `watch_own_ipv6()` reads the relay's own global IPv6 addresses from the system now and every second after, and treats each as an own address. It works on Linux and macOS. On another system, Windows among them, it does nothing. Call it once, before the relay takes sessions.
+- `watch_own_ipv6()` reads the relay's own global IPv6 addresses from the system now and every second after, and treats each as an own address. It works on Linux, macOS and Windows. On another system it does nothing. Call it once, before the relay takes sessions.
 - `own_addresses()` returns the relay's own addresses now: the ones in its settings, then the IPv6 addresses `watch_own_ipv6()` last read.
 - `stop(grace)` [stops the relay](#stop).
 - `stopping()` is true once `stop` was called, and `stopped()` resolves then.
@@ -116,7 +116,7 @@ The library takes the form as it is given, with no rule of its own about an empt
 
 `Dns::System` has the relay look a client's names up with the computer's own resolver, the one its other programs use.
 
-- **What it follows.** The relay asks the system's standard address lookup, `getaddrinfo`, as the computer's other programs do, so it follows what they follow. On Linux that is the hosts line of `/etc/nsswitch.conf`: the hosts file, a local DNS stub with its per-network servers and VPN domains, the servers and search domains of `/etc/resolv.conf`, and names of the local network when a module for them is listed. On macOS it is the resolver configuration that `scutil --dns` shows, with per-domain and per-interface resolvers, a VPN's resolvers, `.local` names and the hosts file. On Windows the relay calls the same system lookup, and its behavior there has not been tested.
+- **What it follows.** The relay asks the system's standard address lookup, `getaddrinfo`, as the computer's other programs do, so it follows what they follow. On Linux that is the hosts line of `/etc/nsswitch.conf`: the hosts file, a local DNS stub with its per-network servers and VPN domains, the servers and search domains of `/etc/resolv.conf`, and names of the local network when a module for them is listed. On macOS it is the resolver configuration that `scutil --dns` shows, with per-domain and per-interface resolvers, a VPN's resolvers, `.local` names and the hosts file. On Windows it is the system's own lookup too, with the hosts file and the name servers of each network adapter: a name of the hosts file and `localhost` are answered, and a missing name is refused within 30 ms (checked on Windows Server 2025). A VPN's names go the same way and were not checked.
 - **What it answers.** An `A` or `AAAA` question gets the addresses the system gives, in its order, under the name asked even when a search domain completed it, with a time to live of 0 and no `CNAME`. A name the system does not find gets `NXDOMAIN`, and so does every other failure, a computer with no network included. Any other question gets a response code and no record, such as `NOTIMP` for another type. A DNS server or a DNS over HTTPS endpoint answers every type.
 - **What it costs.** The system is asked for every address family at once, so an `A` question costs an `AAAA` lookup too. A call to the system cannot be stopped: each lookup holds a thread, and its place among the relay's 64 lookups and the 16 of one client address, until the system returns, also after the relay answered the client `LOOKUP_FAILED` at 5 seconds. A missing `.local` name can take 5 seconds, and a missing name of one label several seconds where the local network is asked for it.
 - **What it shows.** A page learns every name the computer resolves and the addresses they hold, private ones included: names in its hosts file, on its network, of a company network or a VPN, the computer's own name and `localhost`. The policy decides what a session reaches, not what it learns: `Basic` refuses a connection to a loopback or private address, by name as by address. How fast an answer comes also tells a page which names the computer looked up a moment ago.
@@ -303,9 +303,13 @@ The first line makes a random credential. A client presents the same bytes in it
 
 ```toml
 [dependencies]
-webvpn-server = "0.5"
+webvpn-server = "0.6"
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+
+# for the timers it asks of Windows
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Media"] }
 ```
 
 From a checkout of the source:
@@ -334,6 +338,27 @@ A page passes the address as `url` and the hash in `serverCertificateHashes`, as
 - **What a session reaches.** `Basic` lets a session reach public addresses only, which keeps out loopback and the private and link-local ranges. A session still reaches the computer and the other hosts of its network at their global IPv6 addresses and at a public IPv4 address they hold, and the router at its address toward the internet, which behind a NAT is the network's public IPv4 address. A router may answer there, from inside the network, with services it keeps from the internet, such as its settings page. On Linux and macOS, `watch_own_ipv6()`, which the example calls, sends a connection to one of the computer's global IPv6 addresses only to a socket a session bound on the relay, and refuses every other address on their links. On another system, Windows among them, it does nothing: refuse the network's IPv6 prefixes in a policy that wraps `Basic`. On every system, list a public IPv4 address the computer holds in `Config::own_addresses`, which the relay reads once, and refuse the router's address toward the internet, which can change, and the network's other public IPv4 addresses in such a policy. `allow_private_targets: true` opens loopback and the private ranges, `127.0.0.1` and every service of this computer that listens there included.
 - **Listeners and unasked datagrams.** `listen: false` refuses every TCP listener, and the relay's hello does not offer one. A session may still bind a UDP socket, and its sockets take datagrams from anyone: `Session::takes_unasked_udp()` returns `true` by default, and `Basic` keeps that. A policy that wraps `Basic` and returns `false` there keeps them to [answers](#unasked-datagrams).
 - **Names.** Without an argument the example sets `dns` to `Dns::System`, so the relay looks a client's names up as this computer's other programs do, and a DNS server or a DNS over HTTPS endpoint given as the argument takes the computer's place. A DNS server carries each name in clear text, as [a DNS server](#a-dns-server) says. Many of those names lead to private addresses: a lookup hands them to the page, while `Basic` refuses a connection to them. Every page of this computer comes from one address, so all of them share the 16 lookups of one client address: a page that asks 16 names the system is slow to answer, such as missing `.local` names, holds up every page's lookups and connections by name until the system answers. [Names from this computer](#names-from-this-computer) says what the relay follows and what it shows.
+
+## On Windows
+
+The library builds with the Microsoft toolchain, and its tests pass on Windows Server 2025 but for one that is not run there. A GitHub runner runs them, started by hand before a release; the release gate itself runs on Linux and macOS. `webvpnd` is for Linux and macOS, and IP tunnels for Linux.
+
+**Ask Windows for timers of a millisecond.** Left alone, Windows ends a timer up to 16 ms late while nothing else wakes the thread: a sleep of half a millisecond lasted 13 ms at the median. QUIC paces its packets with timers, and the pause between the reads of a busy download is one. Over a path with a round trip of 200 ms, an upload of 16 MiB took 7 to 14 seconds, and under 4 once the program had called `timeBeginPeriod(1)`. The library does not call it: it changes the timers of the whole process, which is the program's to decide. The example above calls it first.
+
+A client can see these differences on a relay that runs on Windows:
+
+- **The end of what a peer sent before a reset can be lost.** When a peer resets a TCP connection, Windows gives the relay none of the bytes it had not read yet. Linux and macOS hand them over first. The client gets the reset either way.
+- **A connection the computer itself refuses takes 2 seconds to fail.** Windows tries a refused connect twice more before it gives up, so a connect to a closed port of the relay's own computer is refused after 2 seconds.
+- **A UDP socket bound to one address keeps it** through a disconnect, as on Linux, where macOS can move it.
+- **Two sockets of the relay reach each other only when both are bound to every address, or both to the same one.** A send to one of the relay's own addresses, on a port another of its sockets holds, goes to that socket through the computer. A socket bound to `0.0.0.0` or `::` is reached there at the loopback address, and Windows passes nothing between the loopback address and the computer's other addresses. So a socket bound to one address of the computer does not reach one bound to every address, nor the other way round.
+
+What the relay does there so that nothing else differs:
+
+- A client's socket at an IPv6 address takes IPv4 too. Windows keeps an IPv6 socket to IPv6 unless it is told otherwise before the bind.
+- A port one client's socket holds is refused to every other socket, at any address. Left alone, Windows lets a later socket bind the same port at another address, `127.0.0.1` beside `::` for one, and gives that socket the port's packets.
+- `watch_own_ipv6()` reads the computer's addresses with `GetAdaptersAddresses`.
+
+The sockets the program binds for the carriers stay its own: a listener at `[::]`, or one from `webtransport::bind_socket`, takes IPv6 alone on Windows unless the program tells it otherwise.
 
 ## A carrier of your own
 
@@ -380,6 +405,6 @@ An accept loop of your own stops taking clients once `relay.stopping()` is true.
 - **It logs no address.** It logs through `tracing`, and nothing it logs names a client. The program chooses the subscriber.
 - **It keeps no state between relays.** Each relay has its own sessions and its own counts, and writes nothing to disk. A new relay starts from nothing.
 - **It installs no signal handler.** The program waits for the signal it stops on, and calls `stop`.
-- **It raises no limit.** A TCP connection a client holds takes two open files, and a listener or a UDP socket one, so a program that holds many raises its open-files limit itself, as `webvpnd` does.
+- **It raises no limit.** A TCP connection a client holds takes two open files, and a listener or a UDP socket one, so a program that holds many raises its open-files limit itself, as `webvpnd` does. [On Windows](#on-windows) the program asks for timers of a millisecond itself.
 - **It loads no certificate.** The program reads it, renews it and hands it to each carrier.
 - **It serves no health or metrics endpoint.** `render_metrics()` returns the text, and `websocket::Options::http` answers plain requests on the WebSocket port, such as a load probe.
