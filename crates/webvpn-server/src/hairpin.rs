@@ -523,7 +523,7 @@ fn unembed(ip: IpAddr) -> IpAddr {
 fn overlap(a: IpAddr, b: IpAddr) -> bool {
     let holds_every = |ip: IpAddr, other: IpAddr| match ip {
         IpAddr::V6(ip) => ip.is_unspecified(),
-        IpAddr::V4(ip) => ip.is_unspecified() && (other.is_ipv4() || other.is_unspecified()),
+        IpAddr::V4(ip) => ip.is_unspecified() && other.is_ipv4(),
     };
     let (a, b) = (a.to_canonical(), b.to_canonical());
     a == b || holds_every(a, b) || holds_every(b, a)
