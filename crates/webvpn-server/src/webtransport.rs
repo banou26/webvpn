@@ -28,7 +28,7 @@ use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerC
 
 pub use wtransport;
 
-use crate::policy::Policy;
+use crate::policy::{Policy, Proto};
 use crate::relay::{Relay, CLOSE_WAIT};
 use crate::session::{Setup, UdpCarrier};
 use crate::transport::{Ended, NoRoom, SendHalf, Transport, UploadReceived, UploadWindows, STREAM_WAIT};
@@ -359,6 +359,9 @@ impl Transport for WtTransport {
 /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes), from the window that config grants at the
 /// handshake, so the budget holds for such an endpoint only: quinn's own default puts no bound on a connection.
 ///
+/// While it runs, the relay refuses a client's UDP socket on the endpoint's port, at any address, with
+/// `ADDRESS_IN_USE`, so that no client takes what reaches the endpoint.
+///
 /// Returns once the stop began, every connection it took ended and the relay holds no session of any carrier (or
 /// its stop gave up waiting for them), after giving the endpoint up to 2 seconds to send the closes still owed
 /// (`Endpoint::wait_idle`). So a relay that still holds another carrier's sessions through its grace keeps refusing
@@ -366,6 +369,7 @@ impl Transport for WtTransport {
 /// wtransport's `Endpoint::accept` panics on a closed endpoint, so the endpoint must stay open while this runs. What
 /// it logs names no client.
 pub async fn serve<P: Policy>(relay: Relay<P>, endpoint: Arc<Endpoint<Server>>) {
+    let _port = endpoint.local_addr().ok().map(|local| relay.hold_for_carrier(Proto::Udp, local.port()));
     let connections = TaskTracker::new();
     let done = async {
         relay.stopped().await;

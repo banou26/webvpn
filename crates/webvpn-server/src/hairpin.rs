@@ -36,6 +36,12 @@ pub(crate) struct BoundPort {
     lease: Lease,
 }
 
+/// A port one of the relay's carriers serves on, refused to every socket of a session until this is dropped.
+pub(crate) struct CarrierPort {
+    ports: Arc<Mutex<Ports>>,
+    key: (Proto, u16),
+}
+
 /// The socket a route onto the relay's own address leads to. A route held across an await is checked with
 /// [`Hairpin::is_live`] right before it is used, since that socket may have closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,10 +72,12 @@ struct Own {
 
 // The bound address only picks where a dial onto an own address goes; a peer outside reaches the socket directly.
 // Owner ids rise and are never reused, so an id also tells a lease from a later binding of the same port. No two
-// bindings of one port have addresses that overlap.
+// bindings of one port have addresses that overlap. A carrier's port leads no dial anywhere, so it is kept apart, with
+// the count of the carriers that serve on it.
 #[derive(Default)]
 struct Ports {
     held: HashMap<(Proto, u16), Vec<(IpAddr, u64)>>,
+    carriers: HashMap<(Proto, u16), usize>,
     next_owner: u64,
 }
 
@@ -175,14 +183,18 @@ impl Hairpin {
     }
 
     /// Puts the address a session's socket is bound to on record, so a dial onto an own address at that port reaches
-    /// the socket. Refused with `ADDRESS_IN_USE`, and nothing put on record, when another socket on record holds the
-    /// port at an address that overlaps this one, as Linux refuses such a bind: `::` overlaps every address of both
-    /// families, `0.0.0.0` every IPv4 address and `::`, and two other addresses overlap when they are one address, an
-    /// IPv4-mapped one read as its IPv4 address. The check and the record are one step, so of two binds that overlap
-    /// one is refused.
+    /// the socket. Refused with `ADDRESS_IN_USE`, and nothing put on record, on a port one of the relay's carriers
+    /// serves on in `proto` ([`hold_for_carrier`](Self::hold_for_carrier)), at any address, and when another socket on
+    /// record holds the port at an address that overlaps this one, as Linux refuses such a bind: `::` overlaps every
+    /// address of both families, `0.0.0.0` every IPv4 address and `::`, and two other addresses overlap when they are
+    /// one address, an IPv4-mapped one read as its IPv4 address. The check and the record are one step, so of two binds
+    /// that overlap one is refused.
     pub fn register(&self, proto: Proto, bound: SocketAddr) -> Result<BoundPort, Refusal> {
         let key = (proto, bound.port());
         let mut ports = self.ports.lock().unwrap();
+        if ports.carriers.contains_key(&key) {
+            return Err(Refusal::new(ErrorCode::ADDRESS_IN_USE, "the relay serves its clients on the port"));
+        }
         if ports.held.get(&key).is_some_and(|owners| owners.iter().any(|&(ip, _)| overlap(ip, bound.ip()))) {
             return Err(Refusal::new(ErrorCode::ADDRESS_IN_USE, "another socket on the relay holds the port"));
         }
@@ -190,6 +202,13 @@ impl Hairpin {
         ports.next_owner += 1;
         ports.held.entry(key).or_default().push((bound.ip(), owner));
         Ok(BoundPort { ports: self.ports.clone(), lease: Lease { proto, port: bound.port(), owner } })
+    }
+
+    /// Refuses `port` in `proto` to every socket of a session, at every address, until the guard is dropped: the port
+    /// a carrier of the relay serves on. A dial onto an own address at that port leads to no socket of the relay.
+    pub fn hold_for_carrier(&self, proto: Proto, port: u16) -> CarrierPort {
+        *self.ports.lock().unwrap().carriers.entry((proto, port)).or_default() += 1;
+        CarrierPort { ports: self.ports.clone(), key: (proto, port) }
     }
 
     /// Binds a session's socket with `bind`, then puts it on record ([`register`](Self::register)): the socket, the
@@ -258,6 +277,18 @@ impl Drop for BoundPort {
             owners.retain(|&(_, owner)| owner != self.lease.owner);
             if owners.is_empty() {
                 ports.held.remove(&key);
+            }
+        }
+    }
+}
+
+impl Drop for CarrierPort {
+    fn drop(&mut self) {
+        let mut ports = self.ports.lock().unwrap();
+        if let Some(carriers) = ports.carriers.get_mut(&self.key) {
+            *carriers -= 1;
+            if *carriers == 0 {
+                ports.carriers.remove(&self.key);
             }
         }
     }
@@ -578,6 +609,11 @@ mod tests {
         pub(crate) fn take_kernel_list(&self, kernel: &str) {
             *self.own.write().unwrap() = Own::new(&self.given, &parse_if_inet6(kernel).unwrap());
         }
+
+        /// Whether a carrier holds `port` in `proto` ([`Hairpin::hold_for_carrier`]).
+        pub(crate) fn carrier_holds(&self, proto: Proto, port: u16) -> bool {
+            self.ports.lock().unwrap().carriers.contains_key(&(proto, port))
+        }
     }
 
     fn relay(given: &[&str], kernel: &str) -> Hairpin {
@@ -834,6 +870,32 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         let failing = || std::future::ready(Err::<((), SocketAddr), _>(Error::from(ErrorKind::AddrInUse)));
         let failed = hairpin.bind_on_record(Proto::Udp, any_port, failing).await.err().map(|r| r.code);
         assert_eq!(failed, Some(ErrorCode::ADDRESS_IN_USE), "a bind the system refused, answered at once");
+    }
+
+    #[test]
+    fn a_carrier_s_port_is_refused_at_every_address_in_its_protocol_alone_until_the_carrier_lets_it_go() {
+        let hairpin = Hairpin::new(vec![ip("203.0.113.7"), ip("2001:db8::1")], vec![30000..=30007, 31000..=31039]);
+        let addresses = ["[::]", "0.0.0.0", "127.0.0.1", "10.42.0.5", "[::1]", "[3000:1:2::1]", "[::ffff:127.0.0.1]"];
+        for (proto, other) in [(Proto::Tcp, Proto::Udp), (Proto::Udp, Proto::Tcp)] {
+            let carrier = hairpin.hold_for_carrier(proto, 41090);
+            let second = hairpin.hold_for_carrier(proto, 41090);
+            for address in addresses {
+                let at = format!("{address}:41090");
+                assert_eq!(refusal(&hairpin, proto, &at), Some(ErrorCode::ADDRESS_IN_USE), "{proto:?} {at}");
+                assert_eq!(refusal(&hairpin, other, &at), None, "{other:?} {at}");
+                assert_eq!(refusal(&hairpin, proto, &format!("{address}:41091")), None, "{proto:?} another port");
+            }
+            assert_eq!(dial(&hairpin, proto, "203.0.113.7:41090"), REFUSED, "a dial leads to no carrier");
+            assert_eq!(dial(&hairpin, proto, "[2001:db8::1]:41090"), REFUSED);
+            drop(second);
+            assert_eq!(refusal(&hairpin, proto, "[::1]:41090"), Some(ErrorCode::ADDRESS_IN_USE), "one carrier left");
+            drop(carrier);
+            let _free = hairpin.register(proto, sa("[::]:41090")).expect("free once its carriers let it go");
+        }
+        // a carrier on one of the host's public ports changes nothing of where a dial there goes
+        let _carrier = hairpin.hold_for_carrier(Proto::Tcp, 30001);
+        assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:30001"), Some(Ok(sa("203.0.113.7:30001"))));
+        assert!(hairpin.ports.lock().unwrap().held.is_empty());
     }
 
     #[test]

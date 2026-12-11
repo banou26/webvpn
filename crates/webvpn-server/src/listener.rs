@@ -279,6 +279,31 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "websocket")]
+    #[tokio::test]
+    async fn a_listener_on_the_port_of_the_websocket_carrier_is_refused_at_every_address_while_it_serves() {
+        let relay = crate::Relay::new(crate::Basic::default(), Config::default());
+        let carrier = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let carried = carrier.local_addr().unwrap().port();
+        let serving = tokio::spawn(crate::websocket::serve(relay.clone(), carrier, Default::default()));
+        let shared = relay.shared();
+        within(async {
+            while !shared.hairpin.carrier_holds(Proto::Tcp, carried) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        // the system takes a listener at ::1 beside the carrier's at 127.0.0.1
+        for address in ["[::1]", "127.0.0.1", "[::]", "0.0.0.0"] {
+            let refused = listening_on(shared.clone(), local(), &format!("{address}:{carried}")).await;
+            assert_eq!(code(&refused.answer), (1, ErrorCode::ADDRESS_IN_USE), "{address}");
+        }
+        relay.stop(std::time::Duration::ZERO).await;
+        within(serving).await.unwrap();
+        let after = listening_on(shared, local(), &format!("[::1]:{carried}")).await;
+        assert_eq!(port(&after.answer), carried, "the port is free once the carrier stopped");
+    }
+
     #[tokio::test]
     async fn a_port_the_policy_refuses_is_not_bound() {
         let refused = listening(local(), "127.0.0.1:80").await;

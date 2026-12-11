@@ -22,7 +22,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::either::Either;
 use tracing::{debug, warn};
 
-use crate::policy::Policy;
+use crate::policy::{Policy, Proto};
 use crate::relay::Relay;
 use crate::session::{Setup, UdpCarrier};
 use crate::ws;
@@ -99,7 +99,11 @@ type Upgraded = WebSocketStream<Prefixed<Either<TlsStream<TcpStream>, TcpStream>
 /// The relay asks its policy about the session after the upgrade, so a refusal reaches the client as a `Bye` with
 /// `SESSION_LIMIT` and the policy's message, then a WebSocket close with code 4003 (4000 plus `SESSION_LIMIT`) and the
 /// same message. Nothing it logs names a client.
+///
+/// While it runs, the relay refuses a client's listener on the listener's port, at any address, with
+/// `ADDRESS_IN_USE`, so that no client takes the connections meant for the relay.
 pub async fn serve<P: Policy>(relay: Relay<P>, listener: TcpListener, options: Options) {
+    let _port = listener.local_addr().ok().map(|local| relay.hold_for_carrier(Proto::Tcp, local.port()));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     raise_receive_buffer(&listener);
     loop {

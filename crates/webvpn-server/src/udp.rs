@@ -1094,6 +1094,33 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "webtransport")]
+    #[tokio::test]
+    async fn a_socket_on_the_port_of_the_webtransport_carrier_is_refused_at_every_address_while_it_serves() {
+        use crate::webtransport::{self, wtransport};
+        let relay = crate::Relay::new(Basic::default(), Config::default());
+        let (identity, socket) = (wtransport::Identity::self_signed(["localhost"]).unwrap(), sa("127.0.0.1:0"));
+        let bind = wtransport::ServerConfig::builder().with_bind_socket(webtransport::bind_socket(socket).unwrap());
+        let endpoint = wtransport::Endpoint::server(webtransport::server_config(bind, identity)).unwrap();
+        let carried = endpoint.local_addr().unwrap().port();
+        let serving = tokio::spawn(webtransport::serve(relay.clone(), Arc::new(endpoint)));
+        let shared = relay.shared();
+        until(|| shared.hairpin.carrier_holds(Proto::Udp, carried)).await;
+        let opening = |address: &str| {
+            let local = sa(&format!("{address}:{carried}"));
+            Opening { relay: shared.clone(), local, ..Opening::new(Probe::open()) }
+        };
+        // the system takes a socket at ::1 beside the carrier's at 127.0.0.1
+        for address in ["[::1]", "127.0.0.1", "[::]", "0.0.0.0"] {
+            let (_, reply) = opening(address).start().await;
+            assert_eq!(code(&reply), (1, ErrorCode::ADDRESS_IN_USE), "{address}");
+        }
+        relay.stop(Duration::ZERO).await;
+        timeout(WAIT, serving).await.expect("the carrier stops").unwrap();
+        let (_after, reply) = opening("[::1]").start().await;
+        assert!(matches!(reply, RelayPacket::Socket { .. }), "free once the carrier stopped: {reply:?}");
+    }
+
     // macOS gives `[::]:0` a port without a look at the sockets bound to 127.0.0.1 (see `wildcard`), which the relay
     // then refuses beside its own socket there, and binds again. As far as a test can show, no client sees it.
     #[tokio::test]

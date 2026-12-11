@@ -328,6 +328,19 @@ impl<P: Policy> Relay<P> {
         self.0.shared.metrics.clone()
     }
 
+    /// Refuses `port` in `proto` to every socket of a session, at every address, until the guard is dropped: a
+    /// built-in carrier holds the port it serves on so, while it serves.
+    #[cfg(any(feature = "webtransport", feature = "websocket"))]
+    pub(crate) fn hold_for_carrier(&self, proto: crate::Proto, port: u16) -> crate::hairpin::CarrierPort {
+        self.0.shared.hairpin.hold_for_carrier(proto, port)
+    }
+
+    /// What every session of the relay shares, for a test that runs a socket of this relay by itself.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> Arc<Shared> {
+        self.0.shared.clone()
+    }
+
     /// Sessions the policy admitted that have not ended yet, the ones still in their hello exchange included. A client
     /// still in its carrier's handshake, or turned away before its admission, is not counted.
     pub fn sessions(&self) -> usize {
