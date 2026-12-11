@@ -149,7 +149,7 @@ A policy is two traits. The relay asks its `Policy` once for each session, and a
 
 ### `Policy`
 
-**`admit(peer)`** is called for each client after its carrier's handshake and before the hello exchange. `peer` is the client's address as the carrier saw it. `Ok` returns the session's rules. `Err` closes the session with `SESSION_LIMIT` and the refusal's message, which the client reads first in a `Bye`. The value `admit` returns lives exactly as long as the session and is dropped when it ends, so what a policy counted at admission is given back in its `Drop`. The relay does not call `admit` once it is stopping, or for a client it turned away because `max_pending_sessions` sessions were in setup.
+**`admit(peer)`** is called for each client after its carrier's handshake and before the hello exchange. `peer` is the client's address as the carrier saw it, and an IPv4 client's is IPv4 also where a listener at every address saw an IPv4-mapped IPv6 address, so a policy that counts by address finds one client under one key. `Ok` returns the session's rules. `Err` closes the session with `SESSION_LIMIT` and the refusal's message, which the client reads first in a `Bye`. The value `admit` returns lives exactly as long as the session and is dropped when it ends, so what a policy counted at admission is given back in its `Drop`. The relay does not call `admit` once it is stopping, or for a client it turned away because `max_pending_sessions` sessions were in setup.
 
 **`auth()`** says whether the relay takes credentials, which the relay's hello tells every client:
 
