@@ -483,6 +483,17 @@ mod tests {
 
     fn served<P: Policy>(policy: P, config: Config) -> Served<P> {
         let (identity, hash) = identity();
+        // The receive buffer of `bind_socket`, as a relay's own socket has it. At the system's default, 224 KiB on
+        // Linux, this socket and those of `path` dropped 5 to 700 datagrams of each 16 MiB upload whenever the test's
+        // runtime came late to them, and QUIC's recovery then made that upload over a path of 200 ms take 3.1 to 7.6 s,
+        // where it took 2.9 to 3.3 s with this buffer and dropped none (Linux held to three cores, with
+        // `net.core.rmem_max` raised: at a stock one the buffer is about 448 KiB and still drops some; measured
+        // 2026-12-11). Windows keeps the system's buffer: with this one an upload on loopback moves at 290 MB/s there,
+        // outruns the relay's writes to its destination and holds a window, in two tests whose upload must never be
+        // backlogged (Windows 11 build 26300, same day).
+        #[cfg(not(windows))]
+        let bind = ServerConfig::builder().with_bind_socket(bind_socket(loopback()).unwrap());
+        #[cfg(windows)]
         let bind = ServerConfig::builder().with_bind_address(loopback());
         let endpoint = Arc::new(Endpoint::server(server_config(bind, identity)).unwrap());
         let address = endpoint.local_addr().unwrap();
@@ -1490,8 +1501,13 @@ mod tests {
         unsafe {
             windows_sys::Win32::Media::timeBeginPeriod(1);
         }
-        let near = Arc::new(tokio::net::UdpSocket::bind(loopback()).await.unwrap());
-        let far = Arc::new(tokio::net::UdpSocket::bind(loopback()).await.unwrap());
+        // the receive buffer of a relay's socket, for the same reason (see `served`)
+        let bind = || {
+            let socket = bind_socket(loopback()).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            Arc::new(tokio::net::UdpSocket::from_std(socket).unwrap())
+        };
+        let (near, far) = (bind(), bind());
         far.connect(server).await.unwrap();
         let (address, cut) = (near.local_addr().unwrap(), Arc::new(AtomicBool::new(false)));
         let flag = cut.clone();
