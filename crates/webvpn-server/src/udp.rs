@@ -59,17 +59,17 @@ pub(crate) async fn bind<T: Transport, S: Session>(
         session.reply(error(id, refusal)).await;
         bail!("a UDP bind was refused");
     }
-    let (udp, bound) = match bind_port_locked(local).await {
+    let hairpin = &session.relay.hairpin;
+    // The record after the socket, so it goes before the system frees the port.
+    let (udp, bound, bound_port) = match hairpin.bind_on_record(Proto::Udp, local, || bind_port_locked(local)).await {
         Ok(bound) => bound,
-        Err(failure) => {
+        Err(refusal) => {
+            let code = refusal.code.0;
             session.release(socket);
-            session.reply(error(id, Refusal::from_io(&failure))).await;
-            bail!("a UDP bind failed: {:?}", failure.kind());
+            session.reply(error(id, refusal)).await;
+            bail!("a UDP bind failed: code {code}");
         }
     };
-    // Declared after the socket, so the record goes before the system frees the port.
-    let bound_port = session.relay.hairpin.register(Proto::Udp, bound);
-    let hairpin = &session.relay.hairpin;
     let metrics = &session.relay.metrics;
 
     let reply = RelayPacket::Socket { id, socket, local: hairpin.public_spelling(bound), remote: None };
@@ -1063,6 +1063,50 @@ mod tests {
         assert!(refused.ended().await.is_err());
     }
 
+    // The systems refuse most of these binds themselves: Linux each of them, macOS all but `::` beside `0.0.0.0`, and
+    // Windows some with WSAEACCES (measured 2026-12-11).
+    #[tokio::test]
+    async fn a_socket_beside_one_at_every_address_on_its_port_is_refused_and_the_first_keeps_its_datagrams() {
+        for every in ["[::]", "0.0.0.0"] {
+            let relay = Shared::new(Config::default());
+            let opening = |local: String| {
+                let local = sa(&local);
+                Opening { relay: relay.clone(), local, ..Opening::new(Probe::open()) }
+            };
+            // a port no socket holds at 127.0.0.1, where the test sends
+            let wanted = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let (_first, _, mut stream) = opening(format!("{every}:{wanted}")).bind().await;
+            // `::1` overlaps `::` and not `0.0.0.0`
+            let seconds = [("127.0.0.1", true), ("[::]", true), ("0.0.0.0", true), ("[::1]", every == "[::]")];
+            for (second, refused) in seconds {
+                let (mut beside, reply) = opening(format!("{second}:{wanted}")).start().await;
+                match refused {
+                    true => {
+                        assert_eq!(code(&reply), (1, ErrorCode::ADDRESS_IN_USE), "{second} beside {every}");
+                        assert!(beside.ended().await.is_err());
+                    }
+                    false => assert!(matches!(reply, RelayPacket::Socket { .. }), "{second} beside {every}: {reply:?}"),
+                }
+            }
+            let (peer, _) = outside().await;
+            peer.send_to(b"still", ("127.0.0.1", wanted)).await.unwrap();
+            assert_eq!(stream.next().await.1, b"still", "{every}");
+        }
+    }
+
+    // macOS gives `[::]:0` a port without a look at the sockets bound to 127.0.0.1 (see `wildcard`), which the relay
+    // then refuses beside its own socket there, and binds again. As far as a test can show, no client sees it.
+    #[tokio::test]
+    async fn a_bind_of_port_0_is_not_refused_for_a_port_another_socket_of_the_relay_holds() {
+        let relay = Shared::new(Config::default());
+        let mut held = Vec::new();
+        for local in ["127.0.0.1:0", "[::]:0"].into_iter().flat_map(|local| std::iter::repeat_n(sa(local), 128)) {
+            let (harness, reply) = Opening { relay: relay.clone(), local, ..Opening::new(Probe::open()) }.start().await;
+            assert!(matches!(reply, RelayPacket::Socket { .. }), "{local}: {reply:?}");
+            held.push(harness);
+        }
+    }
+
     #[tokio::test]
     async fn a_packet_goes_each_way_on_the_stream_and_names_its_source() {
         let (harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
@@ -1307,7 +1351,7 @@ mod tests {
         let hairpin = Hairpin::new(vec![ip(OWN)], Vec::new());
         let (receiver, target) = outside().await;
         let (sender, _) = outside().await;
-        let bound = hairpin.register(Proto::Udp, target);
+        let bound = hairpin.register(Proto::Udp, target).unwrap();
         let route =
             crate::hairpin::route(&hairpin, &Probe::open(), Proto::Udp, sa(&format!("{OWN}:{}", target.port())));
         let route = route.unwrap();
@@ -1331,7 +1375,7 @@ mod tests {
     async fn a_disconnect_keeps_the_port_and_drops_the_lease_only_with_the_peer() {
         let (udp, bound) = bind_port_locked(sa("127.0.0.1:0")).await.unwrap();
         let hairpin = Hairpin::new(vec![ip(OWN)], Vec::new());
-        let _bound = hairpin.register(Proto::Udp, bound);
+        let _bound = hairpin.register(Proto::Udp, bound).unwrap();
         let route = hairpin.own_route(Proto::Udp, sa(&format!("{OWN}:{}", bound.port()))).unwrap().unwrap();
         let connected = Mutex::new(Some((route.dial, route.lease)));
 
@@ -2505,7 +2549,7 @@ mod tests {
     async fn a_socket_that_ends_for_its_relay_peer_s_close_first_writes_the_datagrams_it_took_before() {
         let relay = Shared::new(Config { own_addresses: vec![ip(OWN)], ..Config::default() });
         let (target, target_address) = outside_blocking();
-        let registered = relay.hairpin.register(Proto::Udp, target_address);
+        let registered = relay.hairpin.register(Proto::Udp, target_address).unwrap();
         let closes = Mutex::new(Some((3, Box::new(move || drop(registered)) as Act)));
         let policy = Probe { at_call: closes, ..Probe::open() };
         let (mut harness, local, mut stream) = Opening { relay, ..Opening::new(policy) }.bind().await;

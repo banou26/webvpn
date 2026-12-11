@@ -3,6 +3,7 @@
 //! tunnel the host sends that port to. An address a socket reports is spelled as the public one its peer knows.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{Error, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
@@ -18,6 +19,8 @@ use crate::policy::{Proto, Refusal, Session};
 
 const KERNEL_IPV6: &str = "/proc/net/if_inet6";
 const REREAD: Duration = Duration::from_secs(1);
+/// Tries at a bind of port 0 whose record is refused.
+const PORT_0_ATTEMPTS: usize = 3;
 
 /// The relay's own addresses, the ports sessions hold on them, and the ports the host sends to IP tunnels.
 pub(crate) struct Hairpin {
@@ -62,7 +65,8 @@ struct Own {
 }
 
 // The bound address only picks where a dial onto an own address goes; a peer outside reaches the socket directly.
-// Owner ids rise and are never reused, so an id also tells a lease from a later binding of the same port.
+// Owner ids rise and are never reused, so an id also tells a lease from a later binding of the same port. No two
+// bindings of one port have addresses that overlap.
 #[derive(Default)]
 struct Ports {
     held: HashMap<(Proto, u16), Vec<(IpAddr, u64)>>,
@@ -171,13 +175,45 @@ impl Hairpin {
     }
 
     /// Puts the address a session's socket is bound to on record, so a dial onto an own address at that port reaches
-    /// the socket.
-    pub fn register(&self, proto: Proto, bound: SocketAddr) -> BoundPort {
+    /// the socket. Refused with `ADDRESS_IN_USE`, and nothing put on record, when another socket on record holds the
+    /// port at an address that overlaps this one, as Linux refuses such a bind: `::` overlaps every address of both
+    /// families, `0.0.0.0` every IPv4 address and `::`, and two other addresses overlap when they are one address, an
+    /// IPv4-mapped one read as its IPv4 address. The check and the record are one step, so of two binds that overlap
+    /// one is refused.
+    pub fn register(&self, proto: Proto, bound: SocketAddr) -> Result<BoundPort, Refusal> {
+        let key = (proto, bound.port());
         let mut ports = self.ports.lock().unwrap();
+        if ports.held.get(&key).is_some_and(|owners| owners.iter().any(|&(ip, _)| overlap(ip, bound.ip()))) {
+            return Err(Refusal::new(ErrorCode::ADDRESS_IN_USE, "another socket on the relay holds the port"));
+        }
         let owner = ports.next_owner;
         ports.next_owner += 1;
-        ports.held.entry((proto, bound.port())).or_default().push((bound.ip(), owner));
-        BoundPort { ports: self.ports.clone(), lease: Lease { proto, port: bound.port(), owner } }
+        ports.held.entry(key).or_default().push((bound.ip(), owner));
+        Ok(BoundPort { ports: self.ports.clone(), lease: Lease { proto, port: bound.port(), owner } })
+    }
+
+    /// Binds a session's socket with `bind`, then puts it on record ([`register`](Self::register)): the socket, the
+    /// address it took and its record. A failed bind, and a socket the record refuses, which is dropped, are answered
+    /// with their refusal, but for a bind of port 0, whose port the system chose: that one is bound again, three times
+    /// in all, and the sockets refused so far are held until this returns, so that the system gives another port.
+    pub async fn bind_on_record<T, F>(
+        &self,
+        proto: Proto,
+        local: SocketAddr,
+        mut bind: impl FnMut() -> F,
+    ) -> Result<(T, SocketAddr, BoundPort), Refusal>
+    where
+        F: Future<Output = std::io::Result<(T, SocketAddr)>>,
+    {
+        let mut refused = Vec::new();
+        loop {
+            let (socket, bound) = bind().await.map_err(|failure| Refusal::from_io(&failure))?;
+            match self.register(proto, bound) {
+                Ok(on_record) => return Ok((socket, bound, on_record)),
+                Err(_) if local.port() == 0 && refused.len() + 1 < PORT_0_ATTEMPTS => refused.push(socket),
+                Err(refusal) => return Err(refusal),
+            }
+        }
     }
 
     /// Whether the socket `lease` leads to is still on record.
@@ -450,8 +486,21 @@ fn unembed(ip: IpAddr) -> IpAddr {
     }
 }
 
-// Exact-family bindings outrank cross-family ones, the newest binding wins within a tier, and a tier holding routes
-// to different addresses is refused rather than picked at random.
+// Whether two binds of one port clash, as Linux judges them. An IPv4-mapped address is read as its IPv4 address, which
+// a socket bound to it holds (Linux 7.2 and macOS 27.2, measured 2026-12-11); the other spellings `unembed` reads are
+// IPv6 addresses of their own here.
+fn overlap(a: IpAddr, b: IpAddr) -> bool {
+    let holds_every = |ip: IpAddr, other: IpAddr| match ip {
+        IpAddr::V6(ip) => ip.is_unspecified(),
+        IpAddr::V4(ip) => ip.is_unspecified() && (other.is_ipv4() || other.is_unspecified()),
+    };
+    let (a, b) = (a.to_canonical(), b.to_canonical());
+    a == b || holds_every(a, b) || holds_every(b, a)
+}
+
+// Exact-family bindings outrank cross-family ones, and a tier holding routes to different addresses is refused rather
+// than picked at random. The record holds no two bindings of a port whose addresses overlap, so no two of a tier lead
+// to one address.
 fn hairpin_route(owners: &[(IpAddr, u64)], original: SocketAddr) -> Option<(IpAddr, u64)> {
     let exact_exists = owners.iter().any(|(ip, _)| ip.is_ipv4() == original.is_ipv4());
     let mut route: Option<(IpAddr, u64)> = None;
@@ -462,7 +511,6 @@ fn hairpin_route(owners: &[(IpAddr, u64)], original: SocketAddr) -> Option<(IpAd
         let dial = hairpin_dial_ip(bound_ip, original);
         match route {
             Some((previous, _)) if previous != dial => return None,
-            // entries are in registration order, so a later one is newer
             _ => route = Some((dial, owner)),
         }
     }
@@ -542,6 +590,11 @@ mod tests {
         hairpin.own_route(proto, sa(target)).map(|route| route.map(|r| r.dial).map_err(|r| r.code))
     }
 
+    /// The code `bound` is refused with, or `None` when it went on record, where it stays no longer than this call.
+    fn refusal(hairpin: &Hairpin, proto: Proto, bound: &str) -> Option<ErrorCode> {
+        hairpin.register(proto, sa(bound)).err().map(|refusal| refusal.code)
+    }
+
     fn soon(done: impl Fn() -> bool) -> bool {
         (0..30).any(|_| {
             thread::sleep(Duration::from_millis(100));
@@ -581,8 +634,8 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     #[test]
     fn only_a_port_a_session_holds_is_routed() {
         let hairpin = relay(&["203.0.113.7"], "");
-        let tcp = hairpin.register(Proto::Tcp, sa("0.0.0.0:41001"));
-        let udp = hairpin.register(Proto::Udp, sa("0.0.0.0:41002"));
+        let tcp = hairpin.register(Proto::Tcp, sa("0.0.0.0:41001")).unwrap();
+        let udp = hairpin.register(Proto::Udp, sa("0.0.0.0:41002")).unwrap();
 
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41001"), Some(Ok(sa("127.0.0.1:41001"))));
         assert_eq!(dial(&hairpin, Proto::Udp, "203.0.113.7:41002"), Some(Ok(sa("127.0.0.1:41002"))));
@@ -619,7 +672,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         }
         assert_eq!(dial(&hairpin, Proto::Tcp, "198.51.100.1:30000"), None, "not an own address");
         // a port a session holds still leads to its socket
-        let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41001"));
+        let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41001")).unwrap();
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41001"), Some(Ok(sa("127.0.0.1:41001"))));
         assert_eq!(dial(&relay(&["203.0.113.7"], ""), Proto::Tcp, "203.0.113.7:30000"), REFUSED, "no public ports");
     }
@@ -627,8 +680,8 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     #[test]
     fn the_route_follows_the_bound_address() {
         let hairpin = relay(&["203.0.113.7"], "");
-        let _any_v6 = hairpin.register(Proto::Tcp, sa("[::]:41003"));
-        let _pinned = hairpin.register(Proto::Tcp, sa("127.0.0.1:41004"));
+        let _any_v6 = hairpin.register(Proto::Tcp, sa("[::]:41003")).unwrap();
+        let _pinned = hairpin.register(Proto::Tcp, sa("127.0.0.1:41004")).unwrap();
 
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41003"), Some(Ok(sa("127.0.0.1:41003"))));
         assert_eq!(dial(&hairpin, Proto::Tcp, "[::ffff:203.0.113.7]:41003"), Some(Ok(sa("[::ffff:127.0.0.1]:41003"))));
@@ -639,8 +692,8 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     #[test]
     fn bindings_to_different_addresses_on_one_port_are_refused_as_ambiguous() {
         let hairpin = relay(&["203.0.113.7"], "");
-        let first = hairpin.register(Proto::Tcp, sa("127.0.0.1:41010"));
-        let second = hairpin.register(Proto::Tcp, sa("10.42.0.5:41010"));
+        let first = hairpin.register(Proto::Tcp, sa("127.0.0.1:41010")).unwrap();
+        let second = hairpin.register(Proto::Tcp, sa("10.42.0.5:41010")).unwrap();
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41010"), REFUSED);
         drop(first);
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41010"), Some(Ok(sa("10.42.0.5:41010"))));
@@ -651,8 +704,8 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     #[test]
     fn dropping_the_newer_binding_restores_the_older_route() {
         let hairpin = relay(&["203.0.113.7"], "");
-        let first = hairpin.register(Proto::Tcp, sa("127.0.0.1:41011"));
-        let second = hairpin.register(Proto::Tcp, sa("10.42.0.5:41011"));
+        let first = hairpin.register(Proto::Tcp, sa("127.0.0.1:41011")).unwrap();
+        let second = hairpin.register(Proto::Tcp, sa("10.42.0.5:41011")).unwrap();
         drop(second);
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41011"), Some(Ok(sa("127.0.0.1:41011"))));
         drop(first);
@@ -660,20 +713,136 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     }
 
     #[test]
-    fn the_newest_of_equal_routes_wins() {
+    fn a_binding_that_overlaps_one_on_record_is_refused_and_the_first_keeps_its_record_and_routes() {
+        let hairpin = relay(&["203.0.113.7", "2001:db8::1"], "");
+        let first = hairpin.register(Proto::Udp, sa("0.0.0.0:41018")).unwrap();
+        let targets = ["203.0.113.7:41018", "[::ffff:203.0.113.7]:41018"];
+        let routes = || targets.map(|target| hairpin.own_route(Proto::Udp, sa(target)));
+        let before = routes();
+        for second in ["0.0.0.0", "127.0.0.1", "10.42.0.5", "[::]", "[::ffff:127.0.0.1]"] {
+            let second = format!("{second}:41018");
+            assert_eq!(refusal(&hairpin, Proto::Udp, &second), Some(ErrorCode::ADDRESS_IN_USE), "{second}");
+        }
+        assert_eq!(routes(), before);
+        let route = before[0].clone().unwrap().unwrap();
+        assert_eq!((route.dial, route.lease), (sa("127.0.0.1:41018"), Some(first.lease)));
+        assert!(hairpin.is_live(&first.lease) && hairpin.binds_every(&first.lease));
+        assert_eq!(hairpin.ports.lock().unwrap().held[&(Proto::Udp, 41018)].len(), 1, "a refused bind left nothing");
+        assert_eq!(dial(&hairpin, Proto::Udp, "[2001:db8::1]:41018"), Some(Ok(sa("[::ffff:127.0.0.1]:41018"))));
+        drop(first);
+        assert!(hairpin.ports.lock().unwrap().held.is_empty());
+        let _second = hairpin.register(Proto::Udp, sa("127.0.0.1:41018")).expect("free once the first went");
+    }
+
+    // Each pair of addresses a socket may report, the row's bound first and the column's second, in both protocols:
+    // 1 where the second is refused. Linux 7.2 refused and took the pairs of ::, 0.0.0.0, 127.0.0.1, ::1,
+    // ::ffff:127.0.0.1 and ::ffff:0.0.0.0 so, in UDP and in TCP (measured 2026-12-11). The last three are 127.0.0.1 in
+    // an IPv4-compatible, a 6to4 and a NAT64 spelling, which a socket takes for IPv6 addresses.
+    #[test]
+    fn a_binding_is_refused_beside_one_whose_address_overlaps_its_own_on_the_same_protocol_and_port() {
+        let addresses = [
+            "::", "0.0.0.0", "127.0.0.1", "10.42.0.5", "::1", "3000:1:2::1", "::ffff:127.0.0.1", "::ffff:0.0.0.0",
+            "::127.0.0.1", "2002:7f00:1::1", "64:ff9b::7f00:1",
+        ];
+        let refused = [
+            "11111111111",
+            "11110011000",
+            "11100011000",
+            "11010001000",
+            "10001000000",
+            "10000100000",
+            "11100011000",
+            "11110011000",
+            "10000000100",
+            "10000000010",
+            "10000000001",
+        ];
+        let at = |address: &str, port: u16| SocketAddr::new(ip(address), port);
+        for (first, row) in addresses.into_iter().zip(refused) {
+            for (second, refused) in addresses.into_iter().zip(row.chars()) {
+                for (proto, other) in [(Proto::Tcp, Proto::Udp), (Proto::Udp, Proto::Tcp)] {
+                    let hairpin = relay(&["203.0.113.7"], "");
+                    let _first = hairpin.register(proto, at(first, 41060)).unwrap();
+                    let _other_protocol = hairpin.register(other, at(second, 41060)).expect("the other protocol");
+                    let _other_port = hairpin.register(proto, at(second, 41061)).expect("another port");
+                    let second_bind = hairpin.register(proto, at(second, 41060)).map(drop).map_err(|r| r.code);
+                    let expected = if refused == '1' { Err(ErrorCode::ADDRESS_IN_USE) } else { Ok(()) };
+                    assert_eq!(second_bind, expected, "{proto:?}: {second} beside {first}");
+                }
+            }
+        }
+    }
+
+    // The check and the record are one step: of binds that overlap, made at once, one passes.
+    #[test]
+    fn of_overlapping_bindings_made_at_once_one_passes() {
         let hairpin = relay(&["203.0.113.7"], "");
-        let _older = hairpin.register(Proto::Udp, sa("0.0.0.0:41018"));
-        let newer = hairpin.register(Proto::Udp, sa("127.0.0.1:41018"));
-        let route = hairpin.own_route(Proto::Udp, sa("203.0.113.7:41018")).unwrap().unwrap();
-        assert_eq!(route.dial, sa("127.0.0.1:41018"));
-        assert_eq!(route.lease, Some(newer.lease));
+        for _ in 0..200 {
+            let start = std::sync::Barrier::new(8);
+            let passed = thread::scope(|scope| {
+                let binds: Vec<_> = ["0.0.0.0", "[::]", "127.0.0.1", "[::ffff:127.0.0.1]"]
+                    .iter()
+                    .cycle()
+                    .take(8)
+                    .map(|address| {
+                        let (hairpin, start) = (&hairpin, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            hairpin.register(Proto::Udp, sa(&format!("{address}:41064")))
+                        })
+                    })
+                    .collect();
+                binds.into_iter().filter_map(|bind| bind.join().unwrap().ok()).collect::<Vec<_>>()
+            });
+            assert_eq!(passed.len(), 1);
+        }
+    }
+
+    // The system chose the port of a bind of port 0, so a port the record refuses there is bound again, and a port the
+    // client named is not.
+    #[tokio::test]
+    async fn a_bind_of_port_0_whose_port_is_refused_is_tried_again_three_times_in_all() {
+        let hairpin = relay(&["203.0.113.7"], "");
+        let hold = |port: u16| hairpin.register(Proto::Udp, SocketAddr::from(([0; 4], port))).unwrap();
+        let _held = [41070, 41071, 41072].map(hold);
+        // A system that gives `ports` in turn, whose sockets are tokens. Each bind notes how many sockets were alive.
+        let system = |ports: Vec<u16>| {
+            let (token, alive) = (Arc::new(()), Arc::new(Mutex::new(Vec::new())));
+            let (noted, mut ports) = (alive.clone(), ports.into_iter());
+            let bind = move || {
+                noted.lock().unwrap().push(Arc::strong_count(&token) - 1);
+                let port = ports.next().expect("no more binds than ports");
+                std::future::ready(Ok((token.clone(), SocketAddr::from(([127, 0, 0, 1], port)))))
+            };
+            (bind, alive)
+        };
+        let any_port = sa("127.0.0.1:0");
+
+        let (bind, alive) = system(vec![41070, 41071, 41080]);
+        let (_, bound, _record) = hairpin.bind_on_record(Proto::Udp, any_port, bind).await.unwrap();
+        assert_eq!(bound, sa("127.0.0.1:41080"));
+        assert_eq!(*alive.lock().unwrap(), [0, 1, 2], "the sockets refused so far are held");
+
+        let (bind, alive) = system(vec![41070, 41071, 41072, 41081]);
+        let refused = hairpin.bind_on_record(Proto::Udp, any_port, bind).await.err().map(|r| r.code);
+        assert_eq!((refused, alive.lock().unwrap().len()), (Some(ErrorCode::ADDRESS_IN_USE), 3));
+
+        let (bind, alive) = system(vec![41070, 41082]);
+        let refused = hairpin.bind_on_record(Proto::Udp, sa("127.0.0.1:41070"), bind).await.err().map(|r| r.code);
+        assert_eq!((refused, alive.lock().unwrap().len()), (Some(ErrorCode::ADDRESS_IN_USE), 1), "a port named");
+
+        let failing = || std::future::ready(Err::<((), SocketAddr), _>(Error::from(ErrorKind::AddrInUse)));
+        let failed = hairpin.bind_on_record(Proto::Udp, any_port, failing).await.err().map(|r| r.code);
+        assert_eq!(failed, Some(ErrorCode::ADDRESS_IN_USE), "a bind the system refused, answered at once");
     }
 
     #[test]
     fn bindings_of_both_families_route_by_the_dialer_family() {
         let hairpin = relay(&["203.0.113.7", "2001:db8::1"], "");
-        let v4 = hairpin.register(Proto::Udp, sa("0.0.0.0:41012"));
-        let v6 = hairpin.register(Proto::Udp, sa("[::]:41012"));
+        let v4 = hairpin.register(Proto::Udp, sa("0.0.0.0:41012")).unwrap();
+        // `::` takes IPv4 too, so it overlaps `0.0.0.0`
+        assert_eq!(refusal(&hairpin, Proto::Udp, "[::]:41012"), Some(ErrorCode::ADDRESS_IN_USE));
+        let v6 = hairpin.register(Proto::Udp, sa("[::1]:41012")).unwrap();
         assert_eq!(dial(&hairpin, Proto::Udp, "203.0.113.7:41012"), Some(Ok(sa("127.0.0.1:41012"))));
         assert_eq!(dial(&hairpin, Proto::Udp, "[2001:db8::1]:41012"), Some(Ok(sa("[::1]:41012"))));
         drop(v6);
@@ -687,7 +856,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     fn a_concrete_ipv6_bind_is_dialed_directly_from_an_ipv4_spelling() {
         let hairpin = relay(&["203.0.113.7"], "");
         for proto in [Proto::Tcp, Proto::Udp] {
-            let pinned_v6 = hairpin.register(proto, sa("[::1]:41013"));
+            let pinned_v6 = hairpin.register(proto, sa("[::1]:41013")).unwrap();
             assert_eq!(dial(&hairpin, proto, "203.0.113.7:41013"), Some(Ok(sa("[::1]:41013"))));
             assert_eq!(dial(&hairpin, proto, "[::ffff:203.0.113.7]:41013"), Some(Ok(sa("[::1]:41013"))));
             drop(pinned_v6);
@@ -698,17 +867,21 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     #[test]
     fn an_ipv4_spelling_over_two_distinct_ipv6_routes_is_refused_as_ambiguous() {
         let hairpin = relay(&["203.0.113.7"], "");
-        let _any_v6 = hairpin.register(Proto::Udp, sa("[::]:41016"));
-        let pinned_v6 = hairpin.register(Proto::Udp, sa("[::1]:41016"));
-        assert_eq!(dial(&hairpin, Proto::Udp, "203.0.113.7:41016"), REFUSED);
-        drop(pinned_v6);
+        let any_v6 = hairpin.register(Proto::Udp, sa("[::]:41016")).unwrap();
+        assert_eq!(refusal(&hairpin, Proto::Udp, "[::1]:41016"), Some(ErrorCode::ADDRESS_IN_USE), "`::` holds `::1`");
         assert_eq!(dial(&hairpin, Proto::Udp, "203.0.113.7:41016"), Some(Ok(sa("127.0.0.1:41016"))));
+        drop(any_v6);
+        let _loopback = hairpin.register(Proto::Udp, sa("[::1]:41016")).unwrap();
+        let other = hairpin.register(Proto::Udp, sa("[3000:1:2::1]:41016")).unwrap();
+        assert_eq!(dial(&hairpin, Proto::Udp, "203.0.113.7:41016"), REFUSED);
+        drop(other);
+        assert_eq!(dial(&hairpin, Proto::Udp, "203.0.113.7:41016"), Some(Ok(sa("[::1]:41016"))));
     }
 
     #[test]
     fn a_route_carries_a_lease_that_ends_with_its_binding() {
         let hairpin = relay(&["203.0.113.7"], "");
-        let bound = hairpin.register(Proto::Udp, sa("0.0.0.0:41014"));
+        let bound = hairpin.register(Proto::Udp, sa("0.0.0.0:41014")).unwrap();
         let route = hairpin.own_route(Proto::Udp, sa("203.0.113.7:41014")).unwrap().unwrap();
         let lease = route.lease.expect("a route onto a relay socket carries a lease");
         assert_eq!(route.dial, sa("127.0.0.1:41014"));
@@ -717,7 +890,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         drop(bound);
         assert!(!hairpin.is_live(&lease));
 
-        let rebound = hairpin.register(Proto::Udp, sa("0.0.0.0:41014"));
+        let rebound = hairpin.register(Proto::Udp, sa("0.0.0.0:41014")).unwrap();
         assert!(!hairpin.is_live(&lease), "a later binding of the same port is another socket");
         let fresh = hairpin.own_route(Proto::Udp, sa("203.0.113.7:41014")).unwrap().unwrap().lease.unwrap();
         assert!(hairpin.is_live(&fresh));
@@ -729,8 +902,10 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     #[test]
     fn the_registry_frees_a_port_when_its_last_binding_drops() {
         let hairpin = relay(&["203.0.113.7"], "");
-        let bound: Vec<BoundPort> =
-            (0..4).map(|i| hairpin.register(Proto::Udp, sa(&format!("0.0.0.0:{}", 41020 + i % 2)))).collect();
+        let bound: Vec<BoundPort> = ["0.0.0.0:41020", "[::1]:41020", "127.0.0.1:41021", "[::1]:41021"]
+            .map(|bound| hairpin.register(Proto::Udp, sa(bound)).unwrap())
+            .into();
+        assert_eq!(refusal(&hairpin, Proto::Udp, "0.0.0.0:41020"), Some(ErrorCode::ADDRESS_IN_USE), "one `0.0.0.0`");
         assert_eq!(hairpin.ports.lock().unwrap().held.len(), 2);
         drop(bound);
         assert!(hairpin.ports.lock().unwrap().held.is_empty());
@@ -739,7 +914,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     #[test]
     fn without_own_addresses_everything_is_left_to_the_policy() {
         let hairpin = Hairpin::new(Vec::new(), Vec::new());
-        let _bound = hairpin.register(Proto::Tcp, sa("0.0.0.0:41030"));
+        let _bound = hairpin.register(Proto::Tcp, sa("0.0.0.0:41030")).unwrap();
         for t in ["127.0.0.1:41030", "[::1]:41030", "198.51.100.1:41030", "[3000:1::1]:41030", "[fe80::1]:41030"] {
             assert_eq!(dial(&hairpin, Proto::Tcp, t), None, "{t}");
         }
@@ -774,8 +949,8 @@ fd000000000000000000000000000001 06 40 00 80    eth0
             std::net::UdpSocket::from(socket)
         };
         let (a, b) = (both_families(), both_families());
-        let _a_bound = hairpin.register(Proto::Udp, a.local_addr().unwrap());
-        let _b_bound = hairpin.register(Proto::Udp, b.local_addr().unwrap());
+        let _a_bound = hairpin.register(Proto::Udp, a.local_addr().unwrap()).unwrap();
+        let _b_bound = hairpin.register(Proto::Udp, b.local_addr().unwrap()).unwrap();
         // the relay's route, then the source the receiving app is told
         let pass = |from: &std::net::UdpSocket, to: &std::net::UdpSocket, target: SocketAddr| {
             // an IPv6 socket takes an IPv4 destination in its IPv4-mapped spelling on every system, and macOS only so
@@ -853,8 +1028,8 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         assert_eq!(dial(&hairpin, Proto::Tcp, "[3000:4:0:ffff::1]:443"), REFUSED, "the on-link /48");
         assert_eq!(dial(&hairpin, Proto::Tcp, "[3000:5::9]:443"), REFUSED, "an address still being checked");
 
-        let _v6 = hairpin.register(Proto::Tcp, sa("[::]:41020"));
-        let _v4 = hairpin.register(Proto::Tcp, sa("0.0.0.0:41021"));
+        let _v6 = hairpin.register(Proto::Tcp, sa("[::]:41020")).unwrap();
+        let _v4 = hairpin.register(Proto::Tcp, sa("0.0.0.0:41021")).unwrap();
         assert_eq!(dial(&hairpin, Proto::Tcp, "[3000:1:2::5]:41020"), Some(Ok(sa("[::1]:41020"))));
         assert_eq!(dial(&hairpin, Proto::Tcp, "[3000:1:2::9]:41020"), REFUSED);
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41021"), Some(Ok(sa("127.0.0.1:41021"))));
@@ -866,7 +1041,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     #[test]
     fn an_address_is_own_exactly_when_the_relay_routes_it_itself() {
         let hairpin = relay(&["203.0.113.7"], IF_INET6);
-        let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41040"));
+        let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41040")).unwrap();
         for target in [
             "203.0.113.7:41040",
             "203.0.113.7:22",
@@ -896,8 +1071,8 @@ fd000000000000000000000000000001 06 40 00 80    eth0
             vec![30000..=30103, 31000..=31039],
         );
         hairpin.take_kernel_list(&kernel);
-        let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41040"));
-        let _held_udp = hairpin.register(Proto::Udp, sa("[::]:41041"));
+        let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41040")).unwrap();
+        let _held_udp = hairpin.register(Proto::Udp, sa("[::]:41041")).unwrap();
 
         let mut addresses: Vec<IpAddr> = Vec::new();
         for v4 in ["203.0.113.7", "192.0.2.77", "11.0.0.7", "198.51.100.1", "127.0.0.1", "0.0.0.0", "8.8.8.8"] {

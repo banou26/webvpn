@@ -538,7 +538,15 @@ pub(crate) mod tests {
         policy: S,
         config: Config,
     ) -> (Arc<SessionHandle<T, S>>, mpsc::Receiver<RelayPacket>) {
-        let relay = Shared::new(config);
+        handle_on(Shared::new(config), transport, policy)
+    }
+
+    /// [`handle`] for a session of `relay`.
+    pub(crate) fn handle_on<T: Transport, S: Session>(
+        relay: Arc<Shared>,
+        transport: T,
+        policy: S,
+    ) -> (Arc<SessionHandle<T, S>>, mpsc::Receiver<RelayPacket>) {
         let (replies, replied) = mpsc::channel(16);
         let lookup_slots = relay.dns.as_ref().map(|dns| dns.visitor_slots(CLIENT));
         let handle = SessionHandle {

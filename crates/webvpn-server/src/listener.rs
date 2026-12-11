@@ -27,15 +27,19 @@ pub(crate) async fn listen<T: Transport, S: Session>(
         bail!("a listener's first request is not a listen");
     };
     // Port 0 takes a free port and any other is bound exactly or refused, as BSD sockets bind. The port is never
-    // forced to 0: the policy's floor and the system's AddrInUse keep a port from being taken over.
+    // forced to 0: the policy's floor, the system's AddrInUse and the relay's record keep a port from being taken over.
     let bound = async {
         session.policy.check_bind(Proto::Tcp, local)?;
         crate::tunnel::check_bind(&session.relay, local)?;
-        let listener = bind(local).await.map_err(|failure| Refusal::from_io(&failure))?;
-        let bound = listener.local_addr().map_err(|failure| Refusal::from_io(&failure))?;
-        Ok::<_, Refusal>((listener, bound))
+        let bind = || async {
+            let listener = bind(local).await?;
+            let bound = listener.local_addr()?;
+            Ok((listener, bound))
+        };
+        session.relay.hairpin.bind_on_record(Proto::Tcp, local, bind).await
     };
-    let (listener, bound) = match bound.await {
+    // the record after the listener, so it drops before the system frees the port
+    let (listener, bound, on_record) = match bound.await {
         Ok(bound) => bound,
         Err(refusal) => {
             let code = refusal.code.0;
@@ -44,8 +48,6 @@ pub(crate) async fn listen<T: Transport, S: Session>(
             bail!("the listener did not bind: code {code}");
         }
     };
-    // after the listener, so the record drops before the system frees the port
-    let on_record = session.relay.hairpin.register(Proto::Tcp, bound);
     let local = session.relay.hairpin.public_spelling(bound);
     session.reply(RelayPacket::Socket { id, socket, local, remote: None }).await;
 
@@ -148,8 +150,8 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::relay::Config;
-    use crate::tcp::tests::{code, handle, local, within, CLIENT, PUBLIC};
+    use crate::relay::{Config, Shared};
+    use crate::tcp::tests::{code, handle_on, local, within, CLIENT, PUBLIC};
     use crate::testing::{self, Client, MemoryTransport};
 
     const LISTENER: u32 = 4;
@@ -166,9 +168,17 @@ mod tests {
     }
 
     async fn listening<S: Session>(policy: S, local: &str) -> Listening<S> {
+        listening_on(relay(), policy, local).await
+    }
+
+    fn relay() -> Arc<Shared> {
+        Shared::new(Config { own_addresses: vec![PUBLIC], ..Config::default() })
+    }
+
+    /// [`listening`], for a session of `relay`.
+    async fn listening_on<S: Session>(relay: Arc<Shared>, policy: S, local: &str) -> Listening<S> {
         let (transport, client) = testing::session(CLIENT);
-        let config = Config { own_addresses: vec![PUBLIC], ..Config::default() };
-        let (session, mut replies) = handle(transport, policy, config);
+        let (session, mut replies) = handle_on(relay, transport, policy);
         let (requests, queue) = mpsc::channel(4);
         requests.try_send(ClientPacket::TcpListen { id: 1, local: local.parse().unwrap() }).unwrap();
         let (register, registered) = mpsc::channel(4);
@@ -239,6 +249,34 @@ mod tests {
         let taken = listening(local(), &holder.local_addr().unwrap().to_string()).await;
         assert_eq!(code(&taken.answer), (1, ErrorCode::ADDRESS_IN_USE));
         assert!(within(taken.task).await.unwrap().is_err());
+    }
+
+    // Linux refuses each bind refused here itself. macOS takes a listener at 127.0.0.1 beside one at every address, as
+    // tokio's listener asks for SO_REUSEADDR there, and Windows refuses it with WSAEACCES (measured 2026-12-11).
+    #[tokio::test]
+    async fn a_listener_beside_one_at_every_address_on_its_port_is_refused_and_the_first_keeps_its_connections() {
+        for every in ["[::]", "0.0.0.0"] {
+            let relay = relay();
+            // a port no socket holds at 127.0.0.1, where the test connects
+            let wanted = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+            let mut first = listening_on(relay.clone(), local(), &format!("{every}:{wanted}")).await;
+            assert_eq!(port(&first.answer), wanted, "{every}");
+            // `::1` overlaps `::` and not `0.0.0.0`
+            let seconds = [("127.0.0.1", true), ("[::]", true), ("0.0.0.0", true), ("[::1]", every == "[::]")];
+            for (second, refused) in seconds {
+                let beside = listening_on(relay.clone(), local(), &format!("{second}:{wanted}")).await;
+                match refused {
+                    true => {
+                        assert_eq!(code(&beside.answer), (1, ErrorCode::ADDRESS_IN_USE), "{second} beside {every}");
+                        assert!(within(beside.task).await.unwrap().is_err());
+                    }
+                    false => assert_eq!(port(&beside.answer), wanted, "{second} beside {every}"),
+                }
+            }
+            let _peer = TcpStream::connect(("127.0.0.1", wanted)).await.unwrap();
+            let accepted = within(first.registered.recv()).await.expect("the first listener takes the connection");
+            assert_eq!(accepted.kind, SocketKind::Tcp, "{every}");
+        }
     }
 
     #[tokio::test]
