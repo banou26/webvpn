@@ -25,7 +25,8 @@ pub mod features {
     pub const DNS: u32 = 1 << 1;
     /// `Auth` and `AuthClear`.
     pub const AUTH: u32 = 1 << 2;
-    /// Socket requests are answered `AUTH_REQUIRED` until an `Auth` succeeded.
+    /// The requests that open a socket or a tunnel, and `DnsQuery`, are answered `AUTH_REQUIRED` until an `Auth`
+    /// succeeded.
     pub const AUTH_REQUIRED: u32 = 1 << 3;
     /// `IpOpen` and `IpClose`.
     pub const IP: u32 = 1 << 4;

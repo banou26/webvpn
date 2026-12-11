@@ -6,7 +6,10 @@ export const Feature = {
   DNS: 1 << 1,
   /** `auth` and `authClear`. */
   AUTH: 1 << 2,
-  /** Socket requests are answered `AUTH_REQUIRED` until an `auth` succeeded. */
+  /**
+   * The requests that open a socket or a tunnel, and `dnsQuery`, are answered `AUTH_REQUIRED` until an `auth`
+   * succeeded.
+   */
   AUTH_REQUIRED: 1 << 3,
   /** `ipOpen` and `ipClose`. */
   IP: 1 << 4,
