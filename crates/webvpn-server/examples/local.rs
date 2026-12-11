@@ -53,6 +53,12 @@ async fn main() -> Result<()> {
     }
     relay.stop(Duration::from_secs(5)).await;
     serving.await?;
+    // Microsoft asks that each call for timers be matched with its end
+    #[cfg(windows)]
+    // SAFETY: the call takes the number of milliseconds asked for above and nothing else.
+    unsafe {
+        windows_sys::Win32::Media::timeEndPeriod(1);
+    }
     Ok(())
 }
 
