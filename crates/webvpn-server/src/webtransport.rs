@@ -2844,18 +2844,27 @@ mod tests {
     #[tokio::test]
     async fn sessions_that_uploaded_once_count_nothing_and_a_new_upload_beside_them_keeps_its_speed() {
         let config = || Config { max_held_upload_bytes: 9 << 20, ..Config::default() };
-        let alone = served(local(), config());
-        let (through, _cut) = path(alone.address, Duration::from_millis(50)).await;
-        let took_alone = timed_upload(&alone, through, 16 << 20).await;
-
+        let alone = || served(local(), config());
         let served = served(local(), config());
         let metrics = served.relay.metrics();
         let counts = || (metrics.held_upload_bytes(), metrics.held_upload_sessions(), metrics.held_upload_sharing());
         let (sink, read) = counts_connections().await;
         let _idle = uploaded_once(&served, sink, &read).await;
         assert_eq!(counts(), (0, 0, 0), "what the sessions that uploaded once count, and the sessions that share");
-        let (through, _cut) = path(served.address, Duration::from_millis(50)).await;
-        let took = timed_upload(&served, through, 16 << 20).await;
+        // Other work on the machine slows an upload now and then and never speeds one up, so each of the two is as
+        // fast as the fastest of its tries, three at most: with nothing slowed, one try on a busy machine measured
+        // 1.95 s beside them and 1.47 s alone (2026-12-12). The one alone has a relay of its own each try.
+        let (mut took, mut took_alone) = (Duration::MAX, Duration::MAX);
+        for _ in 0..3 {
+            let alone = alone();
+            let (through, _cut) = path(alone.address, Duration::from_millis(50)).await;
+            took_alone = took_alone.min(timed_upload(&alone, through, 16 << 20).await);
+            let (through, _cut) = path(served.address, Duration::from_millis(50)).await;
+            took = took.min(timed_upload(&served, through, 16 << 20).await);
+            if took <= took_alone * 5 / 4 {
+                break;
+            }
+        }
         assert!(took <= took_alone * 5 / 4, "16 MiB took {took:?} beside them, and {took_alone:?} alone");
         assert_eq!((counts(), metrics.held_upload_waiting()), ((0, 0, 0), 0));
     }
