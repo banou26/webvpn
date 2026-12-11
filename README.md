@@ -6,8 +6,8 @@ Real TCP and UDP sockets for a web page, through a relay, over WebTransport with
   [what every version keeps](spec/protocol.md#what-every-version-keeps).
 - [`spec/vectors/v0.txt`](spec/vectors/v0.txt): the bytes every implementation's tests are checked against.
 - [`crates/webvpn-proto`](crates/webvpn-proto): the protocol in Rust, with no I/O and no dependencies.
-- [`crates/webvpn-server`](crates/webvpn-server): the relay as a library: sessions, sockets, both carriers, and the policy a relay's operator plugs in.
-- [`crates/webvpnd`](crates/webvpnd): the relay as a program, set up by environment variables. The
+- [`crates/webvpn-server`](crates/webvpn-server): the relay as a library: sessions, sockets, both carriers, and the policy a relay's operator plugs in. It runs on Linux, macOS and Windows.
+- [`crates/webvpnd`](crates/webvpnd): the relay as a program for Linux and macOS, set up by environment variables. The
   [`Dockerfile`](Dockerfile) builds it into an image.
 - [`crates/webvpn-stack`](crates/webvpn-stack): the client's TCP/IP stack on smoltcp, built to WebAssembly and bundled into `@webvpn/client/stack`, not published as a crate.
 - [`packages/client`](packages/client): `@webvpn/client`, the client for a page or a worker: sessions over WebTransport or the WebSocket mux, with TCP and UDP sockets, listeners, name lookups and IP tunnels.
