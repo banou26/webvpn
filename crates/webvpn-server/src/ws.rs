@@ -2065,7 +2065,7 @@ mod tests {
 
     // A client's FIN or RESET leaves a stream's `carrier_reset` pending, so that its socket's peer reads the clean end
     // the client asked for once the stream is read, and a reset of the relay's that drops what the stream still holds
-    // resolves it, also on a stream the client ended first.
+    // resolves it, also on a stream the client ended first. The session's end leaves it pending too.
     #[tokio::test]
     async fn only_a_reset_of_the_relay_s_own_resolves_a_stream_s_carrier_reset() {
         tokio::time::timeout(TEST_TIMEOUT, async {
@@ -2083,6 +2083,13 @@ mod tests {
                 assert!(send.carrier_reset().now_or_never().is_some(), "the relay's reset left it pending");
                 assert_eq!(recv.read(&mut [0; 1]).await.unwrap(), 0);
             }
+
+            let (transport, client) = ws_pair().await;
+            let (mut send, _recv) = transport.open_bi().await.unwrap();
+            drop(client);
+            transport.inner.written.cancelled().await;
+            send.write(b"x").await.expect_err("the stream outlived its session");
+            assert!(send.carrier_reset().now_or_never().is_none(), "the session's end resolved it");
         })
         .await
         .expect("the session stalled");

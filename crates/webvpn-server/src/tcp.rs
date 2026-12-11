@@ -536,6 +536,7 @@ pub(crate) mod tests {
     use tokio::net::{TcpListener, TcpSocket};
     use tokio::sync::{watch, Semaphore};
     use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::dns::Dns;
@@ -731,6 +732,37 @@ pub(crate) mod tests {
         }
     }
 
+    /// A [`Download`] whose carrier resets the stream itself once the token is cancelled.
+    struct Cut(Download, CancellationToken);
+
+    impl AsyncWrite for Cut {
+        fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl SendHalf for Cut {
+        fn fail(&mut self) {
+            self.0.fail();
+        }
+
+        fn abandon(&mut self) {
+            self.0.abandon();
+        }
+
+        fn carrier_reset(&self) -> impl Future<Output = ()> + Send + use<> {
+            self.1.clone().cancelled_owned()
+        }
+    }
+
     impl AsyncRead for Upload {
         fn poll_read(
             mut self: Pin<&mut Self>,
@@ -806,18 +838,28 @@ pub(crate) mod tests {
     const UNREAD: usize = 200 * 1024;
 
     /// Relays `connection` over a carrier with this round trip.
-    async fn relayed(policy: Probe, (connection, peer): (TcpStream, TcpStream), rtt: Duration) -> Relayed {
+    async fn relayed(policy: Probe, pair: (TcpStream, TcpStream), rtt: Duration) -> Relayed {
+        relayed_cut(policy, pair, rtt).await.0
+    }
+
+    /// [`relayed`], and the token whose cancelling is the carrier's own reset of the socket's stream.
+    async fn relayed_cut(
+        policy: Probe,
+        (connection, peer): (TcpStream, TcpStream),
+        rtt: Duration,
+    ) -> (Relayed, CancellationToken) {
         let (session, mut replies) = handle(Distant(rtt), policy, Config::default());
         let (requests, queue) = mpsc::channel(10);
         let (upload, relay_upload) = duplex(64 * 1024);
         let (relay_download, download) = duplex(64 * 1024);
-        let events = Events::default();
-        let streams = (Download(relay_download, events.clone()), Upload(relay_upload, events.clone()));
+        let (events, cut) = (Events::default(), CancellationToken::new());
+        let download_half = Cut(Download(relay_download, events.clone()), cut.clone());
+        let streams = (download_half, Upload(relay_upload, events.clone()));
         let held = session.clone();
         let task = tokio::spawn(async move { run(&held, 7, Origin::Connect(1), queue, connection, streams).await });
         let announced = within(replies.recv()).await;
         assert!(matches!(announced, Some(RelayPacket::Socket { id: 1, socket: 7, .. })), "{announced:?}");
-        Relayed { control: Control { requests, replies }, upload, download, peer, task, events, session }
+        (Relayed { control: Control { requests, replies }, upload, download, peer, task, events, session }, cut)
     }
 
     /// Starts `connect` for `request`: the reply it sends first, its task, and the queue for its later requests.
@@ -1365,24 +1407,28 @@ pub(crate) mod tests {
     // A client that reads nothing on its control stream holds the socket's task in its replies, where the reset still
     // reaches it: the client's stream is reset as the peer's and let go, and the peer is reset, before the replies.
     // Whatever the client was owed is told after the reset, in order: the announcement, the answer to a TcpSetOption,
-    // the Ok of a TcpClose, also one queued behind such an answer.
+    // the Ok of a TcpClose, also one queued behind such an answer. A reset of the stream by its carrier goes the same
+    // way, less the reset of the client's stream and the count, which are the carrier's.
     #[tokio::test]
     async fn a_socket_the_session_resets_while_a_reply_waits_on_the_client_lets_its_upload_go_at_once() {
         let set = ClientPacket::TcpSetOption { id: 5, socket: 7, option: TcpOption::NoDelay(true) };
         let close = ClientPacket::TcpClose { id: 9, socket: 7 };
         let (set_ok, close_ok) = (RelayPacket::Ok { id: 5 }, RelayPacket::Ok { id: 9 });
-        for (waits, asked, answers) in [
+        let cases = [
             ("announcement", vec![], vec![]),
             ("close", vec![close.clone()], vec![close_ok.clone()]),
             ("option", vec![set.clone()], vec![set_ok.clone()]),
             ("option, then close", vec![set.clone(), close.clone()], vec![set_ok.clone(), close_ok.clone()]),
-        ] {
+        ];
+        let twice = [false, true].into_iter().flat_map(|by_carrier| cases.clone().map(|case| (by_carrier, case)));
+        for (by_carrier, (waits, asked, answers)) in twice {
             let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
             let (requests, queue) = mpsc::channel(10);
             let (mut upload, relay_upload) = duplex(64 * 1024);
             let (relay_download, _download) = duplex(64 * 1024);
-            let events = Events::default();
-            let streams = (Download(relay_download, events.clone()), Upload(relay_upload, events.clone()));
+            let (events, cut) = (Events::default(), CancellationToken::new());
+            let download_half = Cut(Download(relay_download, events.clone()), cut.clone());
+            let streams = (download_half, Upload(relay_upload, events.clone()));
             let fill = |session: &SessionHandle<Distant, Probe>| {
                 let mut filled = 0;
                 while session.replies.try_send(RelayPacket::Draining).is_ok() {
@@ -1416,11 +1462,17 @@ pub(crate) mod tests {
             .await;
             assert!(events.lock().unwrap().is_empty(), "{waits}: the socket ended before its reset");
 
-            session.uploads.shed_all();
+            let (ended, counted): (&[&str], u64) = if by_carrier {
+                cut.cancel();
+                (&["upload dropped"], 0)
+            } else {
+                session.uploads.shed_all();
+                (&["download failed", "upload dropped"], 1)
+            };
             let end = within(count_until_end(peer)).await;
             assert_eq!(end.expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset, "{waits}");
-            assert_eq!(*events.lock().unwrap(), ["download failed", "upload dropped"], "{waits}");
-            assert_eq!(session.relay.metrics.get(Counter::HeldUploadResets), 1, "{waits}");
+            assert_eq!(*events.lock().unwrap(), ended, "{waits}, by the carrier: {by_carrier}");
+            assert_eq!(session.relay.metrics.get(Counter::HeldUploadResets), counted, "{waits}");
             assert!(upload.write_all(&[1; 64 * 1024]).await.is_err(), "{waits}: the upload was not let go");
             assert!(!task.is_finished(), "{waits}: the owed reply was dropped");
 
@@ -1440,6 +1492,49 @@ pub(crate) mod tests {
             };
             assert!(owed, "{waits}: the client was told {told:?}");
             ends(task, WAIT).await;
+        }
+    }
+
+    // A stream its carrier reset reads as ended, as one its client finished does, and the upload's pump may read that
+    // end before the socket's task looks at the reset: it must not then finish the peer's side. Here a second
+    // descriptor of the relay's socket holds the reset back, so an end sent ahead of it would show at the peer.
+    #[tokio::test]
+    async fn a_stream_its_carrier_reset_as_its_upload_ended_sends_the_peer_no_end_ahead_of_the_reset() {
+        for round in 0..20 {
+            let (connection, peer) = pair(false).await;
+            let kept = SockRef::from(&connection).try_clone().unwrap();
+            let (Relayed { control: _control, mut upload, mut peer, task, .. }, cut) =
+                relayed_cut(Probe::open(), (connection, peer), NO_RTT).await;
+            upload.write_all(b"head").await.unwrap();
+            within(peer.read_exact(&mut [0; 4])).await.unwrap();
+            cut.cancel();
+            drop(upload);
+            ends(task, WAIT).await;
+            let read = timeout(Duration::from_millis(50), peer.read(&mut [0; 16])).await;
+            assert!(read.is_err(), "round {round}: the peer read {read:?} before the reset");
+            drop(kept);
+            let end = within(peer.read(&mut [0; 16])).await;
+            assert_eq!(end.expect_err("a clean end").kind(), ErrorKind::ConnectionReset, "round {round}");
+        }
+    }
+
+    // A peer that finished its own side first is reset all the same once the carrier reset the stream and the upload
+    // ended with it: the socket's task would else end as at a client's own end, and its peer read a clean end.
+    #[tokio::test]
+    async fn a_stream_its_carrier_reset_once_its_peer_finished_resets_the_peer() {
+        for round in 0..40 {
+            let (Relayed { control: _control, mut upload, peer, task, events, .. }, cut) =
+                relayed_cut(Probe::open(), pair(false).await, NO_RTT).await;
+            let (peer_read, mut peer_write) = peer.into_split();
+            let peer_end = tokio::spawn(count_until_end(peer_read));
+            upload.write_all(b"head").await.unwrap();
+            peer_write.shutdown().await.unwrap();
+            assert_eq!(first_event(&events).await, "download finished");
+            cut.cancel();
+            drop(upload);
+            ends(task, WAIT).await;
+            let end = within(peer_end).await.unwrap();
+            assert_eq!(end.expect_err("a clean end").kind(), ErrorKind::ConnectionReset, "round {round}");
         }
     }
 
