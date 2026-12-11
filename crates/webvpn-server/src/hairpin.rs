@@ -192,11 +192,8 @@ impl Hairpin {
     pub fn register(&self, proto: Proto, bound: SocketAddr) -> Result<BoundPort, Refusal> {
         let key = (proto, bound.port());
         let mut ports = self.ports.lock().unwrap();
-        if ports.carriers.contains_key(&key) {
-            return Err(Refusal::new(ErrorCode::ADDRESS_IN_USE, "the relay serves its clients on the port"));
-        }
-        if ports.held.get(&key).is_some_and(|owners| owners.iter().any(|&(ip, _)| overlap(ip, bound.ip()))) {
-            return Err(Refusal::new(ErrorCode::ADDRESS_IN_USE, "another socket on the relay holds the port"));
+        if let Some(refusal) = ports.refusal(proto, bound) {
+            return Err(refusal);
         }
         let owner = ports.next_owner;
         ports.next_owner += 1;
@@ -212,9 +209,11 @@ impl Hairpin {
     }
 
     /// Binds a session's socket with `bind`, then puts it on record ([`register`](Self::register)): the socket, the
-    /// address it took and its record. A failed bind, and a socket the record refuses, which is dropped, are answered
-    /// with their refusal, but for a bind of port 0, whose port the system chose: that one is bound again, three times
-    /// in all, and the sockets refused so far are held until this returns, so that the system gives another port.
+    /// address it took and its record. A port the client named and the record refuses is answered before `bind` is
+    /// called. A failed bind, and a socket the record refuses once it is bound, as when another bind of the port came
+    /// between, are answered with their refusal, but for a bind of port 0, whose port the system chose: that one is
+    /// bound again, three times in all, and the sockets refused so far are held until this returns, so that the
+    /// system gives another port.
     pub async fn bind_on_record<T, F>(
         &self,
         proto: Proto,
@@ -224,6 +223,14 @@ impl Hairpin {
     where
         F: Future<Output = std::io::Result<(T, SocketAddr)>>,
     {
+        // A port the client named is asked of the record first, so that no socket is made for a bind the record
+        // refuses: where the system lets such a bind through, as macOS does for a listener beside one at every
+        // address, the socket would take what was meant for the one that holds the port for as long as it lived.
+        if local.port() != 0 {
+            if let Some(refusal) = self.ports.lock().unwrap().refusal(proto, local) {
+                return Err(refusal);
+            }
+        }
         let mut refused = Vec::new();
         loop {
             let (socket, bound) = bind().await.map_err(|failure| Refusal::from_io(&failure))?;
@@ -266,6 +273,20 @@ impl Hairpin {
             _ => None,
         };
         public.map_or(address, |ip| SocketAddr::new(ip, address.port()))
+    }
+}
+
+impl Ports {
+    /// Why no socket of a session may hold `at` in `proto`, when none may.
+    fn refusal(&self, proto: Proto, at: SocketAddr) -> Option<Refusal> {
+        let key = (proto, at.port());
+        if self.carriers.contains_key(&key) {
+            return Some(Refusal::new(ErrorCode::ADDRESS_IN_USE, "the relay serves its clients on the port"));
+        }
+        let held = self.held.get(&key)?;
+        held.iter()
+            .any(|&(ip, _)| overlap(ip, at.ip()))
+            .then(|| Refusal::new(ErrorCode::ADDRESS_IN_USE, "another socket on the relay holds the port"))
     }
 }
 
@@ -865,7 +886,22 @@ fd000000000000000000000000000001 06 40 00 80    eth0
 
         let (bind, alive) = system(vec![41070, 41082]);
         let refused = hairpin.bind_on_record(Proto::Udp, sa("127.0.0.1:41070"), bind).await.err().map(|r| r.code);
-        assert_eq!((refused, alive.lock().unwrap().len()), (Some(ErrorCode::ADDRESS_IN_USE), 1), "a port named");
+        let binds = alive.lock().unwrap().len();
+        assert_eq!((refused, binds), (Some(ErrorCode::ADDRESS_IN_USE), 0), "a port named: no socket is made");
+        let _carrier = hairpin.hold_for_carrier(Proto::Udp, 41074);
+        let (bind, alive) = system(vec![41074]);
+        let refused = hairpin.bind_on_record(Proto::Udp, sa("[::1]:41074"), bind).await.err().map(|r| r.code);
+        let binds = alive.lock().unwrap().len();
+        assert_eq!((refused, binds), (Some(ErrorCode::ADDRESS_IN_USE), 0), "a carrier's port named: no socket is made");
+
+        // a named port that another bind took between the question and the bind: one socket, refused, not tried again
+        let between = Mutex::new(None);
+        let racing = || {
+            *between.lock().unwrap() = Some(hairpin.register(Proto::Udp, sa("0.0.0.0:41073")).unwrap());
+            std::future::ready(Ok(((), sa("127.0.0.1:41073"))))
+        };
+        let refused = hairpin.bind_on_record(Proto::Udp, sa("127.0.0.1:41073"), racing).await.err().map(|r| r.code);
+        assert_eq!(refused, Some(ErrorCode::ADDRESS_IN_USE), "the record decides once the socket is bound");
 
         let failing = || std::future::ready(Err::<((), SocketAddr), _>(Error::from(ErrorKind::AddrInUse)));
         let failed = hairpin.bind_on_record(Proto::Udp, any_port, failing).await.err().map(|r| r.code);
