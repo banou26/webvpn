@@ -2262,9 +2262,15 @@ mod tests {
             loop {
                 if paused.load(Ordering::Relaxed) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
-                } else if let Ok(Ok(n)) = timeout(Duration::from_millis(20), send.write(&chunk)).await {
-                    writing.fetch_add(n, Ordering::Relaxed);
+                    continue;
                 }
+                match timeout(Duration::from_millis(20), send.write(&chunk)).await {
+                    Ok(Ok(n)) => writing.fetch_add(n, Ordering::Relaxed),
+                    // Its stream or its connection is gone. A write that fails at once never yields, and a task that
+                    // never yields cannot be aborted: it would hold its worker thread, and the runtime's end, for good.
+                    Ok(Err(_)) => return,
+                    Err(_) => 0,
+                };
             }
         });
         (written, AbortOnDropHandle::new(task))
