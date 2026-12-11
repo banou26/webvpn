@@ -39,7 +39,7 @@ docker run --rm -p 4433:4433/udp -p 8443:8443/tcp -p 127.0.0.1:8080:8080/tcp -e 
 | TCP `8443` | `WEBVPN_WEBSOCKET_PORT` | The WebSocket over TLS, and [`GET /load`](#the-load-probe). |
 | TCP `8080`, on `127.0.0.1` | `WEBVPN_HTTP_PORT` | Plain HTTP: [`/health`, `/ready`, `/metrics` and `/cert-hash`](#health-readiness-and-metrics). |
 
-Both carriers bind `WEBVPN_ADDRESS`, `0.0.0.0` by default. A port set to `0` is left to the system. The log names each port the relay takes, as in `WebTransport listening on udp/4433`. A relay that runs with no capability takes a port under 1024, such as 443, only when the system's lowest unprivileged port, `net.ipv4.ip_unprivileged_port_start`, is at or under that port.
+Both carriers bind `WEBVPN_ADDRESS`, `0.0.0.0` by default. While they serve, the relay answers `ADDRESS_IN_USE` to a client's UDP socket on the WebTransport port and to its listener on the WebSocket port, at any address. A port set to `0` is left to the system. The log names each port the relay takes, as in `WebTransport listening on udp/4433`. A relay that runs with no capability takes a port under 1024, such as 443, only when the system's lowest unprivileged port, `net.ipv4.ip_unprivileged_port_start`, is at or under that port.
 
 A WebTransport or HTTP port that cannot be taken stops the program at start. A WebSocket port that cannot be taken is logged as an error, and the relay serves on WebTransport alone.
 

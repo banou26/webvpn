@@ -20,8 +20,8 @@ level (`info` by default).
 | Name | Default | Meaning |
 | --- | --- | --- |
 | `WEBVPN_ADDRESS` | `0.0.0.0` | The address both carriers bind. |
-| `WEBVPN_WEBTRANSPORT_PORT` | `4433` | The UDP port of the WebTransport carrier. |
-| `WEBVPN_WEBSOCKET_PORT` | `8443` | The TCP port of the WebSocket carrier. It also answers `GET /load` with the open sessions, `WEBVPN_MAX_SESSIONS` and the version, as JSON. When the port cannot be taken, the relay serves on WebTransport alone. |
+| `WEBVPN_WEBTRANSPORT_PORT` | `4433` | The UDP port of the WebTransport carrier, where a client's UDP socket is answered `ADDRESS_IN_USE`, at any address. |
+| `WEBVPN_WEBSOCKET_PORT` | `8443` | The TCP port of the WebSocket carrier, where a client's listener is answered `ADDRESS_IN_USE`, at any address. It also answers `GET /load` with the open sessions, `WEBVPN_MAX_SESSIONS` and the version, as JSON. When the port cannot be taken, the relay serves on WebTransport alone. |
 | `WEBVPN_HTTP_ADDRESS` | `127.0.0.1` | The address of the plain HTTP listener. |
 | `WEBVPN_HTTP_PORT` | `8080` | The port of the plain HTTP listener: `/health`, `/ready` (503 once the relay is stopping), `/metrics` in the Prometheus format, and `/cert-hash`, the SHA-256 of the certificate for `serverCertificateHashes`. |
 | `WEBVPN_CERT`, `WEBVPN_KEY` | none | The paths of a PEM certificate chain and of its private key. Set both or neither. Both carriers use them, and the files are read again every 60 seconds, so a renewed certificate is served without closing a session. With neither, the relay makes a self-signed certificate at start, which a browser takes only by its hash and for 14 days at most. |
