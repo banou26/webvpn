@@ -14,7 +14,7 @@ The two carriers are cargo features, `webtransport` and `websocket`, both on by 
 needs a patched `wtransport` and is off by default. The feature `tun` adds `tun::TunForwarder`, a forwarder for IP
 tunnels over a TUN device, on Linux only; elsewhere it adds nothing.
 
-The relay runs on Linux and on macOS, and the library also on Windows. A client sees a few things differently on
+This crate runs on Linux, macOS and Windows, and `webvpnd` on Linux and macOS. A client sees a few things differently on
 [macOS](https://webvpn.dev/docs/running-a-relay/#on-macos) and on
 [Windows](https://webvpn.dev/docs/embedding/#on-windows), where the program that holds the relay asks the system for
 timers of a millisecond.
