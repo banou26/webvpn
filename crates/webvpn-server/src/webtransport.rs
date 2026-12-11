@@ -1711,6 +1711,42 @@ mod tests {
         transport
     }
 
+    /// The most of one sleep of 10 ms that counts as time the tests ran. Beside the whole suite on three cores, a timer
+    /// mostly woke within 20 ms of its time, and a machine that other work keeps busy stops a test now and then for 0.1
+    /// to 0.9 s at once, even one that waits on nothing but a timer: past 100 ms 10 times in a minute, in an idle
+    /// container at a load of 10 (measured 2026-12-11).
+    const STALLED: Duration = Duration::from_millis(50);
+
+    /// How long the machine let the tests run: a thread of its own counts at most [`STALLED`] of each of its sleeps of
+    /// 10 ms, so a stop of the machine adds no more than that, and a relay that blocks its runtime holds nothing back.
+    fn ran() -> Duration {
+        static RAN: AtomicU64 = AtomicU64::new(0);
+        static COUNTING: std::sync::Once = std::sync::Once::new();
+        COUNTING.call_once(|| {
+            std::thread::spawn(|| loop {
+                let asked = std::time::Instant::now();
+                std::thread::sleep(Duration::from_millis(10));
+                RAN.fetch_add(asked.elapsed().min(STALLED).as_nanos() as u64, Ordering::Relaxed);
+            });
+        });
+        Duration::from_nanos(RAN.load(Ordering::Relaxed))
+    }
+
+    /// `future`, or `None` once the tests ran for `quiet` without it done, on the clock of [`ran`]: with a plain
+    /// timeout, a writer that the machine stopped for most of its 900 ms gave up 18 bytes short of its stream window.
+    async fn ran_before<F: Future>(quiet: Duration, future: F) -> Option<F::Output> {
+        let since = ran();
+        let over = async {
+            while ran() - since < quiet {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            done = future => Some(done),
+            () = over => None,
+        }
+    }
+
     /// Writes 64 KiB at a time on each stream, all at once, until none of its writes is taken for three periods, past
     /// the second one after which the relay grows a session's window for its backlogged streams, and gives each stream
     /// back with what it took.
@@ -1718,16 +1754,16 @@ mod tests {
         written_until_quiet(streams, 3 * PERIOD).await
     }
 
-    /// [`written_until_held`], until none of the writes is taken for `quiet`. Each stream lets the others write
-    /// between two of its writes, as a browser takes turns among its streams: a quinn client hands the connection's
-    /// credit to the first write that asks for it.
+    /// [`written_until_held`], until none of the writes is taken for `quiet` while the tests run (see [`ran_before`]).
+    /// Each stream lets the others write between two of its writes, as a browser takes turns among its streams: a quinn
+    /// client hands the connection's credit to the first write that asks for it.
     async fn written_until_quiet(streams: Vec<SendStream>, quiet: Duration) -> Vec<(SendStream, usize)> {
         let writes: Vec<_> = streams
             .into_iter()
             .map(|mut send| {
                 tokio::spawn(async move {
                     let (chunk, mut wrote) = (vec![0; 64 * 1024], 0);
-                    while let Ok(Ok(n @ 1..)) = timeout(quiet, send.write(&chunk)).await {
+                    while let Some(Ok(n @ 1..)) = ran_before(quiet, send.write(&chunk)).await {
                         wrote += n;
                         tokio::task::yield_now().await;
                     }
