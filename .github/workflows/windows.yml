@@ -1,0 +1,36 @@
+# Builds the relay library and runs its tests on Windows. The release gate runs on Linux and macOS, and no Windows
+# machine is among its machines, so this job is the one. It is started by hand, on the commit a release is made from.
+name: Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show the toolchain and the system
+        run: |
+          rustc --version --verbose
+          cargo --version
+          cmd /c ver
+
+      # Built as a release and run two at a time: some tests time an upload over QUIC, whose bounds were set on faster
+      # machines, and the runner has four cores for everything.
+      - name: Build the relay library's tests
+        run: cargo test -p webvpn-server --locked --release --no-run
+
+      - name: Run them
+        run: cargo test -p webvpn-server --locked --release --no-fail-fast -- --test-threads 2
