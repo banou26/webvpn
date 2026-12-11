@@ -977,6 +977,8 @@ mod tests {
         reset: Instant,
         /// The upload, which ends with the time a write failed, when one did.
         uploading: JoinHandle<Option<Instant>>,
+        /// What the relay had read of the answer when the destination reset, at least a byte.
+        answered: u64,
     }
 
     async fn reset_under_upload(served: &Served) -> ResetUnderUpload {
@@ -996,20 +998,23 @@ mod tests {
             }
             None
         });
+        let read = || served.relay.metrics().get(Counter::BytesDown);
         within(async {
-            while wrote.load(Ordering::SeqCst) < STREAM_WINDOW as usize * 3 / 4 {
+            while wrote.load(Ordering::SeqCst) < STREAM_WINDOW as usize * 3 / 4 || read() == 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await;
+        let answered = read();
         let _ = reset.send(());
-        ResetUnderUpload { _session: (connection, control), recv, wrote, reset: Instant::now(), uploading }
+        let session = (connection, control);
+        ResetUnderUpload { _session: session, recv, wrote, reset: Instant::now(), uploading, answered }
     }
 
     #[tokio::test]
     async fn a_destination_reset_under_an_upload_reaches_a_client_that_only_writes_as_a_failed_write() {
         let served = served(local(), Config::default());
-        let ResetUnderUpload { _session, mut recv, wrote, reset, uploading } = reset_under_upload(&served).await;
+        let ResetUnderUpload { _session, mut recv, wrote, reset, uploading, .. } = reset_under_upload(&served).await;
         // Past its limit the relay holds the upload, resets the stream once the download waited for the client, and
         // stops the upload when the client did not close the socket after it.
         let limit = DRAIN_QUIET + PEER_RESET_CLOSE_LIMIT + Duration::from_secs(1);
@@ -1025,7 +1030,7 @@ mod tests {
     #[tokio::test]
     async fn a_destination_reset_under_an_upload_gives_its_answer_to_a_client_that_reads_within_the_wait() {
         let served = served(local(), Config::default());
-        let ResetUnderUpload { _session, mut recv, .. } = reset_under_upload(&served).await;
+        let ResetUnderUpload { _session, mut recv, answered, .. } = reset_under_upload(&served).await;
         // the relay holds the upload as soon as it read its limit of the stream window waiting, and the client reads
         // after
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1044,10 +1049,11 @@ mod tests {
         .await;
         assert_eq!(code, 0x52e4_a40f_a8dc);
         // Windows gives a reader nothing of the bytes it had not read yet when a reset came, so there the relay may
-        // lose the end of the answer.
+        // lose the end of the answer, and only that: what it read before the reset reaches the client.
+        let (whole, got) = (answer(ANSWER), received.len());
         match cfg!(windows) {
-            true => assert!(answer(ANSWER).starts_with(&received), "the client got {} other bytes", received.len()),
-            false => assert!(received == answer(ANSWER), "the client got {} other bytes", received.len()),
+            true => assert!(whole.starts_with(&received) && got as u64 >= answered, "{got} bytes, {answered} read"),
+            false => assert!(received == whole, "the client got {got} other bytes"),
         }
     }
 

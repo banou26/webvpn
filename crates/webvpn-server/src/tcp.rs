@@ -1475,9 +1475,19 @@ pub(crate) mod tests {
     // close.
     #[tokio::test]
     async fn a_peer_reset_fails_the_download_after_its_last_bytes() {
-        let Relayed { mut control, upload: _upload, mut download, mut peer, task, events, .. } =
+        let Relayed { mut control, upload: _upload, mut download, mut peer, task, events, session } =
             relayed(Probe::open(), pair(false).await, NO_RTT).await;
         peer.write_all(&[2; 32 * 1024]).await.unwrap();
+        // Windows gives a reader nothing of the bytes it had not read yet when a reset came (measured 2026-12-11), so
+        // there the relay reads them all first
+        if cfg!(windows) {
+            within(async {
+                while session.relay.metrics.get(Counter::BytesDown) < 32 * 1024 {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+        }
         let started = Instant::now();
         reset(peer);
         assert_eq!(first_event(&events).await, "download failed");
@@ -1487,11 +1497,7 @@ pub(crate) mod tests {
         ends(task, WAIT).await;
         let mut received = Vec::new();
         within(download.read_to_end(&mut received)).await.unwrap();
-        // Windows gives a reader nothing of the bytes it had not read yet when a reset came (measured 2026-12-11)
-        match cfg!(windows) {
-            true => assert!(received.len() <= 32 * 1024),
-            false => assert_eq!(received.len(), 32 * 1024, "the peer's last bytes reach the client"),
-        }
+        assert!(received == [2; 32 * 1024], "the client got {} other bytes than the peer's last", received.len());
         assert!(!events.lock().unwrap().contains(&"download finished"));
     }
 
