@@ -1,10 +1,13 @@
 //! A TCP socket: the connection the relay holds for a client, and the two pumps between it and the socket's stream.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -163,7 +166,8 @@ enum Origin {
 ///
 /// The session may reset the socket to hold less of the relay's budget ([`Watched::shed`]) wherever its task waits,
 /// on a client that reads nothing on its control stream too: the reset reaches the peer as a reset and the client as
-/// the peer's, and the upload is dropped, which stops its stream, before anything more is said to the client.
+/// the peer's, and the upload is dropped, which stops its stream, before anything more is said to the client. A reset
+/// of its stream by the carrier ([`SendHalf::carrier_reset`]) reaches the peer the same way, and is not counted here.
 async fn run<T, S, W, R>(
     session: &SessionHandle<T, S>,
     socket: u32,
@@ -179,7 +183,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let mut upload = session.uploads.watch(upload);
-    let shed = upload.shed();
+    let (shed, cut) = (upload.shed(), download.carrier_reset());
     let metrics = &session.relay.metrics;
     // A peer reset after the connect fails getpeername (ENOTCONN), and a connect is still owed its reply. The second
     // descriptor of the connection's kernel socket is taken before the split, so options set on it apply to the
@@ -210,10 +214,16 @@ where
         Origin::Listener(listener) => RelayPacket::Accepted { listener, socket, local, remote: peer },
     }]);
     let mut close = None;
+    // set when the carrier reset the stream itself, which then needs no reset nor count of the relay's
+    let mut by_carrier = false;
     let moved = tokio::select! {
         moved = move_bytes(session, (socket, origin), &mut requests, (&mut peer_read, &mut peer_write), &options,
             (&mut download, &mut upload), (&mut owed, &mut close)) => Some(moved),
         () = shed.cancelled() => None,
+        () = cut => {
+            by_carrier = true;
+            None
+        }
     };
     let (closed, abort) = moved.unwrap_or((false, true));
     // Set only when the client asked for this close. The reset comes after the drain, since Firefox 151 stopped sending
@@ -222,7 +232,7 @@ where
     // SendHalf::abandon).
     if closed {
         download.abandon();
-    } else if moved.is_none() {
+    } else if moved.is_none() && !by_carrier {
         download.fail();
         metrics.count(Counter::HeldUploadResets);
     }
@@ -276,6 +286,9 @@ where
     // Linux hands a reset's error to the first read or write that meets it, and later reads see an end, so a write
     // that met it first tells the read side that the end is a reset.
     let peer_failed = &AtomicBool::new(false);
+    // Set when the upload's end was its carrier's reset of the stream, which resolves ahead of that end and also cuts
+    // this short in `run`, whichever comes first: the peer is then reset, and never told that the upload ended.
+    let (cut, upload_cut) = (download.carrier_reset(), &AtomicBool::new(false));
     let grace = || (PEER_RESET_GRACE + 2 * session.transport.rtt()).min(DRAIN_QUIET);
     let held_wait = || if session.transport.rtt().is_zero() { PEER_RESET_MUX_WAIT } else { grace() };
 
@@ -329,6 +342,7 @@ where
     let (start_drain, mut drain_started) = oneshot::channel::<Duration>();
     let to_peer = peer_write;
     let mut up = Box::pin(async move {
+        let mut cut = std::pin::pin!(cut);
         let mut buf = vec![0; 64 * 1024];
         // set once draining: how long a read may wait with nothing arriving before the drain ends
         let mut quiet: Option<Duration> = None;
@@ -353,6 +367,10 @@ where
                 peer_failed.store(true, Ordering::Relaxed);
                 return upload;
             }
+        }
+        if resolved(cut.as_mut()) {
+            upload_cut.store(true, Ordering::Relaxed);
+            return upload;
         }
         let _ = to_peer.shutdown().await;
         upload
@@ -459,7 +477,12 @@ where
             abort = true;
         }
     }
-    (closed, abort)
+    (closed, abort || upload_cut.load(Ordering::Relaxed))
+}
+
+/// Whether `future` is done, polled once without waiting.
+fn resolved(future: Pin<&mut impl Future<Output = ()>>) -> bool {
+    future.poll(&mut Context::from_waker(Waker::noop())).is_ready()
 }
 
 /// Reads the client's stream and drops what it reads, until its end, an error, or [`PEER_RESET_DISCARD_BYTES`] in

@@ -12,6 +12,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -380,11 +381,14 @@ struct SendFlow {
 
 struct SendState {
     flow: Mutex<SendFlow>,
+    /// Cancelled once the relay reset the stream itself. A client's RESET and the session's end set `flow.reset` only.
+    reset_here: CancellationToken,
 }
 
 impl SendState {
     fn new(window: u64) -> Self {
-        Self { flow: Mutex::new(SendFlow { granted: window, sent: 0, reset: false, write_waker: None, in_lane: 0 }) }
+        let flow = Mutex::new(SendFlow { granted: window, sent: 0, reset: false, write_waker: None, in_lane: 0 });
+        Self { flow, reset_here: CancellationToken::new() }
     }
 
     /// The writer took `bytes` of the stream's payload off the bulk lane.
@@ -579,6 +583,10 @@ impl SendHalf for MuxSend {
     fn fail(&mut self) {
         self.state.reset();
         self.terminals.push(self.id, kind::RESET, &PEER_RESET_PAYLOAD);
+    }
+
+    fn carrier_reset(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.state.reset_here.clone().cancelled_owned()
     }
 }
 
@@ -962,17 +970,20 @@ where
 }
 
 /// Stops routing the stream's upload and drops what the session holds of it, marks its send side so the download stops
-/// counting bytes the client will discard, and parks a RESET that goes out even with both lanes full.
+/// counting bytes the client will discard, and parks a RESET that goes out even with both lanes full. The RESET carries
+/// the code of a peer's reset, since the socket's peer is reset too: the send side's `carrier_reset` resolves first, so
+/// that a socket's task that reads the stream's end knows it for the reset, and never tells the peer the upload ended.
 fn reset_inbound_stream(inbound: &StreamRegistry, send_states: &SendStates, terminals: &Terminals, id: u32) {
+    let state = send_states.lock().unwrap().get(&id).cloned();
+    if let Some(state) = state {
+        state.reset();
+        state.reset_here.cancel();
+    }
     let entry = inbound.lock().unwrap().remove(&id);
     if let Some(entry) = entry {
         entry.end(true);
     }
-    let state = send_states.lock().unwrap().get(&id).cloned();
-    if let Some(state) = state {
-        state.reset();
-    }
-    terminals.push(id, kind::RESET, &[]);
+    terminals.push(id, kind::RESET, &PEER_RESET_PAYLOAD);
 }
 
 /// The stream of the session's pool that holds the most: `arriving` when it holds as much as any other, and otherwise
@@ -1875,7 +1886,8 @@ mod tests {
             for _ in 0..(INBOUND_STREAM_BYTES / MAX_DATA_PAYLOAD + 8) {
                 send_frame(&mut client, kind::DATA, id, &chunk).await;
             }
-            assert_eq!(next_binary(&mut client).await, mux::encode(kind::RESET, id, &[]));
+            assert_eq!(next_binary(&mut client).await, mux::encode(kind::RESET, id, &PEER_RESET_PAYLOAD));
+            assert!(send.carrier_reset().now_or_never().is_some(), "the socket's peer would not be reset");
             send.write(b"x").await.expect_err("the download survived its own RESET");
         })
         .await
@@ -1896,12 +1908,13 @@ mod tests {
         control.read_exact(&mut [0; 4]).await.unwrap();
     }
 
-    /// The streams of the RESET frames that come within `wait` of each other. Fails on any other frame.
+    /// The streams of the RESET frames that come within `wait` of each other, each with the code of a peer's reset.
+    /// Fails on any other frame.
     async fn resets_within(ws: &mut Client, wait: Duration) -> Vec<u32> {
         let mut resets = Vec::new();
         while let Ok(frame) = tokio::time::timeout(wait, next_raw(ws)).await {
             let (frame_kind, id, payload) = parts(&frame);
-            assert_eq!((frame_kind, payload), (kind::RESET, &[][..]), "a frame other than RESET came");
+            assert_eq!((frame_kind, payload), (kind::RESET, &PEER_RESET_PAYLOAD[..]), "a frame other than RESET came");
             resets.push(id);
         }
         resets
@@ -1937,14 +1950,17 @@ mod tests {
         }
         assert_eq!(pool.peak.load(Ordering::Relaxed), windows * window);
 
-        // What a shed stream held is gone, so its reader reads its end at once, and its download fails.
+        // What a shed stream held is gone, so its reader reads its end at once, its download fails, and its socket's
+        // peer is to be reset.
         for (_, send, recv) in &mut streams[..more] {
             assert_eq!(recv.read(&mut [0; 1]).await.unwrap(), 0);
             send.write(b"x").await.expect_err("a shed stream's download went on");
+            assert!(send.carrier_reset().now_or_never().is_some(), "a shed stream's peer would not be reset");
         }
         // The others still carry their bytes both ways, and a new stream opens with a whole window.
         let mut buf = vec![0; window];
         for (id, send, recv) in &mut streams[more..] {
+            assert!(send.carrier_reset().now_or_never().is_none(), "a stream kept would reset its peer");
             recv.read_exact(&mut buf).await.unwrap();
             read_credit(&mut client, *id, window as u64).await;
             send.write_all(b"down").await.unwrap();
@@ -2041,6 +2057,31 @@ mod tests {
                 assert_eq!(pool.used.load(Ordering::Relaxed), 416 * K);
                 assert_eq!(ended_recv.read(&mut [0; 1]).await.unwrap(), 0);
                 recv.read_exact(&mut vec![0; 416 * K]).await.unwrap();
+            }
+        })
+        .await
+        .expect("the session stalled");
+    }
+
+    // A client's FIN or RESET leaves a stream's `carrier_reset` pending, so that its socket's peer reads the clean end
+    // the client asked for once the stream is read, and a reset of the relay's that drops what the stream still holds
+    // resolves it, also on a stream the client ended first.
+    #[tokio::test]
+    async fn only_a_reset_of_the_relay_s_own_resolves_a_stream_s_carrier_reset() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            for end in [kind::FIN, kind::RESET] {
+                let (transport, mut client) = ws_pair().await;
+                let (_control_send, mut control) = transport.control_stream().await.unwrap();
+                let (send, mut recv) = transport.open_bi().await.unwrap();
+                let id = next_open(&mut client).await;
+                send_bytes(&mut client, id, 1024).await;
+                send_frame(&mut client, end, id, &[]).await;
+                mark(&mut client, &mut control).await;
+                assert!(send.carrier_reset().now_or_never().is_none(), "the client's end resolved it");
+
+                assert_eq!(transport.reset_largest_holder(), Some(true));
+                assert!(send.carrier_reset().now_or_never().is_some(), "the relay's reset left it pending");
+                assert_eq!(recv.read(&mut [0; 1]).await.unwrap(), 0);
             }
         })
         .await

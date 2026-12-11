@@ -124,6 +124,15 @@ pub trait SendHalf: AsyncWrite + Unpin + Send + 'static {
     fn deliver(&mut self) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
+
+    /// Resolves once the carrier reset the stream itself, both ways, and dropped what it held of the client's upload,
+    /// as a carrier does to the stream [`Transport::reset_largest_holder`] resets. It must resolve before a read of the
+    /// stream's receive side ends or fails for that reset. The relay then resets the socket's peer at once, wherever
+    /// the socket's task waits, so that the peer never reads an upload the carrier cut for a whole one. The default
+    /// never resolves, for a carrier that resets no stream on its own.
+    fn carrier_reset(&self) -> impl Future<Output = ()> + Send + use<Self> {
+        std::future::pending()
+    }
 }
 
 /// One client's session on a carrier.
@@ -240,8 +249,8 @@ pub trait Transport: Send + Sync + 'static {
     /// Resets the stream that holds the most of the client's upload the relay has not read, as the carrier's own bound
     /// on a session does, for a session over its share of
     /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes), and says whether one held anything.
-    /// `None`, the default, is a carrier that cannot tell what each stream holds: the relay then resets the socket
-    /// whose stream has been backlogged the longest.
+    /// The stream's send half then resolves [`SendHalf::carrier_reset`]. `None`, the default, is a carrier that cannot
+    /// tell what each stream holds: the relay then resets the socket whose stream has been backlogged the longest.
     fn reset_largest_holder(&self) -> Option<bool> {
         None
     }
