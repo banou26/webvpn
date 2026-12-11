@@ -477,7 +477,7 @@ async fn bind_port_locked(local: SocketAddr) -> std::io::Result<(UdpSocket, Sock
     let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
     crate::windows::own_port(SockRef::from(&socket), local)?;
     socket.set_nonblocking(true)?;
-    socket.bind(&local.into())?;
+    socket.bind(&local.into()).map_err(crate::windows::bind_failure)?;
     let udp = UdpSocket::from_std(socket.into())?;
     let bound = udp.local_addr()?;
     Ok((udp, bound))

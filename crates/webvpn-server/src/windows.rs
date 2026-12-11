@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::os::windows::io::AsRawSocket;
 
 use socket2::SockRef;
-use windows_sys::Win32::Networking::WinSock::{setsockopt, SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE};
+use windows_sys::Win32::Networking::WinSock::{setsockopt, SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, WSAEACCES};
 
 /// Told to a socket the relay binds, a client's or the WebTransport carrier's, before it binds `local`:
 ///
@@ -27,5 +27,36 @@ pub(crate) fn own_port(socket: SockRef<'_>, local: SocketAddr) -> std::io::Resul
     match unsafe { setsockopt(socket.as_raw_socket() as SOCKET, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, value, length) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// A failed bind of a client's socket as the client reads it. Windows refuses some binds beside a socket that keeps its
+/// port to itself, as one at 127.0.0.1 beside one at `[::]`, with WSAEACCES, a lack of permission, where Linux and
+/// macOS fail with EADDRINUSE (measured 2026-12-11), so that one becomes `AddrInUse`. Only for a bind: a connect or a
+/// send fails with WSAEACCES for other reasons.
+pub(crate) fn bind_failure(failure: std::io::Error) -> std::io::Error {
+    match failure.raw_os_error() {
+        Some(WSAEACCES) => std::io::ErrorKind::AddrInUse.into(),
+        _ => failure,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Error, ErrorKind};
+
+    use webvpn_proto::ErrorCode;
+
+    use super::*;
+    use crate::policy::Refusal;
+
+    #[test]
+    fn a_bind_refused_as_a_lack_of_permission_reads_as_a_port_in_use_and_any_other_failure_as_it_was() {
+        let refused = bind_failure(Error::from_raw_os_error(WSAEACCES));
+        assert_eq!(refused.kind(), ErrorKind::AddrInUse);
+        assert_eq!(Refusal::from_io(&refused).code, ErrorCode::ADDRESS_IN_USE);
+        for code in [10048, 10049, 10022] {
+            assert_eq!(bind_failure(Error::from_raw_os_error(code)).raw_os_error(), Some(code));
+        }
     }
 }

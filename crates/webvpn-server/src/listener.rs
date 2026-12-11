@@ -140,7 +140,7 @@ async fn bind(local: SocketAddr) -> std::io::Result<TcpListener> {
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
     };
     crate::windows::own_port(socket2::SockRef::from(&socket), local)?;
-    socket.bind(local)?;
+    socket.bind(local).map_err(crate::windows::bind_failure)?;
     socket.listen(1024)
 }
 
