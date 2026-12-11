@@ -31,7 +31,7 @@ pub(crate) async fn listen<T: Transport, S: Session>(
     let bound = async {
         session.policy.check_bind(Proto::Tcp, local)?;
         crate::tunnel::check_bind(&session.relay, local)?;
-        let listener = TcpListener::bind(local).await.map_err(|failure| Refusal::from_io(&failure))?;
+        let listener = bind(local).await.map_err(|failure| Refusal::from_io(&failure))?;
         let bound = listener.local_addr().map_err(|failure| Refusal::from_io(&failure))?;
         Ok::<_, Refusal>((listener, bound))
     };
@@ -123,6 +123,23 @@ fn registration<T: Transport, S: Session>(
             let _ = replies.try_send(RelayPacket::AcceptRefused { listener, code: refusal.code, remote });
         }),
     }
+}
+
+#[cfg(not(windows))]
+async fn bind(local: SocketAddr) -> std::io::Result<TcpListener> {
+    TcpListener::bind(local).await
+}
+
+// As `TcpListener::bind` makes one, told first what a client's socket is told on Windows.
+#[cfg(windows)]
+async fn bind(local: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = match local {
+        SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
+    crate::windows::own_port(socket2::SockRef::from(&socket), local)?;
+    socket.bind(local)?;
+    socket.listen(1024)
 }
 
 #[cfg(test)]

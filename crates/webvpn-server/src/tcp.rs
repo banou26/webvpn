@@ -1479,7 +1479,11 @@ pub(crate) mod tests {
         ends(task, WAIT).await;
         let mut received = Vec::new();
         within(download.read_to_end(&mut received)).await.unwrap();
-        assert_eq!(received.len(), 32 * 1024, "the peer's last bytes reach the client");
+        // Windows gives a reader nothing of the bytes it had not read yet when a reset came (measured 2026-12-11)
+        match cfg!(windows) {
+            true => assert!(received.len() <= 32 * 1024),
+            false => assert_eq!(received.len(), 32 * 1024, "the peer's last bytes reach the client"),
+        }
         assert!(!events.lock().unwrap().contains(&"download finished"));
     }
 

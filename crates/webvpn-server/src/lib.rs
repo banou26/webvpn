@@ -31,6 +31,8 @@ mod udp;
 pub mod websocket;
 #[cfg(feature = "webtransport")]
 pub mod webtransport;
+#[cfg(windows)]
+mod windows;
 #[cfg(feature = "websocket")]
 mod ws;
 

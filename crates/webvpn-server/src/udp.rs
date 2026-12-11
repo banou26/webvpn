@@ -462,9 +462,23 @@ async fn bind_port_locked(local: SocketAddr) -> std::io::Result<(UdpSocket, Sock
 
 // macOS 27.2.1, measured 2026-11-28: a port-0 bind keeps its port through a disconnect, connected or not, and a
 // second bind of a bound socket fails with EINVAL.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 async fn bind_port_locked(local: SocketAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
     let udp = UdpSocket::bind(local).await?;
+    let bound = udp.local_addr()?;
+    Ok((udp, bound))
+}
+
+// Windows Server 2025, measured 2026-12-11: a bind keeps its port and its address through a disconnect, and a second
+// bind of a bound socket fails with WSAEINVAL.
+#[cfg(windows)]
+async fn bind_port_locked(local: SocketAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
+    crate::windows::own_port(SockRef::from(&socket), local)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&local.into())?;
+    let udp = UdpSocket::from_std(socket.into())?;
     let bound = udp.local_addr()?;
     Ok((udp, bound))
 }
@@ -480,7 +494,8 @@ fn kernel_disconnect(udp: &UdpSocket) -> std::io::Result<()> {
         done => done,
     }
     // macOS 27.2.1, measured 2026-11-28: the call drops the peer, then fails with EINVAL (EADDRNOTAVAIL for an IPv6
-    // socket with an IPv4 peer), and fails with EINVAL on a socket with no peer.
+    // socket with an IPv4 peer), and fails with EINVAL on a socket with no peer. Windows Server 2025, measured
+    // 2026-12-11: the call drops the peer and succeeds, and fails with WSAEAFNOSUPPORT on a socket with no peer.
     #[cfg(not(target_os = "linux"))]
     match SockRef::from(udp).connect(&unspecified) {
         Err(_) if udp.peer_addr().is_err() => Ok(()),
@@ -1141,7 +1156,7 @@ mod tests {
 
         assert_eq!(harness.ask(ClientPacket::UdpDisconnect { id: 3, socket: SOCKET }).await, RelayPacket::Ok { id: 3 });
         // macOS puts the unspecified address back on a disconnect, so a socket bound to one address ends and says so
-        if cfg!(not(target_os = "linux")) {
+        if cfg!(not(any(target_os = "linux", windows))) {
             let closed = RelayPacket::Closed { socket: SOCKET, code: ErrorCode::ADDRESS_NOT_AVAILABLE };
             assert_eq!(harness.reply().await, closed);
             assert!(harness.ended().await.is_ok());
@@ -1325,8 +1340,9 @@ mod tests {
 
         let (_peer, peer_address) = outside().await;
         udp.connect(peer_address).await.unwrap();
-        // macOS puts the unspecified address back, which a socket bound to one address cannot keep
-        let lost = cfg!(not(target_os = "linux"));
+        // macOS puts the unspecified address back, which a socket bound to one address cannot keep. Windows keeps
+        // the address the socket was bound to.
+        let lost = cfg!(not(any(target_os = "linux", windows)));
         assert_eq!(disconnect(&udp, bound, &connected), (Ok(()), lost));
         assert!(connected.lock().unwrap().is_none());
         assert!(udp.peer_addr().is_err());
@@ -1337,8 +1353,8 @@ mod tests {
     #[tokio::test]
     async fn a_port_0_bind_locks_the_port_it_was_given_against_a_kernel_disconnect() {
         let (_peer, peer_address) = outside().await;
-        // The control: on Linux a port the system gave is lost on a disconnect, with or without a peer, and macOS keeps
-        // it.
+        // The control: on Linux a port the system gave is lost on a disconnect, with or without a peer, and macOS and
+        // Windows keep it.
         for connected in [false, true] {
             let unlocked = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let given = unlocked.local_addr().unwrap().port();
@@ -1358,7 +1374,7 @@ mod tests {
             }
             kernel_disconnect(&udp).unwrap();
             // macOS puts the unspecified address back once a peer is dropped
-            let local = match connected && cfg!(not(target_os = "linux")) {
+            let local = match connected && cfg!(not(any(target_os = "linux", windows))) {
                 true => SocketAddr::from((Ipv4Addr::UNSPECIFIED, bound.port())),
                 false => bound,
             };
@@ -1709,7 +1725,10 @@ mod tests {
     #[tokio::test]
     async fn under_the_default_policy_a_socket_notes_none_of_what_it_sends() {
         let relay = Shared::new(Config { own_addresses: vec![ip(OWN)], ..Config::default() });
-        let host = host_address(ip("0.0.0.0"), "192.0.2.1:9").unwrap_or(ip("127.0.0.1"));
+        // Windows passes nothing between the loopback address and the computer's other addresses (measured
+        // 2026-12-11), so there the first socket is on loopback too, as on a host with no route out
+        let host = Some(()).filter(|()| cfg!(not(windows))).and_then(|()| host_address(ip("0.0.0.0"), "192.0.2.1:9"));
+        let host = host.unwrap_or(ip("127.0.0.1"));
         let opening = |local, policy| Opening { relay: relay.clone(), local, ..Opening::new(policy) };
         let (a, a_local, mut a_stream) = opening(SocketAddr::new(host, 0), Probe::open()).bind().await;
         let (_b, b_local, mut b_stream) = opening(sa("0.0.0.0:0"), Probe::open()).bind().await;
@@ -1900,6 +1919,12 @@ mod tests {
             let Some(host) = host_address(every, out) else { continue };
             for own in [host, ip(elsewhere)] {
                 for (a_bound, b_bound) in [(every, every), (every, host), (host, every), (host, host)] {
+                    // Windows passes nothing between the loopback address, where a socket bound on every address is
+                    // dialed, and the computer's other addresses (measured 2026-12-11): there a socket bound to one
+                    // address reaches the sockets at that address only.
+                    if cfg!(windows) && a_bound != b_bound {
+                        continue;
+                    }
                     let relay = Shared::new(Config { own_addresses: vec![own], ..Config::default() });
                     let opening = |bound, policy| {
                         Opening { relay: relay.clone(), local: SocketAddr::new(bound, 0), ..Opening::new(policy) }
@@ -1922,7 +1947,8 @@ mod tests {
     // Only the socket the datagram went to answers it, not another one at the host's address and that port.
     #[tokio::test]
     async fn a_socket_at_the_host_address_and_the_port_of_a_relay_socket_on_loopback_does_not_answer() {
-        let Some(host) = host_address(ip("0.0.0.0"), "192.0.2.1:9") else { return };
+        // on Windows a socket at the host's address reaches none on loopback, so the case does not come up
+        let Some(host) = host_address(ip("0.0.0.0"), "192.0.2.1:9").filter(|_| cfg!(not(windows))) else { return };
         let relay = Shared::new(Config { own_addresses: vec![ip(OWN)], ..Config::default() });
         let opening = |local, policy| Opening { relay: relay.clone(), local, ..Opening::new(policy) };
         let (a, a_local, mut a_stream) = opening(SocketAddr::new(host, 0), Probe::answers_only()).bind().await;

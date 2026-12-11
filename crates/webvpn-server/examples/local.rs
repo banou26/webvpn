@@ -22,6 +22,13 @@ const CHECK: Duration = Duration::from_secs(60);
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Windows ends a timer up to 16 ms late unless the program asks for timers of a millisecond, and QUIC paces its
+    // packets with timers: left alone, an upload moved 3 to 5 times slower
+    #[cfg(windows)]
+    // SAFETY: the call takes a number of milliseconds and nothing else.
+    unsafe {
+        windows_sys::Win32::Media::timeBeginPeriod(1);
+    }
     // a TCP socket takes two open files, and the default limit of a program on macOS is 256
     let policy = Basic { max_sessions: 16, max_sockets: 100, ..Basic::default() };
     let config = Config {
@@ -31,7 +38,7 @@ async fn main() -> Result<()> {
         ..Config::default()
     };
     let relay = Relay::new(policy, config);
-    // on Linux and macOS, keeps out the other hosts on this computer's IPv6 links
+    // keeps out the other hosts on this computer's IPv6 links
     relay.watch_own_ipv6()?;
 
     let (identity, hash) = certificate()?;

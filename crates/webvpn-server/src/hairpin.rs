@@ -86,16 +86,18 @@ impl Hairpin {
     /// second on a thread of its own, so an address a router advertisement adds later is the relay's own within a
     /// second. Call it once, before the relay takes sessions. The thread ends within a second of `self` being dropped.
     ///
-    /// The list is `/proc/net/if_inet6` on Linux, and what `getifaddrs` gives on macOS. An error means the kernel's
-    /// list exists but could not be read or parsed; it names no address. A Linux kernel with IPv6 off has no list,
-    /// which reads as no IPv6. A failed later read keeps the addresses read before. On another system, Windows among
-    /// them, it reads nothing, starts no thread and adds no address.
+    /// The list is `/proc/net/if_inet6` on Linux, what `getifaddrs` gives on macOS, and what `GetAdaptersAddresses`
+    /// gives on Windows. An error means the system's list exists but could not be read or parsed; it names no
+    /// address. A Linux kernel with IPv6 off has no list, which reads as no IPv6. A failed later read keeps the
+    /// addresses read before. On another system it reads nothing, starts no thread and adds no address.
     pub fn watch_kernel_ipv6(&self) -> std::io::Result<()> {
         if cfg!(target_os = "linux") {
             self.watch(KERNEL_IPV6.into())?;
         }
         #[cfg(target_os = "macos")]
         self.watch_with(ifaddrs::read)?;
+        #[cfg(windows)]
+        self.watch_with(adapters::read)?;
         Ok(())
     }
 
@@ -273,6 +275,14 @@ fn parse_if_inet6(text: &str) -> std::io::Result<Vec<(Ipv6Addr, u8)>> {
     Ok(global)
 }
 
+// Linux gives scope 00 to every address but loopback, link local (fe80::/10) and site local (fec0::/10) ones, whatever
+// its flags: a unique local address, a temporary one and one still in duplicate address detection are in. getifaddrs
+// and GetAdaptersAddresses list those too, flags aside.
+#[cfg(any(target_os = "macos", windows))]
+fn in_global_scope(address: Ipv6Addr) -> bool {
+    !address.is_loopback() && !matches!(address.segments()[0] & 0xffc0, 0xfe80 | 0xfec0)
+}
+
 /// The kernel's IPv6 addresses as `getifaddrs` lists them, on macOS.
 #[cfg(target_os = "macos")]
 mod ifaddrs {
@@ -282,15 +292,8 @@ mod ifaddrs {
     /// The addresses of `list` that parse_if_inet6 would keep on Linux.
     pub(super) fn read() -> std::io::Result<Vec<(Ipv6Addr, u8)>> {
         let mut list = list()?;
-        list.retain(|&(address, _)| in_global_scope(address));
+        list.retain(|&(address, _)| super::in_global_scope(address));
         Ok(list)
-    }
-
-    // Linux gives scope 00 to every address but loopback, link local (fe80::/10) and site local (fec0::/10) ones,
-    // whatever its flags: a unique local address, a temporary one and one still in duplicate address detection are in.
-    // getifaddrs lists those too, flags aside.
-    pub(super) fn in_global_scope(address: Ipv6Addr) -> bool {
-        !address.is_loopback() && !matches!(address.segments()[0] & 0xffc0, 0xfe80 | 0xfec0)
     }
 
     /// Every IPv6 address of every interface, with the prefix length of its netmask.
@@ -345,6 +348,89 @@ mod ifaddrs {
     /// The prefix length a netmask spells: its leading one bits.
     pub(super) fn prefix_length(netmask: [u8; 16]) -> u8 {
         u128::from_be_bytes(netmask).leading_ones() as u8
+    }
+}
+
+/// The system's IPv6 addresses as `GetAdaptersAddresses` lists them, on Windows.
+#[cfg(windows)]
+mod adapters {
+    use std::io::Error;
+    use std::net::Ipv6Addr;
+
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_FRIENDLY_NAME,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
+
+    /// The addresses of `list` that parse_if_inet6 would keep on Linux.
+    pub(super) fn read() -> std::io::Result<Vec<(Ipv6Addr, u8)>> {
+        let mut list = list()?;
+        list.retain(|&(address, _)| super::in_global_scope(address));
+        Ok(list)
+    }
+
+    /// Every IPv6 address of every adapter, with the length of its prefix on the link.
+    pub(super) fn list() -> std::io::Result<Vec<(Ipv6Addr, u8)>> {
+        const UNICAST_ONLY: u32 =
+            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME;
+        // The system says how much room its list takes only once it was given too little, and the list may have grown
+        // by the next call. 15 KB is where Microsoft says to start.
+        let mut size = 15 * 1024_u32;
+        for _ in 0..4 {
+            // of u64, so that the room is aligned as the list's entries are
+            let mut room = vec![0_u64; (size as usize).div_ceil(size_of::<u64>())];
+            let first = room.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            let family = u32::from(AF_INET6);
+            // SAFETY: `first` points at `size` writable bytes or more, aligned for an entry, and `size` is a valid
+            // place for the size the list takes.
+            match unsafe { GetAdaptersAddresses(family, UNICAST_ONLY, std::ptr::null(), first, &mut size) } {
+                // SAFETY: the call succeeded, so `first` heads the list it wrote into `room`, which lives until the
+                // walk is done.
+                ERROR_SUCCESS => return Ok(unsafe { walk(first) }),
+                // no adapter holds an IPv6 address
+                ERROR_NO_DATA => return Ok(Vec::new()),
+                ERROR_BUFFER_OVERFLOW => {}
+                code => return Err(Error::from_raw_os_error(code as i32)),
+            }
+        }
+        Err(Error::other("the list of adapters outgrew its room four times"))
+    }
+
+    /// The IPv6 addresses of the list `first` heads.
+    ///
+    /// # Safety
+    ///
+    /// `first` is null or heads a list a successful `GetAdaptersAddresses` wrote, whose room is still alive.
+    unsafe fn walk(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<(Ipv6Addr, u8)> {
+        let mut addresses = Vec::new();
+        let mut adapter = first;
+        while !adapter.is_null() {
+            // SAFETY: `adapter` is the list's head or an entry's Next, so an entry of the list. It is copied, so no
+            // reference into the list is made.
+            let entry = unsafe { adapter.read() };
+            adapter = entry.Next;
+            let mut unicast = entry.FirstUnicastAddress;
+            while !unicast.is_null() {
+                // SAFETY: as above, for the adapter's own list of addresses.
+                let held = unsafe { unicast.read() };
+                unicast = held.Next;
+                let (address, length) = (held.Address.lpSockaddr, held.Address.iSockaddrLength as usize);
+                if address.is_null() || length < size_of::<SOCKADDR_IN6>() {
+                    continue;
+                }
+                // SAFETY: `address` points at `length` bytes of the list, a whole sockaddr_in6 or more, at any
+                // alignment.
+                let address = unsafe { address.cast::<SOCKADDR_IN6>().read_unaligned() };
+                if address.sin6_family != AF_INET6 {
+                    continue;
+                }
+                // SAFETY: every bit pattern of the address is valid as its 16 bytes.
+                addresses.push((Ipv6Addr::from(unsafe { address.sin6_addr.u.Byte }), held.OnLinkPrefixLength));
+            }
+        }
+        addresses
     }
 }
 
@@ -680,8 +766,14 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     #[test]
     fn a_reply_comes_from_the_address_the_sender_dialed() {
         let hairpin = relay(&["203.0.113.7"], "30000001000200000000000000000001 01 40 00 80 lo");
-        let a = std::net::UdpSocket::bind("[::]:0").unwrap();
-        let b = std::net::UdpSocket::bind("[::]:0").unwrap();
+        // as the relay binds one for a client: Windows keeps an IPv6 socket to IPv6 unless told otherwise
+        let both_families = || {
+            let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
+            socket.set_only_v6(false).unwrap();
+            socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into()).unwrap();
+            std::net::UdpSocket::from(socket)
+        };
+        let (a, b) = (both_families(), both_families());
         let _a_bound = hairpin.register(Proto::Udp, a.local_addr().unwrap());
         let _b_bound = hairpin.register(Proto::Udp, b.local_addr().unwrap());
         // the relay's route, then the source the receiving app is told
@@ -736,9 +828,12 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     fn a_missing_kernel_list_is_no_ipv6_and_a_garbled_one_an_error() {
         assert!(read_if_inet6(Path::new("/nonexistent/if_inet6")).unwrap().is_empty());
         assert!(parse_if_inet6("").unwrap().is_empty());
-        assert!(read_if_inet6(&std::env::temp_dir()).is_err(), "a path that cannot be read is an error");
-        let unread = Hairpin::new(Vec::new(), Vec::new()).watch(std::env::temp_dir());
-        assert!(unread.is_err(), "so is a first read that fails");
+        // a folder read as a file: Windows, where the list is no file, says of it that it is not there
+        if cfg!(not(windows)) {
+            assert!(read_if_inet6(&std::env::temp_dir()).is_err(), "a path that cannot be read is an error");
+            let unread = Hairpin::new(Vec::new(), Vec::new()).watch(std::env::temp_dir());
+            assert!(unread.is_err(), "so is a first read that fails");
+        }
         for garbled in [
             "3000 06 40 00 80 eth0",
             "30000001000200000000000000000005 06 zz 00 80 eth0",
@@ -892,11 +987,11 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     }
 
     #[test]
-    fn the_system_s_list_is_watched_on_linux_and_macos() {
+    fn the_system_s_list_is_watched_on_linux_macos_and_windows() {
         let hairpin = Hairpin::new(vec![ip("203.0.113.7")], Vec::new());
         hairpin.watch_kernel_ipv6().unwrap();
         // the reader's thread holds the only weak reference to the addresses
-        let watched = cfg!(any(target_os = "linux", target_os = "macos"));
+        let watched = cfg!(any(target_os = "linux", target_os = "macos", windows));
         assert_eq!(Arc::weak_count(&hairpin.own), usize::from(watched), "a reader is running");
         let own = hairpin.own_addresses();
         assert_eq!(own[0], ip("203.0.113.7"));
@@ -912,19 +1007,32 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         assert!(list.iter().any(|&(address, length)| address.is_unicast_link_local() && length == 64), "{list:?}");
         let read = ifaddrs::read().unwrap();
         assert!(!read.iter().any(|(address, _)| address.is_loopback() || address.is_unicast_link_local()), "{read:?}");
-        let global: Vec<_> = list.into_iter().filter(|&(address, _)| ifaddrs::in_global_scope(address)).collect();
+        let global: Vec<_> = list.into_iter().filter(|&(address, _)| in_global_scope(address)).collect();
         assert_eq!(read, global);
     }
 
-    #[cfg(target_os = "macos")]
+    // Every Windows computer holds ::1 alone on its loopback adapter.
+    #[cfg(windows)]
+    #[test]
+    fn the_system_s_list_holds_loopback_and_the_reader_leaves_it_and_link_local_out() {
+        let list = adapters::list().unwrap();
+        println!("the system's list: {list:?}");
+        assert!(list.contains(&(Ipv6Addr::LOCALHOST, 128)), "{list:?}");
+        let read = adapters::read().unwrap();
+        assert!(!read.iter().any(|(address, _)| address.is_loopback() || address.is_unicast_link_local()), "{read:?}");
+        let global: Vec<_> = list.into_iter().filter(|&(address, _)| in_global_scope(address)).collect();
+        assert_eq!(read, global);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn the_system_reader_keeps_what_linux_lists_with_scope_00() {
         for kept in ["3000:1:2::5", "2001:db8::1", "fd00::1", "2002:b00:7::1"] {
-            assert!(ifaddrs::in_global_scope(kept.parse().unwrap()), "{kept}");
+            assert!(in_global_scope(kept.parse().unwrap()), "{kept}");
         }
         // loopback, and the whole of fe80::/10 and fec0::/10
         for left in ["::1", "fe80::1", "fe80:4::1", "febf::1", "fec0::1", "feff::1"] {
-            assert!(!ifaddrs::in_global_scope(left.parse().unwrap()), "{left}");
+            assert!(!in_global_scope(left.parse().unwrap()), "{left}");
         }
     }
 

@@ -2023,6 +2023,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "webvpn-proto",
+ "windows-sys 0.61.2",
  "wtransport",
 ]
 

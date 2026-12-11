@@ -41,6 +41,14 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 wtransport = { version = "=0.7.2", features = ["quinn"], optional = true }
 
+# what no crate above gives on Windows: the computer's own IPv6 addresses, and an option of a socket
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+# timers of a millisecond, which the example of a relay on this computer and the tests of a slow path ask for
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Media"] }
+
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time", "test-util"] }

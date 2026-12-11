@@ -906,7 +906,17 @@ mod tests {
         .await;
         assert_eq!(code, webvpn_proto::reset::PEER_RESET.to_be_bytes());
         let whole = [&socket.to_be_bytes()[..], &answer(ANSWER)].concat();
-        assert!(data == whole, "the client got {} bytes, not the {} of the id and the answer", data.len(), whole.len());
+        assert!(came_before_the_reset(&data, &whole), "the client got {} bytes of {}", data.len(), whole.len());
+    }
+
+    /// Whether a client that got `data` got what the destination sent before its reset, `whole`. Windows gives a
+    /// reader nothing of the bytes it had not read yet when a reset came (measured 2026-12-11), so there the relay may
+    /// lose the end of them.
+    fn came_before_the_reset(data: &[u8], whole: &[u8]) -> bool {
+        match cfg!(windows) {
+            true => whole.starts_with(data),
+            false => data == whole,
+        }
     }
 
     // On a slow uplink the CREDIT of a read goes out behind what the client sent of its upload before it, about
@@ -970,7 +980,7 @@ mod tests {
         .await;
         assert_eq!(code, webvpn_proto::reset::PEER_RESET.to_be_bytes());
         let whole = [&socket.to_be_bytes()[..], &answer(ANSWER)].concat();
-        assert!(data == whole, "the client got {} bytes, not the {} of the id and the answer", data.len(), whole.len());
+        assert!(came_before_the_reset(&data, &whole), "the client got {} bytes of {}", data.len(), whole.len());
     }
 
     #[tokio::test]
