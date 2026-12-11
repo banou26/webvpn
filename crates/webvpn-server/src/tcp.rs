@@ -1498,6 +1498,8 @@ pub(crate) mod tests {
     // A stream its carrier reset reads as ended, as one its client finished does, and the upload's pump may read that
     // end before the socket's task looks at the reset: it must not then finish the peer's side. Here a second
     // descriptor of the relay's socket holds the reset back, so an end sent ahead of it would show at the peer.
+    // Windows resets the connection at the close of one descriptor, whatever others are kept (seen on Windows 11
+    // build 26300), so there the reset may come at once.
     #[tokio::test]
     async fn a_stream_its_carrier_reset_as_its_upload_ended_sends_the_peer_no_end_ahead_of_the_reset() {
         for round in 0..20 {
@@ -1510,11 +1512,17 @@ pub(crate) mod tests {
             cut.cancel();
             drop(upload);
             ends(task, WAIT).await;
-            let read = timeout(Duration::from_millis(50), peer.read(&mut [0; 16])).await;
-            assert!(read.is_err(), "round {round}: the peer read {read:?} before the reset");
+            let reset = |read: &std::io::Result<usize>| {
+                matches!(read, Err(failure) if failure.kind() == ErrorKind::ConnectionReset)
+            };
+            match timeout(Duration::from_millis(50), peer.read(&mut [0; 16])).await {
+                Err(_) => {}
+                Ok(read) if cfg!(windows) && reset(&read) => continue,
+                Ok(read) => panic!("round {round}: the peer read {read:?} before the reset"),
+            }
             drop(kept);
             let end = within(peer.read(&mut [0; 16])).await;
-            assert_eq!(end.expect_err("a clean end").kind(), ErrorKind::ConnectionReset, "round {round}");
+            assert!(reset(&end), "round {round}: the peer read {end:?}");
         }
     }
 
