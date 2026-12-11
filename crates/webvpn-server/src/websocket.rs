@@ -442,11 +442,17 @@ mod tests {
     /// The client's side of a session on `relay` whose connection holds `unsent` bytes each way that the other end has
     /// not read, as a short socket buffer does.
     async fn connect_holding<P: Policy>(relay: &Relay<P>, unsent: usize) -> Client<DuplexStream> {
+        connect_with_pool(relay, unsent, ws::SESSION_INBOUND_BYTES).await
+    }
+
+    /// [`connect_holding`] for a session whose pool holds `pool` bytes.
+    async fn connect_with_pool<P: Policy>(relay: &Relay<P>, unsent: usize, pool: usize) -> Client<DuplexStream> {
         let (server, client) = tokio::io::duplex(unsent);
         let server = WebSocketStream::from_raw_socket(server, Role::Server, Some(ws::websocket_config())).await;
         let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let (relay, setup) = (relay.clone(), relay.pending().expect("a place among the sessions setting up"));
-        let (transport, tasks) = ws::spawn_session(server, [127, 0, 0, 1].into(), relay.shared_metrics());
+        let (peer, metrics) = ([127, 0, 0, 1].into(), relay.shared_metrics());
+        let (transport, tasks) = ws::spawn_session_with_pool(server, peer, metrics, pool);
         tokio::spawn(async move {
             relay.serve_setup(transport, UdpCarrier::UniStreamRequired, setup).await;
             tasks.shutdown().await;
@@ -1052,18 +1058,31 @@ mod tests {
         }
     }
 
-    /// `Basic`, holding for good every upload chunk longer than 1 KiB, as a destination that stopped reading holds the
-    /// relay's write, whatever the system's buffers take first: the stream of a socket that sends such chunks then
-    /// holds what its window lets the client send.
-    struct HoldingLongUploads(Basic);
+    /// `Basic` that reaches loopback, holding every upload chunk longer than 1 KiB until its gate opens, or for good
+    /// once nobody can open it, as a destination that stopped reading holds the relay's write, whatever the system's
+    /// buffers take first: the stream of a socket that sends such chunks then holds what its window lets the client
+    /// send.
+    struct HoldingLongUploads(Basic, watch::Receiver<bool>);
 
-    struct HoldingSession(BasicSession);
+    struct HoldingSession(BasicSession, watch::Receiver<bool>);
+
+    impl HoldingLongUploads {
+        fn for_good() -> Self {
+            Self::gated().0
+        }
+
+        /// One whose gate opens once its sender sends `true`.
+        fn gated() -> (Self, watch::Sender<bool>) {
+            let (gate, opens) = watch::channel(false);
+            (Self(Basic { allow_private_targets: true, ..Basic::default() }, opens), gate)
+        }
+    }
 
     impl Policy for HoldingLongUploads {
         type Session = HoldingSession;
 
         fn admit(&self, peer: IpAddr) -> Result<HoldingSession, Refusal> {
-            self.0.admit(peer).map(HoldingSession)
+            self.0.admit(peer).map(|session| HoldingSession(session, self.1.clone()))
         }
     }
 
@@ -1083,9 +1102,9 @@ mod tests {
         }
 
         fn relayed(&self, direction: Direction, bytes: usize) -> impl Future<Output = ()> + Send {
-            let held = direction == Direction::Up && bytes > 1024;
+            let (held, mut gate) = (direction == Direction::Up && bytes > 1024, self.1.clone());
             async move {
-                if held {
+                if held && gate.wait_for(|open| *open).await.is_err() {
                     std::future::pending::<()>().await;
                 }
             }
@@ -1135,8 +1154,7 @@ mod tests {
                 peers.push(peer);
             }
         });
-        let policy = HoldingLongUploads(Basic { allow_private_targets: true, ..Basic::default() });
-        let relay = Relay::new(policy, Config::default());
+        let relay = Relay::new(HoldingLongUploads::for_good(), Config::default());
         let (address, _serving) = start(&relay, Options::default()).await;
         let mut client = connect(address).await;
         client.hello().await;
@@ -1392,8 +1410,7 @@ mod tests {
     // However the client's side ends a session, the relay's sum gives back what the session's pool held.
     #[tokio::test]
     async fn a_session_s_held_upload_goes_back_when_its_client_closes_or_is_lost() {
-        let policy = HoldingLongUploads(Basic { allow_private_targets: true, ..Basic::default() });
-        let relay = Relay::new(policy, Config::default());
+        let relay = Relay::new(HoldingLongUploads::for_good(), Config::default());
         let (address, _serving) = start(&relay, Options::default()).await;
         let destination = holds_connections().await;
         let mut clients = Vec::new();
@@ -1425,9 +1442,8 @@ mod tests {
     #[tokio::test]
     async fn a_session_over_its_share_of_the_budget_resets_the_stream_that_holds_the_most() {
         const FRAME: usize = 16 * 1024;
-        let budget = 64 * FRAME as u64;
-        let policy = HoldingLongUploads(Basic { allow_private_targets: true, ..Basic::default() });
-        let relay = Relay::new(policy, Config { max_held_upload_bytes: budget, ..Config::default() });
+        let config = Config { max_held_upload_bytes: 64 * FRAME as u64, ..Config::default() };
+        let relay = Relay::new(HoldingLongUploads::for_good(), config);
         let (address, _serving) = start(&relay, Options::default()).await;
         let destination = holds_connections().await;
         // the policy holds the first frame a socket reads, and the session's pool what comes after it
@@ -1468,6 +1484,173 @@ mod tests {
             assert_eq!((held(), resets()), ((3 + 11 + 24) * FRAME as u64, 1));
             sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// A destination that takes one connection and reads all of it: its address, the bytes it read so far, and how its
+    /// reads end, with the bytes they read at a clean end or with the error at a reset.
+    async fn far_end() -> (SocketAddr, Arc<AtomicUsize>, JoinHandle<io::Result<usize>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (address, read) = (listener.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+        let reading = read.clone();
+        let ends = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0; 64 * 1024];
+            loop {
+                match peer.read(&mut buf).await? {
+                    0 => return Ok(reading.load(Ordering::SeqCst)),
+                    n => reading.fetch_add(n, Ordering::SeqCst),
+                };
+            }
+        });
+        (address, read, ends)
+    }
+
+    /// What a client sends on a socket ahead of its frames: short enough that `HoldingLongUploads` lets it go.
+    const HEAD: &[u8] = b"what reached the peer first";
+
+    /// A socket of `client` to a [`far_end`] of its own, which read [`HEAD`] before the client sent `frames` frames of
+    /// 16 KiB, one after the other: the socket's stream, what the far end read, and how its reads end.
+    async fn sending<S: AsyncRead + AsyncWrite + Unpin>(
+        client: &mut Client<S>,
+        frames: usize,
+    ) -> (u32, Arc<AtomicUsize>, JoinHandle<io::Result<usize>>) {
+        let (remote, read, ends) = far_end().await;
+        let (_, stream, _, _) = client.tcp_connect(remote).await;
+        client.frame(kind::DATA, stream, HEAD).await;
+        settled("the head at the far end", || read.load(Ordering::SeqCst) == HEAD.len()).await;
+        for _ in 0..frames {
+            client.frame(kind::DATA, stream, &[7; 16 * 1024]).await;
+        }
+        (stream, read, ends)
+    }
+
+    /// The payload of the next RESET frame on `stream`, past the frames of any other kind or stream.
+    async fn reset_code<S: AsyncRead + AsyncWrite + Unpin>(client: &mut Client<S>, stream: u32) -> Vec<u8> {
+        within(async {
+            loop {
+                if let (kind::RESET, on, code) = client.raw().await {
+                    if on == stream {
+                        return code;
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    /// Whether the far end of a socket the relay reset read `HEAD`, which reached it before the reset, and then the
+    /// reset, never a clean end: what it read, and how its reads ended.
+    async fn reset_after_the_head(read: &AtomicUsize, ends: JoinHandle<io::Result<usize>>) -> (bool, String) {
+        let ended = within(ends).await.unwrap();
+        let read = read.load(Ordering::SeqCst);
+        let reset = matches!(&ended, Err(failure) if failure.kind() == io::ErrorKind::ConnectionReset);
+        (reset && read == HEAD.len(), format!("{read} bytes, then {ended:?}"))
+    }
+
+    /// The streams the relay reset for the budget over the WebSocket and over WebTransport, and for a full pool.
+    fn resets<P: Policy>(relay: &Relay<P>) -> [u64; 3] {
+        let counters = [Counter::WsHeldUploadResets, Counter::HeldUploadResets, Counter::WsPoolResets];
+        counters.map(|counter| relay.metrics().get(counter))
+    }
+
+    // The stream a session over its share of the budget loses is reset at both ends at once, as over WebTransport,
+    // though the socket's task waits on the policy with a frame it took: the client reads the code of a peer's reset,
+    // and the peer what reached it before, then a reset, never a clean end, which would pass a cut upload for a whole
+    // one. The WebSocket counter counts it once. A session at or under its share loses nothing, and neither do the
+    // other sockets of the one over it.
+    #[tokio::test]
+    async fn the_stream_a_session_over_its_share_loses_is_reset_at_both_ends() {
+        const FRAME: usize = 16 * 1024;
+        let (policy, gate) = HoldingLongUploads::gated();
+        let relay = Relay::new(policy, Config { max_held_upload_bytes: 64 * FRAME as u64, ..Config::default() });
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let held = || relay.metrics().held_upload_bytes();
+        // the policy holds the first frame a socket reads, and the session's pool what comes after it
+        let mut over = connect(address).await;
+        over.hello().await;
+        let mut kept = vec![(4, sending(&mut over, 4).await), (12, sending(&mut over, 12).await)];
+        let (lost, lost_read, lost_ends) = sending(&mut over, 40).await;
+        settled("the frames of the first session held", || held() == (3 + 11 + 39) * FRAME as u64).await;
+        let mut under = connect(address).await;
+        under.hello().await;
+        kept.push((25, sending(&mut under, 25).await));
+
+        // 3 + 11 + 39 and 24 frames held, over a budget of 64: a share of 32, so the first resets its 39 frames
+        let mut reset = Vec::new();
+        within(async {
+            while reset.is_empty() || held() != (3 + 11 + 24) * FRAME as u64 {
+                if let Ok((kind::RESET, stream, code)) = timeout(Duration::from_millis(10), over.raw()).await {
+                    reset.push((stream, code));
+                }
+            }
+        })
+        .await;
+        let peer_reset = webvpn_proto::reset::PEER_RESET.to_be_bytes().to_vec();
+        let watched = Instant::now();
+        while watched.elapsed() < 2 * held::PERIOD {
+            assert_eq!((held(), resets(&relay)), ((3 + 11 + 24) * FRAME as u64, [1, 0, 0]));
+            if let Ok((kind::RESET, stream, code)) = timeout(Duration::from_millis(20), over.raw()).await {
+                reset.push((stream, code));
+            }
+        }
+
+        // the policy lets go what it held: the lost socket's task took a frame, and the others' too
+        gate.send(true).unwrap();
+        let (reset_after_the_head, read) = reset_after_the_head(&lost_read, lost_ends).await;
+        assert!(reset_after_the_head, "the peer of the lost socket read {read}");
+        assert_eq!(reset, [(lost, peer_reset)], "the streams reset, with their codes");
+        for (frames, (_, read, ends)) in &kept {
+            let all = HEAD.len() + frames * FRAME;
+            settled("the frames of a socket kept at its peer", || read.load(Ordering::SeqCst) == all).await;
+            assert!(!ends.is_finished(), "the peer of a socket kept read its end");
+        }
+        assert_eq!(resets(&relay), [1, 0, 0]);
+    }
+
+    // A client that sends past what the relay holds for one stream, 4 MiB, loses the socket as one over its share of
+    // the budget does: its stream is reset with the code of a peer's reset, and the peer reads what reached it before,
+    // then a reset. Nothing counts it.
+    #[tokio::test]
+    async fn a_stream_whose_client_sends_past_its_bound_is_reset_at_both_ends() {
+        let (policy, gate) = HoldingLongUploads::gated();
+        let relay = Relay::new(policy, Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+        // the policy holds the first frame, and the stream the next 4 MiB of them, which leaves no room for the last
+        let (stream, read, ends) = sending(&mut client, 1 + ws::INBOUND_STREAM_BYTES / (16 * 1024) + 1).await;
+        let code = reset_code(&mut client, stream).await;
+
+        gate.send(true).unwrap();
+        let (reset_after_the_head, read) = reset_after_the_head(&read, ends).await;
+        assert!(reset_after_the_head, "the peer read {read}");
+        assert_eq!(code, webvpn_proto::reset::PEER_RESET.to_be_bytes());
+        assert_eq!(resets(&relay), [0, 0, 0]);
+    }
+
+    // A session whose pool is full resets the stream that holds the most of it at both ends, as a session over its
+    // share of the budget does: here a pool of 8 frames, 5 on one socket and 3 on another, whose next frame takes the
+    // first one's room. The pool's counter counts it once, and the other socket loses nothing.
+    #[tokio::test]
+    async fn the_stream_a_full_pool_resets_is_reset_at_both_ends() {
+        const FRAME: usize = 16 * 1024;
+        let (policy, gate) = HoldingLongUploads::gated();
+        let relay = Relay::new(policy, Config::default());
+        let mut client = connect_with_pool(&relay, 1 << 20, 8 * FRAME).await;
+        client.hello().await;
+        // the policy holds the first frame a socket reads, and the pool what comes after it
+        let (lost, lost_read, lost_ends) = sending(&mut client, 6).await;
+        let (_, read, ends) = sending(&mut client, 5).await;
+        let code = reset_code(&mut client, lost).await;
+
+        gate.send(true).unwrap();
+        let (reset_after_the_head, lost_read) = reset_after_the_head(&lost_read, lost_ends).await;
+        assert!(reset_after_the_head, "the peer of the lost socket read {lost_read}");
+        assert_eq!(code, webvpn_proto::reset::PEER_RESET.to_be_bytes());
+        settled("the frames of the socket kept at its peer", || read.load(Ordering::SeqCst) == HEAD.len() + 5 * FRAME)
+            .await;
+        assert!(!ends.is_finished(), "the peer of the socket kept read its end");
+        assert_eq!(resets(&relay), [0, 0, 1]);
     }
 
     // A session with no socket whose client sends requests and reads no answer leaves them unread on its control

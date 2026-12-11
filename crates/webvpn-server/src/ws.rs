@@ -81,7 +81,7 @@ pub(crate) const MAX_WS_MESSAGE_BYTES: usize = FRAME_HEADER_BYTES + UPLOAD_WINDO
 /// Every queued inbound chunk is charged at least this many bytes, so the cost of each item stays bounded. The item
 /// caps derive from it so the byte bound refuses first: many tiny frames cannot force a false stream reset.
 const MIN_CHUNK_CHARGE: usize = 512;
-const INBOUND_STREAM_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const INBOUND_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const INBOUND_STREAM_CAP: usize = INBOUND_STREAM_BYTES / MIN_CHUNK_CHARGE;
 /// The most a session holds, in bytes counted, of what the client sent on its socket and tunnel streams and the session
 /// has not read. A chunk that does not fit resets the stream that holds the most, which frees what that stream held,
@@ -875,6 +875,20 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     spawn_with_session_budget(ws, peer, metrics, ByteBudget::new(SESSION_INBOUND_BYTES))
+}
+
+/// [`spawn_session`] with a pool of `bytes`.
+#[cfg(test)]
+pub(crate) fn spawn_session_with_pool<S>(
+    ws: WebSocketStream<S>,
+    peer: IpAddr,
+    metrics: Arc<Metrics>,
+    bytes: usize,
+) -> (WsTransport, WsSessionTasks)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    spawn_with_session_budget(ws, peer, metrics, ByteBudget::new(bytes))
 }
 
 fn spawn_with_session_budget<S>(
