@@ -103,7 +103,7 @@ Feature bits a relay sets:
 | 0 | `LISTEN` | `TcpListen`, `TcpUnlisten` |
 | 1 | `DNS` | `DnsQuery`, `TcpConnectName` |
 | 2 | `AUTH` | `Auth`, `AuthClear` |
-| 3 | `AUTH_REQUIRED` | no socket or tunnel request until an `Auth` succeeded; it answers `AUTH_REQUIRED` before that |
+| 3 | `AUTH_REQUIRED` | no socket, tunnel or `DnsQuery` request until an `Auth` succeeded; it answers `AUTH_REQUIRED` before that |
 | 4 | `IP` | `IpOpen`, `IpClose` |
 
 A client sends a request only when the relay set its bit. Unknown bits are ignored.
