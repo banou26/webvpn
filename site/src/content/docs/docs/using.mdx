@@ -128,7 +128,7 @@ An address's `ip` holds 4 bytes for IPv4 or 16 for IPv6. `parseIp(text)` reads a
 
 <Code code={udpExample} lang="ts" />
 
-- `writable` sends each `{ remote, data }` written to it as one datagram. It never waits: it drops a datagram the carrier cannot take at once, or one over 65536 bytes, as a network would.
+- `writable` sends each `{ remote, data }` written to it as one datagram. It never waits: it drops a datagram the carrier cannot take at once, as a network would. A datagram over 65536 bytes fails its write with a `WebVpnError`, and every later write fails too, while the socket stays open to read and to close.
 - `readable` gives each datagram the relay delivers to the socket, as `{ remote, data }`. Datagrams wait for the reader up to 4 MiB for the socket and 32 MiB for the session. Past that, they are dropped.
 - `connect(remote)` fixes the peer: a datagram written with no `remote` goes to it, and only its datagrams arrive. `disconnect()` clears it.
 - On `webvpnd`, datagrams from anyone arrive. A relay with rules of its own may deliver only answers, to every session or to some, such as those without a credential: datagrams from an address and port the socket sent to, for at least 2 minutes after the last datagram it sent there unless it sent to many others since. It drops the others and says nothing, so a page whose peers must reach it first cannot count on a UDP socket for that. A relay that begins to deliver only answers to a socket that took every datagram before, as after `clearAuth()`, may count only what the socket sends from then on.
