@@ -7,7 +7,7 @@ const capabilities = [
   { title: 'TCP connections', text: 'Dial a public address and port, or a name, then read and write the connection as Web Streams.', call: 'session.tcpConnect()' },
   { title: 'UDP sockets', text: 'Bind a port, send and receive datagrams, and connect the socket to a peer.', call: 'session.udpBind()' },
   { title: 'Listening ports', text: 'Take a port on the relay’s address. Each connection other computers make to it arrives in the app.', call: 'session.tcpListen()' },
-  { title: 'Name lookups', text: 'Resolve names through the relay, so the resolver sees the relay’s address and not the person’s.', call: 'session.lookup()' },
+  { title: 'Name lookups', text: 'Resolve names through a relay that has a resolver, so the resolver sees the relay’s address and not the person’s.', call: 'session.lookup()' },
 ]
 
 const steps = [
