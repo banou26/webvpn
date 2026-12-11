@@ -93,7 +93,7 @@ Size the budget as what all sessions together may keep waiting in backlogged soc
 | `Dns::Server(address)` | Sends the whole message, when it is a standard query, to one DNS server, at an IP address and port, over UDP, and over TCP when the answer is cut short, and passes its whole answer back. |
 | `Dns::System` | Reads the message's one question, asks the computer's own resolver for the name's addresses, and builds the answer. |
 
-With every form, a client is answered `LOOKUP_FAILED` when no answer came within 5 seconds, and a connection to a name dials the first IPv4 address of the answer where the policy allows. The relay holds at most 64 lookups at a time, and 16 for the sessions of one client address, and keeps and logs nothing of a lookup.
+With every form, a client is answered `LOOKUP_FAILED` when no answer came within 5 seconds, and a connection to a name dials the first IPv4 address of the answer where the policy allows. The relay holds at most 64 lookups at a time, and 16 for the sessions of one client address, or of one IPv6 /64, and keeps and logs nothing of a lookup. A session may have 256 lookups waiting or in flight, and one more is answered `CAPACITY`.
 
 The library takes the form as it is given, with no rule of its own about an empty value: `Dns::Https` with an empty URL is offered to clients and fails each lookup. A program with a settings field decides what an empty field means, as the [example](#a-relay-on-this-computer) does.
 
