@@ -103,9 +103,9 @@ const DATAGRAM_RECEIVE_BUFFER: usize = 1024 * 1024;
 const RECEIVE_BUFFER: usize = 8 * 1024 * 1024;
 
 /// A UDP socket bound on `address` for an endpoint, as `ServerConfig::builder().with_bind_socket` takes it, with a
-/// receive buffer of 8 MiB as far as the system allows, or the system's own when that is larger. An IPv6 address keeps
-/// the system's dual-stack default, as `with_bind_address` does: on Linux and macOS it takes IPv4 too, and on Windows
-/// it takes IPv6 alone.
+/// receive buffer of 8 MiB as far as the system allows, or the system's own when that is larger. At an IPv6 address it
+/// takes IPv4 too, on every system: Linux and macOS do so by default, and on Windows the socket is told so before its
+/// bind, with its port kept to itself (`SO_EXCLUSIVEADDRUSE`), as the relay's sockets for its clients are.
 pub fn bind_socket(address: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let open = || Socket::new(Domain::for_address(address), Type::DGRAM, Some(Protocol::UDP));
@@ -117,6 +117,8 @@ pub fn bind_socket(address: SocketAddr) -> std::io::Result<std::net::UdpSocket> 
     if !socket.recv_buffer_size().is_ok_and(|size| size >= own) {
         socket = open()?;
     }
+    #[cfg(windows)]
+    crate::windows::own_port(socket2::SockRef::from(&socket), address)?;
     socket.bind(&address.into())?;
     Ok(socket.into())
 }
@@ -622,6 +624,22 @@ mod tests {
         // Linux keeps twice what it is given, for its own bookkeeping
         let got = socket2::SockRef::from(&socket).recv_buffer_size().unwrap();
         assert_eq!(got, default.max(2 * max.min(RECEIVE_BUFFER)), "rmem_max {max}, rmem_default {default}");
+    }
+
+    // Windows keeps a socket at `[::]` to IPv6 alone, and lets a later one bind 127.0.0.1 beside it, unless the first
+    // is told otherwise before its bind (measured 2026-12-11).
+    #[test]
+    fn a_socket_at_every_ipv6_address_takes_ipv4_too_and_keeps_its_port_to_itself() {
+        // a port no socket holds at 127.0.0.1, where the test sends
+        let free = std::net::UdpSocket::bind(loopback()).unwrap().local_addr().unwrap().port();
+        let socket = bind_socket(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, free))).unwrap();
+        let on_loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, free));
+        assert!(std::net::UdpSocket::bind(on_loopback).is_err(), "a later socket bound its port at 127.0.0.1");
+        let peer = std::net::UdpSocket::bind(loopback()).unwrap();
+        peer.send_to(b"v4", on_loopback).unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        let (size, from) = socket.recv_from(&mut [0; 8]).expect("an IPv4 datagram");
+        assert_eq!((size, from.ip().to_canonical()), (2, IpAddr::from(Ipv4Addr::LOCALHOST)));
     }
 
     #[tokio::test]
