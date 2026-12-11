@@ -2794,7 +2794,8 @@ mod tests {
         until(|| metrics.get(Counter::HeldUploadResets) == 4).await;
         until(|| metrics.get(Counter::SessionsEndedRelay) == 1).await;
         let took = short.elapsed();
-        let (soonest, latest) = (9 * PERIOD, 11 * PERIOD + LATE);
+        // the wait that sees the relay short may see it late, and `short` then starts as much late
+        let (soonest, latest) = (9 * PERIOD - LATE, 11 * PERIOD + LATE);
         assert!((soonest..=latest).contains(&took), "the idle session was closed {took:?} after the relay was short");
         let bye = RelayPacket::Bye { code: close::HELD_UPLOAD, reason: HELD_OVER.into() };
         assert_eq!(idle_control.next().await, bye);
