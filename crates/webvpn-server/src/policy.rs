@@ -83,7 +83,8 @@ pub enum Auth {
     None,
     /// A session works without a credential and may present one.
     Optional,
-    /// The server answers socket requests `AUTH_REQUIRED` until [`Session::authenticate`] returned `Ok`.
+    /// The server answers the requests that open a socket or a tunnel, and `DnsQuery`, `AUTH_REQUIRED` until
+    /// [`Session::authenticate`] returned `Ok`.
     Required,
 }
 
