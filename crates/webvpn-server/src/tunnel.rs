@@ -19,7 +19,7 @@ use crate::metrics::{Counter, Metrics};
 use crate::packet;
 use crate::policy::{Direction, Proto, Refusal, Session};
 use crate::relay::Shared;
-use crate::session::{error, SessionHandle};
+use crate::session::SessionHandle;
 use crate::tcp::{DRAIN_FIRST_QUIET, DRAIN_QUIET};
 use crate::transport::{open_ip_bi_with_prefix, SendHalf, Transport};
 
@@ -164,9 +164,8 @@ pub(crate) async fn open<T: Transport, S: Session>(
         Ok(end) => end,
         Err(refusal) => {
             let code = refusal.code.0;
-            session.release(socket);
             session.relay.metrics.count(Counter::ip_open_refused(refusal.code));
-            session.reply(error(id, refusal)).await;
+            session.refuse_opening(socket, id, refusal).await;
             bail!("the tunnel was not attached: code {code}");
         }
     };
@@ -175,10 +174,9 @@ pub(crate) async fn open<T: Transport, S: Session>(
         Err(failure) => {
             // the addresses go back before the client is told, as after a close
             drop(end);
-            session.release(socket);
             session.relay.metrics.count(Counter::IpOpenNoStream);
             let refusal = Refusal::new(ErrorCode::NO_STREAM, "the tunnel's stream could not be opened in time");
-            session.reply(error(id, refusal)).await;
+            session.refuse_opening(socket, id, refusal).await;
             return Err(failure);
         }
     };

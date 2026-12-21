@@ -107,8 +107,7 @@ pub(crate) async fn connect<T: Transport, S: Session>(
         Ok(connection) => connection,
         Err(refusal) => {
             let code = refusal.code.0;
-            session.release(socket);
-            session.reply(error(id, refusal)).await;
+            session.refuse_opening(socket, id, refusal).await;
             bail!("the socket did not connect: code {code}");
         }
     };
@@ -116,9 +115,8 @@ pub(crate) async fn connect<T: Transport, S: Session>(
         Ok(streams) => streams,
         Err(failure) => {
             drop(connection);
-            session.release(socket);
             let refusal = Refusal::new(ErrorCode::NO_STREAM, "the socket's stream could not be opened in time");
-            session.reply(error(id, refusal)).await;
+            session.refuse_opening(socket, id, refusal).await;
             return Err(failure);
         }
     };
@@ -199,9 +197,9 @@ where
             // let go before the reply, which may wait on the client
             download.fail();
             drop(upload);
-            session.release(socket);
-            if let Origin::Connect(id) = origin {
-                session.reply(error(id, Refusal::from_io(&failure))).await;
+            match origin {
+                Origin::Connect(id) => session.refuse_opening(socket, id, Refusal::from_io(&failure)).await,
+                Origin::Listener(_) => session.release(socket),
             }
             bail!("the socket could not be announced: {failure}");
         }

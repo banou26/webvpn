@@ -11,7 +11,7 @@ use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket};
 
 use crate::metrics::Counter;
 use crate::policy::{Proto, Refusal, Session, SocketKind};
-use crate::session::{PER_SOCKET_CHANNEL_BUFFER, RegisterSocket, SessionHandle, error};
+use crate::session::{PER_SOCKET_CHANNEL_BUFFER, RegisterSocket, SessionHandle};
 use crate::transport::Transport;
 
 /// Runs a listener a client asked for. `requests` yields its `TcpListen` first. Each connection it accepts is handed
@@ -43,8 +43,7 @@ pub(crate) async fn listen<T: Transport, S: Session>(
         Ok(bound) => bound,
         Err(refusal) => {
             let code = refusal.code.0;
-            session.release(socket);
-            session.reply(error(id, refusal)).await;
+            session.refuse_opening(socket, id, refusal).await;
             bail!("the listener did not bind: code {code}");
         }
     };

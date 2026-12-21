@@ -55,8 +55,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
     };
     let allowed = session.policy.check_bind(Proto::Udp, local);
     if let Err(refusal) = allowed.and_then(|()| crate::tunnel::check_bind(&session.relay, local)) {
-        session.release(socket);
-        session.reply(error(id, refusal)).await;
+        session.refuse_opening(socket, id, refusal).await;
         bail!("a UDP bind was refused");
     }
     let hairpin = &session.relay.hairpin;
@@ -65,8 +64,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
         Ok(bound) => bound,
         Err(refusal) => {
             let code = refusal.code.0;
-            session.release(socket);
-            session.reply(error(id, refusal)).await;
+            session.refuse_opening(socket, id, refusal).await;
             bail!("a UDP bind failed: code {code}");
         }
     };
@@ -93,9 +91,8 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                 // the port is free before the client is told, as after a close
                 drop(bound_port);
                 drop(udp);
-                session.release(socket);
                 let refusal = Refusal::new(ErrorCode::NO_STREAM, "the socket's stream could not be opened in time");
-                session.reply(error(id, refusal)).await;
+                session.refuse_opening(socket, id, refusal).await;
                 bail!("a UDP socket's stream did not open");
             }
         },

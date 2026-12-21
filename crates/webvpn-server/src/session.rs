@@ -458,12 +458,22 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
     }
 
     /// Gives back the place `socket` holds among the session's sockets, and its permit with it. A socket's task calls
-    /// it before it tells the client that the socket ended, by the answer to its close or by `Closed`, or that its
-    /// opening failed, by the `Error` that answers it, so that a client at a ceiling may open its next socket as soon
-    /// as it read any of them. A TCP socket that drains after its close does not: it keeps its place until its task
-    /// ends, so that the ceilings bound the connections it holds.
+    /// it before it tells the client that the socket ended, by the answer to its close or by `Closed`, so that a client
+    /// at a ceiling may open its next socket as soon as it read either. A TCP socket that drains after its close does
+    /// not: it keeps its place until its task ends, so that the ceilings bound the connections it holds.
     pub(crate) fn release(&self, socket: u32) {
         give_back(&self.places, socket);
+    }
+
+    /// Answers the opening `id` of `socket` with why it failed, its place given back just before, as
+    /// [`release`](Self::release) does for a socket that ended. The place stays held while the answer waits for room in
+    /// the queue, so that the ceilings also bound the openings that failed for a client that reads nothing.
+    pub(crate) async fn refuse_opening(&self, socket: u32, id: u32, refusal: Refusal) {
+        let room = self.replies.reserve().await;
+        self.release(socket);
+        if let Ok(room) = room {
+            room.send(error(id, refusal));
+        }
     }
 
     /// Answers the requests left in a socket's queue once its task reads it no more, as the session answers a request
@@ -1321,6 +1331,53 @@ mod tests {
             let config = Config { agent: "relay under test".into(), listen, ..Config::default() };
             let harness = Harness::start(config, auth, UdpCarrier::Bidi).await;
             assert_eq!(harness.hello, Hello::new(offered, "relay under test"));
+        }
+    }
+
+    // The task of a socket whose opening failed waits to answer it for as long as the client reads nothing.
+    #[tokio::test]
+    async fn openings_that_fail_count_toward_the_ceiling_until_their_answers_have_room() {
+        const CEILING: usize = 100;
+        // the frames of so many openings fit the control stream unread, 16 bytes each, and their answers do not
+        const MOST: u32 = 4000;
+        // 192.0.2.7 is no address of this host, and the policy reaches loopback only
+        let nowhere = address("192.0.2.7:0");
+        let openers: [fn(u32, SocketAddr) -> ClientPacket; 3] = [
+            |id, remote| ClientPacket::TcpConnect { id, remote },
+            |id, local| ClientPacket::TcpListen { id, local },
+            |id, local| ClientPacket::UdpBind { id, local },
+        ];
+        for opener in openers {
+            let config = Config { max_sockets_per_session: CEILING, ..Config::default() };
+            let mut harness = Harness::start_with(Probe::opening(CEILING), config, Auth::None, UdpCarrier::Bidi).await;
+            harness.control.send(client_hello()).await;
+            let metrics = harness.relay.metrics.clone();
+            let mut sent = 0;
+            // half a ceiling at a time, each once the relay took in the sockets before it, until it takes in no more
+            while sent < MOST {
+                for _ in 0..CEILING / 2 {
+                    harness.control.send(opener(sent, nowhere)).await;
+                    sent += 1;
+                }
+                let taken_in = async {
+                    while metrics.get(Counter::SocketsOpened) < u64::from(sent) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                if timeout(Duration::from_millis(200), taken_in).await.is_err() {
+                    break;
+                }
+            }
+            let open = metrics.get(Counter::SocketsOpened) - metrics.get(Counter::SocketsClosed);
+            let kind = opener(0, nowhere);
+            assert!(open <= CEILING as u64, "{open} sockets' tasks past the ceiling, for {sent} times {kind:?}");
+            assert!(sent < MOST, "the relay took in every one of {sent} times {kind:?}");
+
+            // a client that reads on gets an answer to each, and has every place again
+            for _ in 0..sent {
+                code(&harness.control.next().await.expect("each request is answered"));
+            }
+            testing::settled("every place is given back", || harness.policy.held() == 0).await;
         }
     }
 
