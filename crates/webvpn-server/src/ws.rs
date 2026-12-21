@@ -110,6 +110,11 @@ const DATAGRAM_IN_BYTES: usize = 4 * 1024 * 1024;
 /// RFC 6455 holds a Close frame to 125 bytes, two of them the code. A receiver fails the connection on a longer one,
 /// which loses the code too, so a longer reason is cut.
 const MAX_CLOSE_REASON_BYTES: usize = 123;
+/// The most a connection holds written and not sent. The writer sends one frame at a time, so past that frame these are
+/// pongs: tungstenite answers each ping as it reads it, and would hold the pongs of a client that reads nothing without
+/// end. Past this it keeps the newest one only, as RFC 6455 allows. A client that leaves so many unread that the
+/// relay's next frame does not fit ends its connection.
+const MAX_UNSENT_BYTES: usize = 256 * 1024;
 /// How long the writer is given to send what is queued ahead of the close, and the close.
 const WRITER_WAIT: Duration = Duration::from_secs(1);
 
@@ -117,7 +122,10 @@ const PEER_RESET_PAYLOAD: [u8; 4] = webvpn_proto::reset::PEER_RESET.to_be_bytes(
 
 /// The WebSocket settings of a session's connection.
 pub(crate) fn websocket_config() -> WebSocketConfig {
-    WebSocketConfig::default().max_frame_size(Some(MAX_WS_MESSAGE_BYTES)).max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+    WebSocketConfig::default()
+        .max_frame_size(Some(MAX_WS_MESSAGE_BYTES))
+        .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+        .max_write_buffer_size(MAX_UNSENT_BYTES)
 }
 
 fn broken_pipe() -> io::Error {
@@ -1306,6 +1314,8 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::Role;
     use webvpn_proto::close;
 
+    use crate::testing;
+
     type Client = WebSocketStream<DuplexStream>;
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2186,6 +2196,36 @@ mod tests {
         })
         .await
         .expect("the OPEN frames never arrived");
+    }
+
+    #[tokio::test]
+    async fn the_pongs_a_client_leaves_unread_are_bounded_and_the_last_ping_is_answered() {
+        const PINGS: u32 = 16 * 1024;
+        let (server, mut client) = ws_ends_holding(16 * 1024).await;
+        let (transport, _tasks) = spawn_session(server, LOCALHOST, Arc::default());
+        let (_control, mut requests) = transport.control_stream().await.unwrap();
+        let before = testing::live();
+        for ping in 0..PINGS {
+            let mut payload = vec![0; 125];
+            payload[..4].copy_from_slice(&ping.to_be_bytes());
+            client.send(Message::Ping(payload.into())).await.unwrap();
+        }
+        // the relay reads in order, so it answered every ping once it read this
+        client.send(Message::Binary(mux::encode(kind::DATA, CONTROL_STREAM, b"last").into())).await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, requests.read_exact(&mut [0; 4])).await.unwrap().unwrap();
+        let held = testing::live() - before;
+        assert!(held < 1 << 20, "{held} bytes held for {PINGS} pongs of 127 bytes");
+
+        let last = async {
+            loop {
+                if let Message::Pong(payload) = client.next().await.expect("the session goes on").unwrap() {
+                    if payload[..4] == (PINGS - 1).to_be_bytes() {
+                        break;
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(TEST_TIMEOUT, last).await.expect("the last ping is answered");
     }
 
     #[tokio::test]
