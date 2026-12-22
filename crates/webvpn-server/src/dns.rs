@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::redirect;
 use tokio::sync::{oneshot, Semaphore};
 use webvpn_proto::ErrorCode;
 
@@ -49,8 +50,8 @@ pub enum Dns {
     Server(SocketAddr),
     /// A DNS over HTTPS endpoint (RFC 8484), such as `https://dns.example/dns-query`. The client's whole DNS message is
     /// posted to it, and its whole answer comes back. An `http://` URL carries each name and its answer in clear text.
-    /// The value is taken as it is given: one that names no endpoint, an empty one included, fails every lookup with
-    /// `LOOKUP_FAILED`.
+    /// A redirect is not followed, since it may lead to such a URL: the lookup then fails. The value is taken as it is
+    /// given: one that names no endpoint, an empty one included, fails every lookup with `LOOKUP_FAILED`.
     Https(String),
 }
 
@@ -103,8 +104,10 @@ impl Resolver {
             Dns::System => Self::asking(system_dns::addresses),
             Dns::Server(server) => Self::with(Upstream::Server(*server)),
             Dns::Https(url) => {
-                // reqwest takes a proxy from the environment unless told not to
-                let client = reqwest::Client::builder().no_proxy().build().expect("an HTTP client");
+                // reqwest takes a proxy from the environment unless told not to, and would follow a redirect also to a
+                // plain http address, where anyone on the way reads the names
+                let client = reqwest::Client::builder().no_proxy().redirect(redirect::Policy::none()).build();
+                let client = client.expect("an HTTP client");
                 Self::with(Upstream::Https { client, url: url.clone() })
             }
         }
@@ -144,7 +147,7 @@ impl Resolver {
             let slot = self.slots.clone().acquire_owned().await.ok()?;
             let mut answer: Vec<u8> = match &self.upstream {
                 Upstream::Https { client, url } => {
-                    let response = client
+                    let mut response = client
                         .post(url)
                         .header(CONTENT_TYPE, DNS_MESSAGE)
                         .header(ACCEPT, DNS_MESSAGE)
@@ -153,7 +156,15 @@ impl Resolver {
                         .await
                         .ok()
                         .filter(|response| response.status().is_success())?;
-                    response.bytes().await.ok()?.into()
+                    // read no further than a DNS message goes, however long the response is
+                    let mut message = Vec::new();
+                    while let Some(chunk) = response.chunk().await.ok()? {
+                        if message.len() + chunk.len() > MAX_ANSWER_BYTES {
+                            return None;
+                        }
+                        message.extend_from_slice(&chunk);
+                    }
+                    message
                 }
                 Upstream::Server(server) => plain_dns::forward(*server, &query).await?,
                 Upstream::System(addresses) => {
@@ -173,7 +184,7 @@ impl Resolver {
             };
             // The answer may then wait, its slots free, with every other answer of its session, for a client that does
             // not read. So it keeps its length and not the buffer it was read into: 64 KiB for a DNS server's
-            // datagram, 8 KiB for an endpoint's response.
+            // datagram, up to twice its length for an endpoint's response.
             answer.shrink_to_fit();
             (answer.len() <= MAX_ANSWER_BYTES).then_some(answer)
         };
@@ -313,7 +324,17 @@ mod tests {
             && head.contains("\r\ncontent-type: application/dns-message\r\n")
             && head.contains("\r\naccept: application/dns-message\r\n");
         let (status, body) = match asked_name(&query).as_str() {
+            _ if head.starts_with("post /elsewhere ") => ("200 OK", with_a_record(&query)),
             _ if !rfc_8484 => ("400 Bad Request", Vec::new()),
+            "moved.example" => ("307 Temporary Redirect\r\nlocation: /elsewhere", Vec::new()),
+            "endless.example" => {
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {DNS_MESSAGE}\r\nconnection: close\r\n\r\n");
+                stream.write_all(head.as_bytes()).await.ok()?;
+                loop {
+                    stream.write_all(&[0; 16 * 1024]).await.ok()?;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
             "public.example" => ("200 OK", with_a_record(&query)),
             "missing.example" => {
                 let mut message = query.clone();
@@ -406,6 +427,18 @@ mod tests {
         let slots = Arc::new(Semaphore::new(1));
         assert_eq!(dns.lookup(&slots, query("longest.example")).await.map(|a| a.len()), Some(MAX_ANSWER_BYTES));
         assert_eq!(dns.lookup(&slots, query("oversized.example")).await, None);
+        let computer = Resolver::asking(|_| Ok((0..5000u32).map(|n| IpAddr::from(n.to_be_bytes())).collect()));
+        assert_eq!(computer.lookup(&slots, query("many.example")).await, None);
+        // one with no end is given up at that length, not at the time limit
+        let endless = tokio::time::timeout(LOOKUP_TIMEOUT / 2, dns.lookup(&slots, query("endless.example"))).await;
+        assert_eq!(endless, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_s_redirect_is_no_answer_and_takes_the_name_nowhere_else() {
+        let (dns, seen) = upstream().await;
+        assert_eq!(dns.lookup(&Arc::new(Semaphore::new(1)), query("moved.example")).await, None);
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
