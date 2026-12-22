@@ -112,7 +112,7 @@ Set both or neither. With neither, the relay serves a [self-signed certificate](
 | `WEBVPN_MAX_SOCKETS_PER_SESSION` | `4096` | Sockets one session holds at once. |
 | `WEBVPN_MAX_HELD_UPLOAD_BYTES` | `1073741824` (1 GiB) | The most client upload, in bytes, the relay lets its sessions leave unread, across all of them. |
 
-A socket stops counting toward these limits once its close is answered, so a client at a limit may open its next socket after the answer. A TCP connection closed in order counts until the relay has delivered to the peer what the client sent, at most 5 seconds after the answer. A client that must open its next socket at once resets the connection.
+A socket stops counting toward these limits once its close is answered, so a client at a limit may open its next socket after the answer. A TCP connection closed in order counts until the relay has delivered to the peer what the client sent, or until the peer took nothing of it for 5 seconds. A client that must open its next socket at once resets the connection.
 
 A TCP connection a client holds takes two open files, a listener or a UDP socket one, and the connection of a session over the WebSocket one, in setup too. The program raises its open-files limit as far as the system allows, and says so in its log when the limit stays under twice `WEBVPN_MAX_SOCKETS`, plus `WEBVPN_MAX_SESSIONS` and the 256 sessions in setup, plus a few dozen for its own files.
 

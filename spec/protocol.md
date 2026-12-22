@@ -195,8 +195,8 @@ A client ignores `Closed` for a socket id it does not hold: a socket that fails 
 
 A socket counts toward the relay's limits until the answer to the request that closes it, or until `Closed`, so a
 client at a limit may open its next socket once it read either. A TCP socket closed with `TcpClose` counts until the
-relay has delivered to the peer what the client sent, at most 5 seconds after the answer. A client that must open its
-next socket at once sends `TcpReset`.
+relay has delivered to the peer what the client sent, or until the peer took nothing of it for 5 seconds, when the relay
+resets it. A client that must open its next socket at once sends `TcpReset`.
 
 A relay may reset a socket's stream when it holds more of its clients' upload unread than it allows, and close the
 session with `HELD_UPLOAD` when the session keeps more room for unread upload than its share while the relay is short
