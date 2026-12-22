@@ -94,6 +94,7 @@ async fn a_tcp_socket_carries_bytes_both_ways_through_a_whole_session() {
 async fn what_a_tcp_socket_s_peer_sends_goes_ahead_of_downloads_up_to_64_kib_a_second() {
     let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut session = open().await;
+    let started = Instant::now();
     session.control.send(ClientPacket::TcpConnect { id: 1, remote: site.local_addr().unwrap() }).await;
     let RelayPacket::Socket { socket, .. } = session.reply().await else { panic!("no socket") };
     let mut stream = session.stream(Opened::Bi, socket).await;
@@ -101,7 +102,6 @@ async fn what_a_tcp_socket_s_peer_sends_goes_ahead_of_downloads_up_to_64_kib_a_s
     let ahead = session.client.ahead.clone();
     let own = ahead.lock().unwrap().len();
 
-    let started = Instant::now();
     for _ in 0..70 {
         peer.write_all(&[7; 1024]).await.unwrap();
         timeout(WAIT, stream.recv.read_exact(&mut [0; 1024])).await.expect("the bytes in time").unwrap();
