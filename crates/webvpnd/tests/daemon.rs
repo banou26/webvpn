@@ -364,9 +364,7 @@ async fn webtransport(daemon: &Daemon) -> (Connection, Control) {
 
 #[tokio::test]
 async fn a_webtransport_session_runs_end_to_end_on_the_self_signed_certificate_by_its_hash() {
-    let mut settings = settings();
-    settings.watch_own_ipv6 = true;
-    let daemon = within(Daemon::start(settings)).await.unwrap();
+    let daemon = within(Daemon::start(settings())).await.unwrap();
     let (connection, mut control) = webtransport(&daemon).await;
     assert!(matches!(control.next().await, RelayPacket::Hello(_)));
     control.send(ClientPacket::Hello(Hello::new(0, "client under test"))).await;

@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use webvpn_server::websocket::rustls::pki_types::{CertificateDer, PrivateKeyDer}
 use webvpn_server::webtransport::wtransport::endpoint::endpoint_side::Server;
 use webvpn_server::webtransport::wtransport::tls::Sha256DigestFmt;
 use webvpn_server::webtransport::wtransport::{Endpoint, Identity, ServerConfig};
-use webvpn_server::{websocket, webtransport, Counter, Forwarder, Relay};
+use webvpn_server::{egress, websocket, webtransport, Counter, Forwarder, Relay};
 
 use crate::policy::Credentials;
 use crate::settings::{CertificateFiles, Settings};
@@ -73,7 +73,7 @@ impl Daemon {
         let endpoint = Arc::new(endpoint);
         let webtransport_port = endpoint.local_addr()?.port();
 
-        let max_sessions = settings.policy.max_sessions;
+        let (max_sessions, public_only) = (settings.policy.max_sessions, !settings.policy.allow_private_targets);
         if !settings.credentials.is_empty() {
             info!("a client presents a credential before it opens a socket");
         }
@@ -82,9 +82,18 @@ impl Daemon {
         if forwarder.is_some() {
             config.forwarder = forwarder;
         }
+        if settings.find_own_ipv4 {
+            config.own_addresses.extend(public_ipv4());
+        }
         let relay = Relay::new(Credentials::new(settings.policy, settings.credentials), config);
         if settings.watch_own_ipv6 {
-            relay.watch_own_ipv6().context("the system's IPv6 addresses could not be read")?;
+            relay.watch_own_ipv6().context("WEBVPN_WATCH_OWN_IPV6: the system's IPv6 addresses could not be read")?;
+        }
+        if public_only && relay.own_addresses().is_empty() {
+            warn!(
+                "no public address of the host is known: name it in WEBVPN_OWN_ADDRESSES, or a client that connects \
+                 to it does so from inside the host's network"
+            );
         }
 
         let mut carriers = JoinSet::new();
@@ -143,6 +152,13 @@ impl Daemon {
         info!("stopped, {closed} sessions closed when the grace ran out");
         self.background.shutdown().await;
     }
+}
+
+/// The public IPv4 address the host sends from, if it has one. A UDP connect sends nothing: it looks up the route.
+fn public_ipv4() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(1, 1, 1, 1), 53)).ok()?;
+    socket.local_addr().ok().map(|from| from.ip()).filter(|&ip| egress::is_public(ip))
 }
 
 /// The forwarder over the TUN device the settings name, if they name one.

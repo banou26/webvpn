@@ -80,8 +80,8 @@ Every setting is optional. A boolean is `true` or `false`, and a list is comma s
 | `WEBVPN_WEBSOCKET_PORT` | `8443` | The TCP port of the WebSocket and of `/load`. |
 | `WEBVPN_HTTP_ADDRESS` | `127.0.0.1` | The address of the plain HTTP listener. |
 | `WEBVPN_HTTP_PORT` | `8080` | The port of the plain HTTP listener. |
-| `WEBVPN_OWN_ADDRESSES` | none | A list of the relay's own public addresses. See [own addresses](#own-addresses). |
-| `WEBVPN_WATCH_OWN_IPV6` | `false` | Reads the relay's own global IPv6 addresses from the system at start and every second after, and treats each as an own address. Linux and macOS only. |
+| `WEBVPN_OWN_ADDRESSES` | the public IPv4 address the host sends from | A list of the relay's own public addresses. See [own addresses](#own-addresses). |
+| `WEBVPN_WATCH_OWN_IPV6` | `true` | Reads the relay's own global IPv6 addresses from the system at start and every second after, and treats each as an own address. Linux and macOS only. |
 
 ### Certificate
 
@@ -162,11 +162,11 @@ openssl rand -hex 16
 
 ### Own addresses
 
-The relay decides about its own addresses itself, before the rules above. A connection or a datagram to an address in `WEBVPN_OWN_ADDRESSES` reaches the client socket bound on the relay at that port, or is refused. With [IP tunnels](#ip-tunnels), a TCP connection to an IPv4 one on a tunnel's [public port](#public-ports) reaches that tunnel instead, when `up` was given the same address (see [users of one host](#users-of-one-host)): without it, the connection reaches whatever program of the host listens on that port. With `WEBVPN_WATCH_OWN_IPV6`, the relay also refuses the other addresses on the links of its own IPv6 addresses.
+The relay decides about its own addresses itself, before the rules above. A connection or a datagram to one of them reaches the client socket bound on the relay at that port, or is refused. With [IP tunnels](#ip-tunnels), a TCP connection to an IPv4 one on a tunnel's [public port](#public-ports) reaches that tunnel instead, when `up` was given the same address (see [users of one host](#users-of-one-host)): without it, the connection reaches whatever program of the host listens on that port. With `WEBVPN_WATCH_OWN_IPV6`, the relay also refuses the other addresses on the links of its own IPv6 addresses.
 
 A known limit, under any rules: a UDP socket that a client connected through an own address to another client's socket does not hear that socket's answers in two cases, when it is bound to one of the host's addresses and the other socket on every address, and when it is bound on every address and the other socket to one of the host's addresses while the own address is one the host holds. Without a connect, or with both bound alike, the answers arrive.
 
-Set `WEBVPN_OWN_ADDRESSES` to every public address of the relay's host. An address left out of it is a public address like any other, and a client that connects to it reaches whatever listens on that host.
+The relay finds the public IPv4 address its host sends from, and with `WEBVPN_WATCH_OWN_IPV6` every global IPv6 one. It can't find an address its host does not hold itself, as in a container or behind a NAT, nor a second IPv4 one: set `WEBVPN_OWN_ADDRESSES` to every public IPv4 address that leads to the host. With the setting, the relay looks for no IPv4 one itself. An address left out is a public address like any other, and a client that connects to it reaches whatever answers there, from inside the host's network. The log says so when the relay knows of none.
 
 ## IP tunnels
 

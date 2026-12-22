@@ -19,6 +19,7 @@
 //! followed another without an answer, about once in a hundred.
 #![cfg(target_os = "linux")]
 
+use std::env::VarError;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Stdio;
@@ -33,6 +34,7 @@ use webvpn_proto::{features, ip, ClientPacket, ErrorCode, Hello, RelayPacket, Ud
 use webvpn_server::webtransport::wtransport;
 use webvpn_server::webtransport::wtransport::tls::{Sha256Digest, Sha256DigestFmt};
 use webvpn_server::webtransport::wtransport::{Connection, Endpoint, RecvStream, SendStream};
+use webvpnd::{Daemon, Settings};
 
 const WAIT: Duration = Duration::from_secs(5);
 /// How long a packet that must not arrive is waited for.
@@ -416,6 +418,8 @@ fn answer_who() {
 /// A session with a relay, over WebTransport on its self-signed certificate.
 struct Session {
     relay: Relay,
+    /// What the relay's hello offers.
+    features: u32,
     connection: Connection,
     control: SendStream,
     replies: RecvStream,
@@ -434,9 +438,9 @@ impl Session {
         let url = format!("https://127.0.0.1:{}/", relay.webtransport);
         let connection = within(endpoint.connect(url)).await.unwrap();
         let (control, replies) = within(connection.accept_bi()).await.unwrap();
-        let mut session = Self { relay, connection, control, replies, buf: Vec::new(), next_id: 1 };
+        let mut session = Self { relay, features: 0, connection, control, replies, buf: Vec::new(), next_id: 1 };
         let RelayPacket::Hello(hello) = session.next().await else { panic!("the relay did not start with its hello") };
-        assert_eq!(hello.features & features::IP, features::IP, "the relay offers IP tunnels");
+        session.features = hello.features;
         session.send(ClientPacket::Hello(Hello::new(0, "ip tunnel test"))).await;
         session
     }
@@ -461,6 +465,7 @@ impl Session {
     }
 
     async fn tunnel(&mut self) -> Tunnel {
+        assert_eq!(self.features & features::IP, features::IP, "the relay offers IP tunnels");
         let id = self.next_id;
         self.next_id += 1;
         self.send(ClientPacket::IpOpen { id }).await;
@@ -720,6 +725,23 @@ fn udp_packet(source: (Ipv4Addr, u16), target: (Ipv4Addr, u16), data: &[u8]) -> 
 
 fn from_peer(packet: &Packet, protocol: u8) -> bool {
     packet.source == PEER && packet.protocol == protocol && packet.whole()
+}
+
+/// This relay runs in the test, with no setting but its loopback ports.
+#[tokio::test]
+#[ignore = "needs the network tests/ip-tunnel.sh builds"]
+async fn a_relay_told_of_no_address_leads_no_client_to_the_host_s_own_programs() {
+    let mut settings = Settings::parse(|_| Err(VarError::NotPresent)).unwrap();
+    settings.address = LOCALHOST.into();
+    (settings.webtransport_port, settings.websocket_port, settings.http_port) = (0, 0, 0);
+    let daemon = within(Daemon::start(settings)).await.unwrap();
+    let ports = daemon.ports();
+    let mut session = Session::open(Relay { http: ports.http, webtransport: ports.webtransport, pool: POOL }).await;
+    let program = std::net::TcpListener::bind((OUTSIDE, 0)).unwrap();
+    let remote = program.local_addr().unwrap();
+    let refused = session.ask(|id| ClientPacket::TcpConnect { id, remote }).await;
+    assert!(matches!(refused, RelayPacket::Error { code: ErrorCode::REFUSED, .. }), "{refused:?}");
+    println!("ok: a relay told of no address refuses a connection to the host's public one");
 }
 
 #[tokio::test]

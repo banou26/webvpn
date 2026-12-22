@@ -31,6 +31,8 @@ pub struct Settings {
     pub reread: Duration,
     /// The relay's settings apart from its policy, with the defaults of `Config` where no variable sets them.
     pub config: Config,
+    /// Whether the public IPv4 address the host sends from is one of the relay's own: when no variable names any.
+    pub find_own_ipv4: bool,
     /// Whether the relay reads its own global IPv6 addresses from the system, see `Relay::watch_own_ipv6`.
     pub watch_own_ipv6: bool,
     /// The ceilings and egress rules of the default policy.
@@ -114,7 +116,8 @@ impl Settings {
             http_port: vars.or("WEBVPN_HTTP_PORT", 8080)?,
             certificate,
             reread: Duration::from_secs(60),
-            watch_own_ipv6: vars.or("WEBVPN_WATCH_OWN_IPV6", false)?,
+            find_own_ipv4: vars.get("WEBVPN_OWN_ADDRESSES")?.is_none(),
+            watch_own_ipv6: vars.or("WEBVPN_WATCH_OWN_IPV6", true)?,
             policy,
             credentials: vars.list("WEBVPN_CREDENTIALS")?,
             drain: Duration::from_secs(vars.or("WEBVPN_DRAIN_SECONDS", 5)?),
@@ -351,7 +354,7 @@ mod tests {
         assert_eq!(settings.config.max_sockets_per_session, config.max_sockets_per_session);
         assert_eq!(settings.config.max_held_upload_bytes, 1 << 30);
         assert!(settings.config.own_addresses.is_empty());
-        assert!(!settings.watch_own_ipv6);
+        assert!(settings.find_own_ipv4 && settings.watch_own_ipv6);
         let basic = Basic::default();
         assert_eq!(
             (settings.policy.max_sessions, settings.policy.max_sockets, settings.policy.min_bind_port),
@@ -377,7 +380,7 @@ mod tests {
             ("WEBVPN_CERT", "/certs/chain.pem"),
             ("WEBVPN_KEY", "/certs/key.pem"),
             ("WEBVPN_OWN_ADDRESSES", "203.0.113.7, 2001:db8::7"),
-            ("WEBVPN_WATCH_OWN_IPV6", "true"),
+            ("WEBVPN_WATCH_OWN_IPV6", "false"),
             ("WEBVPN_LISTEN", "false"),
             ("WEBVPN_DNS_UPSTREAM", "https://dns.example/dns-query"),
             ("WEBVPN_MAX_SOCKETS_PER_SESSION", "12"),
@@ -397,7 +400,7 @@ mod tests {
         assert_eq!((files.cert.to_str(), files.key.to_str()), (Some("/certs/chain.pem"), Some("/certs/key.pem")));
         let own: [IpAddr; 2] = ["203.0.113.7", "2001:db8::7"].map(|ip| ip.parse().unwrap());
         assert_eq!(settings.config.own_addresses, own);
-        assert!(settings.watch_own_ipv6);
+        assert!(!settings.find_own_ipv4 && !settings.watch_own_ipv6);
         assert!(!settings.config.listen);
         assert_eq!(settings.config.dns, Some(Dns::Https("https://dns.example/dns-query".into())));
         assert_eq!(settings.config.max_sockets_per_session, 12);
@@ -478,7 +481,7 @@ mod tests {
     fn an_empty_list_is_no_item() {
         let settings = parse(&[("WEBVPN_CREDENTIALS", ""), ("WEBVPN_OWN_ADDRESSES", " ")]).unwrap();
         assert!(settings.credentials.is_empty());
-        assert!(settings.config.own_addresses.is_empty());
+        assert!(settings.config.own_addresses.is_empty() && !settings.find_own_ipv4, "none, and none to be found");
     }
 
     #[cfg(target_os = "linux")]
