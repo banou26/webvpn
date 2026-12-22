@@ -2010,7 +2010,7 @@ mod tests {
             let (_, from) = receive(&program).await;
             assert_eq!(from.ip(), host);
             program.send_to(b"down", from).await.unwrap();
-            assert_eq!(stream.next().await.1, b"down");
+            assert_eq!(stream.next().await, (Some(SocketAddr::new(host, port)), b"down".to_vec()));
         }
 
         let (mut harness, ..) = opening(Config { host_udp_ports: Vec::new(), ..named }).bind().await;

@@ -51,9 +51,10 @@ pub struct Config {
     pub own_addresses: Vec<IpAddr>,
     /// UDP ports of the host's own programs, such as a VPN server, that a client's UDP socket reaches at one of the
     /// relay's own addresses. The relay sends to them at the host's loopback address, so the program listens on every
-    /// address. It sees the relay at loopback, or at the address of the host the client bound its socket to. No client
-    /// binds a UDP socket on such a port: that is answered `ADDRESS_IN_USE`. TCP connections and IP tunnels reach none
-    /// of them. Empty by default.
+    /// address. It sees the relay at loopback, or at the address of the host the client bound its socket to. A client's
+    /// socket bound so hears it as from that address, and does not hear it once connected. No client binds a UDP socket
+    /// on such a port: that is answered `ADDRESS_IN_USE`. TCP connections and IP tunnels reach none of them. Empty by
+    /// default.
     pub host_udp_ports: Vec<u16>,
     /// Sessions the relay holds in setup at once, from the client's arrival to its hello. A client that arrives while
     /// that many are setting up is turned away at once: the WebSocket listener drops its connection before reading

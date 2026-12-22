@@ -75,11 +75,11 @@ pub struct Options {
 /// The TLS settings for [`Options::tls`], with `chain` as the listener's certificate, its own first, and `key` as the
 /// private key of that one. They take TLS 1.2 and 1.3.
 ///
-/// A client that sends a key for X25519MLKEM768, as Chrome, Firefox and Safari 26 do, gets that key exchange, at no
-/// round trip more: what is recorded of its session does not open to a quantum computer later. Any other gets X25519
-/// or P-256. Settings made with rustls's own builder do not offer X25519MLKEM768, which its *ring* provider does not
-/// have: a program that needs the builder, to ask for a client's certificate say, gives it this config's
-/// `crypto_provider()`, which is for a server only.
+/// A client that offers X25519MLKEM768 gets that key exchange, at no round trip more when it sent a key for it, as
+/// Chrome, Firefox and Safari 26 do: what is recorded of its session does not open to a quantum computer later. Any
+/// other gets X25519 or P-256. Settings made with rustls's own builder do not offer X25519MLKEM768, which its *ring*
+/// provider does not have: a program that needs the builder, to ask for a client's certificate say, gives it this
+/// config's `crypto_provider()`, which is for a server only.
 ///
 /// An error says that the key is not the certificate's, or that one of them cannot be used.
 pub fn server_config(

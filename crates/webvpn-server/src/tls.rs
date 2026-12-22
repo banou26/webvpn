@@ -134,6 +134,7 @@ pub(crate) mod tests {
         assert_eq!(handshake(offering(&groups), ALL_VERSIONS), (NamedGroup::X25519, false));
         assert_eq!(handshake(offering(&groups[1..]), ALL_VERSIONS), (NamedGroup::secp256r1, false));
         assert_eq!(handshake(offering(&groups), &[&rustls::version::TLS12]), (NamedGroup::X25519, false));
+        assert!(!X25519MlKem768.usable_for_version(ProtocolVersion::TLSv1_2));
     }
 
     #[test]

@@ -49,9 +49,9 @@ use crate::transport::{Ended, NoRoom, SendHalf, Transport, UploadReceived, Uploa
 /// `Identity::self_signed`, whose certificate a browser takes only by its hash and for 14 days at most), and reload the
 /// endpoint with a new config when the certificate changes. Open sessions keep theirs.
 ///
-/// A client that sends a key for X25519MLKEM768, as Chrome, Firefox and Safari 26 do, gets that key exchange, at no
-/// round trip more: what is recorded of its session does not open to a quantum computer later. Any other gets X25519
-/// or P-256.
+/// A client that offers X25519MLKEM768 gets that key exchange, at no round trip more when it sent a key for it, as
+/// Chrome, Firefox and Safari 26 do: what is recorded of its session does not open to a quantum computer later. Any
+/// other gets X25519 or P-256.
 ///
 /// A connection may send 1 MiB in all before the relay read it, until [`Relay::serve`] admitted its session, then 4
 /// MiB, and up to 64 MiB as its uploads need and the relay's budget allows
