@@ -59,9 +59,7 @@ evidence() {
 	cat "$work/relay-2.log" 2>/dev/null || true
 	for port in 8080 8081; do
 		echo "--- the counters of the relay on HTTP port $port"
-		# the sleep keeps the request's side open: the relay drops a connection whose client closed its half
-		{ printf 'GET /metrics HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n' && sleep 1; } |
-			socat - TCP:127.0.0.1:$port 2>&1 | grep '^webvpn_' || true
+		printf 'GET /metrics HTTP/1.1\r\n\r\n' | socat - TCP:127.0.0.1:$port 2>&1 | grep '^webvpn_' || true
 	done
 	echo "--- the connections the host tracks"
 	conntrack -L 2>&1 || true

@@ -4,10 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::http::StatusCode;
-use axum::routing::get;
-use axum::Router;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
@@ -26,6 +24,9 @@ use crate::settings::{CertificateFiles, Settings};
 /// How long the stop waits for the carriers once the relay stopped: the WebTransport acceptor's own wait for QUIC to
 /// send the closes still owed. A client still in its handshake does not hold the stop past it.
 const SEND_CLOSES: Duration = Duration::from_secs(2);
+
+/// How long a connection to the HTTP listener has for its one request and the answer.
+const ANSWERED: Duration = Duration::from_secs(10);
 
 /// The ports a started [`Daemon`] holds. A setting of port 0 leaves the port to the system, and this says which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,30 +258,41 @@ fn load(relay: Relay<Credentials>, max_sessions: usize) -> websocket::Handler {
     })
 }
 
+/// Answers one request for each connection.
 async fn serve_http(listener: TcpListener, relay: Relay<Credentials>, hash: watch::Receiver<String>) {
-    let ready = relay.clone();
-    let app = Router::new()
-        .route("/health", get(|| async { "OK" }))
-        .route(
-            "/ready",
-            get(move || {
-                let answer = match ready.stopping() {
-                    true => (StatusCode::SERVICE_UNAVAILABLE, "Draining"),
-                    false => (StatusCode::OK, "Ready"),
-                };
-                async move { answer }
-            }),
-        )
-        .route("/metrics", get(move || async move { relay.render_metrics() }))
-        .route(
-            "/cert-hash",
-            get(move || {
-                let hash = hash.borrow().clone();
-                let headers = [("access-control-allow-origin", "*"), ("content-type", "application/json")];
-                async move { (headers, hash) }
-            }),
-        );
-    if let Err(error) = axum::serve(listener, app).await {
-        error!("the HTTP listener stopped: {error}");
+    loop {
+        match listener.accept().await {
+            Ok((tcp, _)) => {
+                let answered = answer(tcp, relay.clone(), hash.clone());
+                tokio::spawn(tokio::time::timeout(ANSWERED, answered));
+            }
+            // too many open files, for one, which another try at once would meet again
+            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
     }
+}
+
+async fn answer(mut tcp: TcpStream, relay: Relay<Credentials>, hash: watch::Receiver<String>) -> Result<()> {
+    let mut head = Vec::new();
+    while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+        if head.len() > 8192 || tcp.read_buf(&mut head).await? == 0 {
+            return Ok(());
+        }
+    }
+    const TEXT: &str = "content-type: text/plain; version=0.0.4";
+    const JSON: &str = "content-type: application/json\r\naccess-control-allow-origin: *";
+    let path = head.split(|&byte| byte == b' ' || byte == b'?').nth(1);
+    let (status, headers, body) = match path.unwrap_or_default() {
+        b"/health" => ("200 OK", TEXT, "OK".to_owned()),
+        b"/ready" if relay.stopping() => ("503 Service Unavailable", TEXT, "Draining".to_owned()),
+        b"/ready" => ("200 OK", TEXT, "Ready".to_owned()),
+        b"/metrics" => ("200 OK", TEXT, relay.render_metrics()),
+        b"/cert-hash" => ("200 OK", JSON, hash.borrow().clone()),
+        _ => ("404 Not Found", TEXT, String::new()),
+    };
+    let length = body.len();
+    let answer =
+        format!("HTTP/1.1 {status}\r\n{headers}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}");
+    tcp.write_all(answer.as_bytes()).await?;
+    Ok(tcp.shutdown().await?)
 }
