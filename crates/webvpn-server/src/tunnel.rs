@@ -206,9 +206,8 @@ pub(crate) async fn open<T: Transport, S: Session>(
     if shed_early {
         session.relay.metrics.count(Counter::HeldUploadResets);
         drop((streams, end));
-        session.release(socket);
-        session.tell(&mut owed).await;
-        session.reply(RelayPacket::Closed { socket, code: ErrorCode::CAPACITY }).await;
+        owed.push_back(RelayPacket::Closed { socket, code: ErrorCode::CAPACITY });
+        session.tell_last(socket, owed).await;
         session.answer_left(&mut requests).await;
         return Ok(());
     }
@@ -910,13 +909,15 @@ mod tests {
     }
 
     // As a socket's: a tunnel the session resets while its answer waits on a client that reads nothing on its control
-    // stream lets its stream go at once, then is answered and told that it ended.
+    // stream lets its stream go at once and keeps its place, then is answered and told that it ended.
     #[tokio::test]
     async fn a_tunnel_the_session_resets_while_its_answer_waits_on_the_client_lets_its_stream_go_at_once() {
         let forwarder = Arc::new(TestForwarder::new(MTU, 1)) as Arc<dyn Forwarder>;
         let config = Config { forwarder: Some(forwarder), own_addresses: vec![OWN.into()], ..Config::default() };
         let (transport, mut client) = testing::session(IpAddr::from([192, 0, 2, 1]));
         let (session, mut replies) = crate::tcp::tests::handle(transport, Metered::default(), config);
+        let permit = session.policy.open_socket(SocketKind::IpTunnel).unwrap();
+        session.places.lock().unwrap().insert(7, (SocketKind::IpTunnel, permit));
         while session.replies.try_send(RelayPacket::Draining).is_ok() {}
         let (requests, queue) = mpsc::channel(10);
         requests.try_send(ClientPacket::IpOpen { id: 1 }).unwrap();
@@ -934,6 +935,7 @@ mod tests {
         assert!(matches!(written, Ok(Err(_))), "the relay still holds the stream: {written:?}");
         assert_eq!(session.relay.metrics.get(Counter::HeldUploadResets), 1);
         assert!(!task.is_finished(), "the owed answer was dropped");
+        assert_eq!(session.policy.held(), 1, "no ceiling counts the tunnel while the client is not told");
 
         let mut told = Vec::new();
         for _ in 0..session.replies.max_capacity() + 2 {
@@ -942,6 +944,7 @@ mod tests {
         told.retain(|reply| *reply != RelayPacket::Draining);
         assert!(matches!(told[0], RelayPacket::IpTunnel { id: 1, socket: 7, .. }), "{told:?}");
         assert_eq!(told[1], RelayPacket::Closed { socket: 7, code: ErrorCode::CAPACITY });
+        assert_eq!(session.policy.held(), 0);
         timeout(WAIT, task).await.expect("the tunnel ends in time").unwrap().unwrap();
     }
 

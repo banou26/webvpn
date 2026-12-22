@@ -465,14 +465,21 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
         give_back(&self.places, socket);
     }
 
-    /// Answers the opening `id` of `socket` with why it failed, its place given back just before, as
-    /// [`release`](Self::release) does for a socket that ended. The place stays held while the answer waits for room in
-    /// the queue, so that the ceilings also bound the openings that failed for a client that reads nothing.
+    /// Answers the opening `id` of `socket` with why it failed, as [`tell_last`](Self::tell_last) tells it.
     pub(crate) async fn refuse_opening(&self, socket: u32, id: u32, refusal: Refusal) {
-        let room = self.replies.reserve().await;
+        self.tell_last(socket, VecDeque::from([error(id, refusal)])).await;
+    }
+
+    /// Tells the client `owed`, the last frames about a `socket` whose opening failed or which the session reset. Its
+    /// place is given back just before the first of them is queued, as [`release`](Self::release) asks, and stays held
+    /// while that one waits for room, so that the ceilings also bound the sockets that ended this way for a client that
+    /// reads nothing.
+    pub(crate) async fn tell_last(&self, socket: u32, mut owed: VecDeque<RelayPacket>) {
+        let room = if owed.is_empty() { None } else { self.replies.reserve().await.ok() };
         self.release(socket);
-        if let Ok(room) = room {
-            room.send(error(id, refusal));
+        if let Some(room) = room {
+            room.send(owed.pop_front().expect("a frame is owed"));
+            self.tell(&mut owed).await;
         }
     }
 
@@ -1378,6 +1385,64 @@ mod tests {
                 code(&harness.control.next().await.expect("each request is answered"));
             }
             testing::settled("every place is given back", || harness.policy.held() == 0).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_opening_keeps_its_place_until_its_answer_has_room_wherever_it_failed() {
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (remote, any) = (site.local_addr().unwrap(), address("127.0.0.1:0"));
+        // 192.0.2.7 is no address of this host, and the policy reaches loopback only
+        let nowhere = address("192.0.2.7:0");
+        let of_tunnels = SocketAddr::from(([127, 0, 0, 1], *crate::tunnel::TRANSLATED_PORTS.start()));
+        // each with whether its session has room for streams, and how many tunnels the forwarder has addresses for
+        let cases = [
+            (ClientPacket::TcpConnect { id: 1, remote: nowhere }, true, 1, ErrorCode::REFUSED),
+            (ClientPacket::TcpConnect { id: 1, remote }, false, 1, ErrorCode::NO_STREAM),
+            (ClientPacket::TcpListen { id: 1, local: nowhere }, true, 1, ErrorCode::ADDRESS_NOT_AVAILABLE),
+            (ClientPacket::UdpBind { id: 1, local: of_tunnels }, true, 1, ErrorCode::ADDRESS_IN_USE),
+            (ClientPacket::UdpBind { id: 1, local: nowhere }, true, 1, ErrorCode::ADDRESS_NOT_AVAILABLE),
+            (ClientPacket::UdpBind { id: 1, local: any }, false, 1, ErrorCode::NO_STREAM),
+            (ClientPacket::IpOpen { id: 1 }, true, 0, ErrorCode::CAPACITY),
+            (ClientPacket::IpOpen { id: 1 }, false, 1, ErrorCode::NO_STREAM),
+        ];
+        for (opening, has_streams, tunnels, refused) in cases {
+            let (mut transport, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
+            transport.refuse_streams = !has_streams;
+            let config = Config { forwarder: Some(Arc::new(TestForwarder::new(1400, tunnels))), ..Config::default() };
+            let (relay, policy) = (Shared::new(config), Probe::opening(1));
+            let (mut session, mut replies) = crate::tcp::tests::handle_on(relay, transport, policy.clone());
+            // the carrier on which a UDP socket needs its stream
+            Arc::get_mut(&mut session).expect("held once").udp_carrier = UdpCarrier::UniStreamRequired;
+            let permit = policy.open_socket(SocketKind::Tcp).unwrap();
+            session.places.lock().unwrap().insert(7, (SocketKind::Tcp, permit));
+            while session.replies.try_send(RelayPacket::Draining).is_ok() {}
+
+            let (requests, queue) = mpsc::channel(1);
+            requests.try_send(opening.clone()).unwrap();
+            let ((datagrams, datagram_queue), (_end, ending)) = (mpsc::channel(1), mpsc::channel(1));
+            let task: SocketFuture = match opening {
+                ClientPacket::TcpConnect { .. } => Box::pin(crate::tcp::connect(session, 7, queue)),
+                ClientPacket::TcpListen { .. } => {
+                    Box::pin(crate::listener::listen(session, 7, queue, mpsc::channel(1).0, ending))
+                }
+                ClientPacket::UdpBind { .. } => {
+                    Box::pin(crate::udp::bind(session, 7, queue, datagram_queue, datagrams))
+                }
+                _ => Box::pin(crate::tunnel::open(session, 7, queue, ending)),
+            };
+            let task = tokio::spawn(task);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(policy.held(), 1, "no ceiling counts the socket while its answer waits: {opening:?}");
+
+            let answer = loop {
+                match timeout(WAIT, replies.recv()).await.expect("an answer in time").expect("an answer") {
+                    RelayPacket::Draining => {}
+                    answer => break answer,
+                }
+            };
+            assert_eq!((code(&answer), policy.held()), ((1, refused), 0), "{opening:?}");
+            assert!(timeout(WAIT, task).await.expect("the task ends in time").unwrap().is_err(), "{opening:?}");
         }
     }
 

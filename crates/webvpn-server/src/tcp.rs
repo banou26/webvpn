@@ -246,11 +246,10 @@ where
     drop(peer_read);
     drop(options);
     if moved.is_none() {
-        session.release(socket);
         // an inbound connection reset before its announcement is never announced
         owed.retain(|packet| !matches!(packet, RelayPacket::Accepted { .. }));
         owed.extend(close.map(|id| RelayPacket::Ok { id }));
-        session.tell(&mut owed).await;
+        session.tell_last(socket, owed).await;
         session.answer_left(&mut requests).await;
     }
     Ok(())
@@ -1405,8 +1404,9 @@ pub(crate) mod tests {
     // A client that reads nothing on its control stream holds the socket's task in its replies, where the reset still
     // reaches it: the client's stream is reset as the peer's and let go, and the peer is reset, before the replies.
     // Whatever the client was owed is told after the reset, in order: the announcement, the answer to a TcpSetOption,
-    // the Ok of a TcpClose, also one queued behind such an answer. A reset of the stream by its carrier goes the same
-    // way, less the reset of the client's stream and the count, which are the carrier's.
+    // the Ok of a TcpClose, also one queued behind such an answer. The socket keeps its place until the client is told.
+    // A reset of the stream by its carrier goes the same way, less the reset of the client's stream and the count,
+    // which are the carrier's.
     #[tokio::test]
     async fn a_socket_the_session_resets_while_a_reply_waits_on_the_client_lets_its_upload_go_at_once() {
         let set = ClientPacket::TcpSetOption { id: 5, socket: 7, option: TcpOption::NoDelay(true) };
@@ -1421,6 +1421,7 @@ pub(crate) mod tests {
         let twice = [false, true].into_iter().flat_map(|by_carrier| cases.clone().map(|case| (by_carrier, case)));
         for (by_carrier, (waits, asked, answers)) in twice {
             let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
+            session.places.lock().unwrap().insert(7, (SocketKind::Tcp, ()));
             let (requests, queue) = mpsc::channel(10);
             let (mut upload, relay_upload) = duplex(64 * 1024);
             let (relay_download, _download) = duplex(64 * 1024);
@@ -1473,6 +1474,7 @@ pub(crate) mod tests {
             assert_eq!(session.relay.metrics.get(Counter::HeldUploadResets), counted, "{waits}");
             assert!(upload.write_all(&[1; 64 * 1024]).await.is_err(), "{waits}: the upload was not let go");
             assert!(!task.is_finished(), "{waits}: the owed reply was dropped");
+            assert!(session.watched(), "{waits}: no ceiling counts the socket while the client is not told");
 
             // what was owed comes behind what filled the queue
             let owed = usize::max(asked.len(), 1);
@@ -1489,6 +1491,7 @@ pub(crate) mod tests {
                 _ => told == answers,
             };
             assert!(owed, "{waits}: the client was told {told:?}");
+            assert!(!session.watched(), "{waits}: the client was told before the socket's place was free");
             ends(task, WAIT).await;
         }
     }
@@ -1881,7 +1884,8 @@ pub(crate) mod tests {
     }
 
     // A connect whose peer reset before its announcement lets its stream go before its answer, which waits here on a
-    // client that reads nothing on its control stream: the stream holds nothing of the client's upload meanwhile.
+    // client that reads nothing on its control stream: the stream holds nothing of the client's upload meanwhile, and
+    // the socket keeps its place.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_reset_before_the_announcement_lets_the_stream_go_before_the_answer_waits_on_the_client() {
@@ -1890,6 +1894,7 @@ pub(crate) mod tests {
         let read = within(connection.read(&mut [0; 16])).await;
         assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionReset);
         let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
+        session.places.lock().unwrap().insert(7, (SocketKind::Tcp, ()));
         let mut filled = 0;
         while session.replies.try_send(RelayPacket::Draining).is_ok() {
             filled += 1;
@@ -1910,10 +1915,12 @@ pub(crate) mod tests {
         assert!(let_go, "the stream was held while the answer waited: {seen:?}");
         assert_eq!(seen, ["download failed", "upload dropped"]);
         assert!(!task.is_finished(), "the answer did not wait on the client");
+        assert!(session.watched(), "no ceiling counts the socket while its answer waits");
         for _ in 0..filled {
             assert_eq!(within(replies.recv()).await, Some(RelayPacket::Draining));
         }
         assert_eq!(code(&within(replies.recv()).await.unwrap()).0, 3);
+        assert!(!session.watched());
         assert!(within(task).await.unwrap().is_err(), "a reset connection is not relayed");
     }
 
