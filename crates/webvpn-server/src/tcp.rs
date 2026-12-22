@@ -28,8 +28,8 @@ use crate::policy::{Direction, Proto, Refusal, Session};
 use crate::session::{answer_as_gone, error, SessionHandle};
 use crate::transport::{open_bi_with_prefix, SendHalf, Transport};
 
-/// The largest send or receive buffer a client may set on one socket, so that the relay's ceiling on sockets also
-/// bounds the kernel memory they hold.
+/// The largest send or receive buffer a client may set on one socket. One left alone grows as the system lets it, to 4
+/// MiB on most Linux hosts for an upload whose destination stopped reading.
 pub(crate) const MAX_CLIENT_SOCKET_BUFFER_BYTES: usize = 256 * 1024;
 
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);

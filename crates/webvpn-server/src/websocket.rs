@@ -93,8 +93,7 @@ type Upgraded = WebSocketStream<Prefixed<Either<TlsStream<TcpStream>, TcpStream>
 ///   head, the WebSocket upgrade and the session's hello exchange, and is dropped past it, or closed with
 ///   `PROTOCOL_ERROR` once upgraded;
 /// - is dropped when its request head is longer than 8 KiB;
-/// - is closed on a WebSocket frame or message from the client longer than 1 MiB and 5 bytes, a DATA frame that fills
-///   a stream's whole window;
+/// - is closed on a WebSocket frame or message from the client longer than 256 KiB and 5 bytes;
 /// - is answered by [`Options::http`] when it is not a WebSocket upgrade.
 ///
 /// The relay asks its policy about the session after the upgrade, so a refusal reaches the client as a `Bye` with

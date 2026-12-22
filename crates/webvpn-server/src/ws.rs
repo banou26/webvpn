@@ -52,8 +52,7 @@ use crate::transport::{Ended, SendHalf, Transport};
 /// and the longest gap among 8 downloads at once was 220 ms against 2014 ms. A short lane, counted in frames, in place
 /// of the share gave the same echo time but cost a tunnel its queue, since a tunnel's packets are frames too.
 ///
-/// The control stream is outside the share: it has the priority lane. A tunnel's stream has a larger share,
-/// [`TUNNEL_SHARE`].
+/// The control stream and a tunnel's stream have a larger share, [`CONTROL_SHARE`] and [`TUNNEL_SHARE`].
 const MAX_DATA_PAYLOAD: usize = 16 * 1024;
 /// The share of the bulk lane a tunnel's stream may hold, in bytes: five frames' worth, so that it holds less than
 /// 96 KiB there, what 64 packets of 1500 bytes took while each packet was a frame of its own. A tunnel's packets wait
@@ -62,6 +61,9 @@ const MAX_DATA_PAYLOAD: usize = 16 * 1024;
 /// writes up to a frame's worth of packets at once, so with no share in bytes a tunnel filled the lane's 64 frames
 /// with 16 KiB each, and a client that read slowly had 1 MiB of it waiting.
 const TUNNEL_SHARE: usize = 5 * MAX_DATA_PAYLOAD;
+/// The share of the priority lane, which it has with the OPEN frames, the control stream may hold, in bytes. The lane
+/// counts frames, and the answer to a lookup is up to 64 KiB, so a client that reads nothing had 15 MiB of them there.
+const CONTROL_SHARE: usize = 5 * MAX_DATA_PAYLOAD;
 /// The window every stream but the control stream starts with, in bytes.
 const INITIAL_STREAM_WINDOW: u64 = 1_048_576;
 
@@ -74,11 +76,15 @@ const BULK_LANE_CAP: usize = 64;
 const PRIORITY_QUANTUM: usize = 32;
 /// The bytes of a mux frame ahead of its payload: its kind and its stream.
 const FRAME_HEADER_BYTES: usize = 5;
-/// The largest WebSocket frame and message the listener takes: a DATA frame that carries a whole window toward the
-/// relay. tungstenite sets aside a frame's declared length, zero-filled, as soon as it has read the frame's header,
-/// before the payload arrives and before the session is admitted, so this also bounds what a header makes a connection
-/// hold. A larger frame or message ends the connection.
-pub(crate) const MAX_WS_MESSAGE_BYTES: usize = FRAME_HEADER_BYTES + UPLOAD_WINDOW as usize;
+/// The most bytes of a stream one frame toward the relay carries, which is what `@webvpn/client` put in one up to 0.5.5
+/// (16 KiB since).
+const MAX_UPLOAD_PAYLOAD: usize = 256 * 1024;
+/// The largest WebSocket frame and message the listener takes. tungstenite sets aside a frame's declared length,
+/// zero-filled, as soon as it has read the frame's header, before the payload arrives and before the session is
+/// admitted, so this also bounds what a header makes a connection hold. A larger frame or message ends the connection.
+pub(crate) const MAX_WS_MESSAGE_BYTES: usize = FRAME_HEADER_BYTES + MAX_UPLOAD_PAYLOAD;
+/// What a connection's reads go into, which it holds for as long as it is open. A longer frame makes it grow.
+const READ_BUFFER_BYTES: usize = 16 * 1024;
 /// Every queued inbound chunk is charged at least this many bytes, so the cost of each item stays bounded. The item
 /// caps derive from it so the byte bound refuses first: many tiny frames cannot force a false stream reset.
 const MIN_CHUNK_CHARGE: usize = 512;
@@ -126,6 +132,7 @@ pub(crate) fn websocket_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_WS_MESSAGE_BYTES))
         .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
         .max_write_buffer_size(MAX_UNSENT_BYTES)
+        .read_buffer_size(READ_BUFFER_BYTES)
 }
 
 fn broken_pipe() -> io::Error {
@@ -383,7 +390,7 @@ struct SendFlow {
     sent: u64,
     reset: bool,
     write_waker: Option<Waker>,
-    /// The payload bytes of the stream's DATA frames in the bulk lane, on a stream that has a share of it.
+    /// The payload bytes of the stream's DATA frames in its lane.
     in_lane: usize,
 }
 
@@ -399,7 +406,7 @@ impl SendState {
         Self { flow, reset_here: CancellationToken::new() }
     }
 
-    /// The writer took `bytes` of the stream's payload off the bulk lane.
+    /// The writer took `bytes` of the stream's payload off its lane.
     fn release_share(&self, bytes: usize) {
         let waker = {
             let mut flow = self.flow.lock().unwrap();
@@ -462,8 +469,8 @@ pub(crate) struct MuxSend {
     state: Arc<SendState>,
     terminals: Arc<Terminals>,
     fin_sent: bool,
-    /// The stream's share of the bulk lane in bytes (see [`MAX_DATA_PAYLOAD`]), which the control stream has none of.
-    share: Option<usize>,
+    /// The stream's share of its lane in bytes (see [`MAX_DATA_PAYLOAD`]).
+    share: usize,
 }
 
 impl MuxSend {
@@ -474,7 +481,7 @@ impl MuxSend {
             return Poll::Ready(Err(broken_pipe()));
         }
         // The writer's release of the share wakes it.
-        if self.share.is_some_and(|share| flow.in_lane >= share) {
+        if flow.in_lane >= self.share {
             return Poll::Pending;
         }
         if flow.granted > flow.sent {
@@ -533,9 +540,7 @@ impl AsyncWrite for MuxSend {
         let result = match this.lane.send_item(mux::encode(kind::DATA, this.id, &buf[..n])) {
             Ok(()) => {
                 flow.sent = flow.sent.saturating_add(n as u64);
-                if this.share.is_some() {
-                    flow.in_lane += n;
-                }
+                flow.in_lane += n;
                 Ok(n)
             }
             Err(_) => {
@@ -732,10 +737,10 @@ impl WsTransport {
 
     fn make_send(&self, id: u32, control: bool) -> MuxSend {
         // The control stream is never credited, so its window has no end.
-        let (lane, window) = if control {
-            (self.inner.priority_tx.clone(), u64::MAX)
+        let (lane, window, share) = if control {
+            (self.inner.priority_tx.clone(), u64::MAX, CONTROL_SHARE)
         } else {
-            (self.inner.bulk_tx.clone(), INITIAL_STREAM_WINDOW)
+            (self.inner.bulk_tx.clone(), INITIAL_STREAM_WINDOW, MAX_DATA_PAYLOAD)
         };
         let state = Arc::new(SendState::new(window));
         self.inner.send_states.lock().unwrap().insert(id, state.clone());
@@ -746,7 +751,7 @@ impl WsTransport {
             state,
             terminals: self.inner.terminals.clone(),
             fin_sent: false,
-            share: (!control).then_some(MAX_DATA_PAYLOAD),
+            share,
         }
     }
 
@@ -824,7 +829,7 @@ impl Transport for WsTransport {
     async fn open_ip_bi(&self) -> Result<(Self::Send, Self::Recv)> {
         let id = self.alloc_id()?;
         let (mut send, recv) = self.register_bidi(id, false);
-        send.share = Some(TUNNEL_SHARE);
+        send.share = TUNNEL_SHARE;
         self.open(id, &[stream_type::IP]).await?;
         Ok((send, recv))
     }
@@ -1152,6 +1157,16 @@ async fn reader_task<S>(
     cancel.cancel();
 }
 
+/// Gives a stream back the share of its lane that a DATA frame held, which the writer took off it.
+fn release_share(send_states: &SendStates, frame: &[u8]) {
+    if frame[0] == kind::DATA {
+        let state = send_states.lock().unwrap().get(&frame_stream_id(frame)).cloned();
+        if let Some(state) = state {
+            state.release_share(frame.len() - FRAME_HEADER_BYTES);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn writer_task<S>(
     mut ws_sink: SplitSink<WebSocketStream<S>, Message>,
@@ -1259,6 +1274,7 @@ async fn writer_task<S>(
             Next::Priority(frame) => {
                 let frame_kind = frame[0];
                 let id = frame_stream_id(&frame);
+                release_share(&send_states, &frame);
                 if ws_sink.send(Message::Binary(Bytes::from(frame))).await.is_err() {
                     break;
                 }
@@ -1271,13 +1287,7 @@ async fn writer_task<S>(
             }
             Next::Bulk(frame) => {
                 let id = frame_stream_id(&frame);
-                if frame[0] == kind::DATA {
-                    let state = send_states.lock().unwrap().get(&id).cloned();
-                    if let Some(state) = state {
-                        // The payload, past the frame's 5 bytes of kind and stream.
-                        state.release_share(frame.len() - 5);
-                    }
-                }
+                release_share(&send_states, &frame);
                 if id != CONTROL_STREAM && !opened.contains(&id) {
                     stash = Some(frame);
                 } else {
@@ -1604,9 +1614,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tunnel_s_stream_holds_five_frames_worth_of_the_bulk_lane_and_a_socket_s_stream_one() {
+    async fn a_tunnel_s_and_the_control_stream_hold_five_frames_worth_of_their_lane_and_a_socket_s_stream_one() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
+            let (mut control, _control_recv) = transport.control_stream().await.unwrap();
             let (mut socket, _socket_recv) = transport.open_bi().await.unwrap();
             let (mut tunnel, _tunnel_recv) = transport.open_ip_bi().await.unwrap();
             next_open(&mut client).await;
@@ -1628,6 +1639,13 @@ mod tests {
             let held = tunnel.state.flow.lock().unwrap().in_lane;
             assert!((TUNNEL_SHARE..TUNNEL_SHARE + MAX_DATA_PAYLOAD).contains(&held), "a tunnel holds {held} bytes");
             assert!(transport.inner.bulk_tx.capacity() > 0, "the lane filled before the shares did");
+            assert_eq!(queued(&mut control, &packets), CONTROL_SHARE.div_ceil(packets.len()), "past the control share");
+
+            // each frame the client read gives its part back
+            for _ in 0..CONTROL_SHARE.div_ceil(packets.len()) {
+                while frame_stream_id(&next_binary(&mut client).await) != CONTROL_STREAM {}
+            }
+            tokio::time::timeout(TEST_TIMEOUT, control.write_all(&packets)).await.expect("the share is back").unwrap();
         })
         .await
         .expect("the lane never filled");
@@ -1753,7 +1771,7 @@ mod tests {
                 state: state.clone(),
                 terminals: Arc::default(),
                 fin_sent: false,
-                share: Some(MAX_DATA_PAYLOAD),
+                share: MAX_DATA_PAYLOAD,
             };
 
             let write = tokio::spawn(async move { send.write_all(b"x").await });
@@ -2331,29 +2349,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_message_of_a_whole_window_passes_and_a_frame_or_message_a_byte_longer_ends_the_session() {
+    async fn a_message_at_the_limit_passes_and_a_frame_or_message_a_byte_longer_ends_the_session() {
         tokio::time::timeout(TEST_TIMEOUT, async {
-            let window = UPLOAD_WINDOW as usize;
+            let most = MAX_UPLOAD_PAYLOAD;
             let (transport, mut client) = ws_pair().await;
             let (_send, mut recv) = transport.open_bi().await.unwrap();
             let id = next_open(&mut client).await;
-            let frame = mux::encode(kind::DATA, id, &vec![9; window]);
+            let frame = mux::encode(kind::DATA, id, &vec![9; most]);
             assert_eq!(frame.len(), MAX_WS_MESSAGE_BYTES);
             client.send(Message::Binary(frame.into())).await.unwrap();
-            let mut got = vec![0; window];
+            let mut got = vec![0; most];
             recv.read_exact(&mut got).await.unwrap();
             assert!(got.iter().all(|byte| *byte == 9));
-            read_credit(&mut client, id, window as u64).await;
+            read_credit(&mut client, id, most as u64).await;
 
             // The relay ends the connection at the frame's header, so the rest of the frame may not go out.
-            let _ = client.send(Message::Binary(mux::encode(kind::DATA, id, &vec![9; window + 1]).into())).await;
+            let _ = client.send(Message::Binary(mux::encode(kind::DATA, id, &vec![9; most + 1]).into())).await;
             ended(&transport, &mut client).await;
 
             // The same message in two frames, each under the cap.
             let (transport, mut client) = ws_pair().await;
             let (_send, _recv) = transport.open_bi().await.unwrap();
             let id = next_open(&mut client).await;
-            let mut first = mux::encode(kind::DATA, id, &vec![9; window + 1]);
+            let mut first = mux::encode(kind::DATA, id, &vec![9; most + 1]);
             let rest = first.split_off(first.len() / 2);
             client.send(Message::Frame(Frame::message(first, OpCode::Data(Data::Binary), false))).await.unwrap();
             let _ = client.send(Message::Frame(Frame::message(rest, OpCode::Data(Data::Continue), true))).await;

@@ -440,8 +440,9 @@ For a client without WebTransport, one WebSocket carries the same streams. Every
 - An IP tunnel's stream carries packets both ways, and has no half close: the client's `FIN` ends the tunnel.
 - A receiver ignores a message shorter than five bytes, a kind it does not know, and a frame other than `OPEN` for a
   stream it does not hold: frames cross a stream's end in both directions.
-- A message toward the relay holds at most 1048581 bytes: a stream's window of 1048576 bytes and the five bytes before
-  it. The relay closes the connection on a longer one.
+- A message toward the relay holds at most 262149 bytes: 262144 of a stream and the five bytes before them. The relay
+  closes the connection on a longer one. A client should send 16 KiB of a stream or less in one message, so that its
+  streams take turns.
 
 ## Limits
 
@@ -449,7 +450,7 @@ For a client without WebTransport, one WebSocket carries the same streams. Every
 | --- | --- |
 | A frame's body toward the relay | 4096 bytes |
 | A frame's body toward the client | 131072 bytes |
-| A WebSocket message toward the relay | 1048581 bytes |
+| A WebSocket message toward the relay | 262149 bytes |
 | A DNS query | 512 bytes |
 | A UDP payload | 65536 bytes |
 | An IP packet | the tunnel's `mtu` |
