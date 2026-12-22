@@ -218,8 +218,8 @@ socket id is complete; a client discards such a stream.
   dropped never reaches it. A client resets the connection with `TcpReset`.
 - A peer that resets the connection makes the relay reset its side of the stream with code 1.
 - `TcpClose` ends the socket in order. `TcpReset` ends it with a reset toward the peer and drops what was not sent.
-  Both are answered `Ok`, also for a socket that is already gone, and the relay then ends its side of the stream:
-  over WebTransport with a reset of code 0, over the mux with `FIN`.
+  Both are answered `Ok`, and the relay then ends its side of the stream: over WebTransport with a reset of code 0,
+  over the mux with `FIN`. For a socket that is closed already, or gone, they are answered `Ok` and do nothing.
 
 | `TcpOption` tag | Name | Value |
 | --- | --- | --- |

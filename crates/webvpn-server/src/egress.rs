@@ -1,6 +1,6 @@
-//! Which addresses are on the public internet, from IANA's special-purpose address registries for IPv4 and IPv6, and
-//! one more that answers only inside a cloud.
-//! The default policy lets a session reach only those, so a relay cannot be pointed at the network it runs in.
+//! Which addresses are on the public internet: all but those in IANA's special-purpose address registries for IPv4 and
+//! IPv6, and one that answers only inside a cloud.
+//! The default policy lets a session reach public ones alone, so a relay cannot be pointed at the network it runs in.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
