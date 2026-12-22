@@ -221,15 +221,18 @@ describe('requests', () => {
     expect((await next).id).toBe(3)
   })
 
-  it('close a session that answered nothing since its hello a second after one timed out', async () => {
+  it('close a session that answered nothing since its hello when one times out', async () => {
     vi.useFakeTimers()
     const { relay, session } = await opened()
-    const binding = outcome(session.udpBind(ANY))
+    const order: string[] = []
+    void session.closed.then(({ code }) => order.push(`closed with ${code}`))
+    void session.udpBind(ANY).catch(({ code }: WebVpnError) => order.push(`failed with ${code}`))
     await relay.next()
-    await vi.advanceTimersByTimeAsync(10_000)
-    expect(await binding).toMatchObject({ code: ErrorCode.TIMED_OUT })
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(await session.closed).toMatchObject({ code: CloseCode.PROTOCOL_ERROR })
+    await vi.advanceTimersByTimeAsync(9999)
+    expect(order).toEqual([])
+    await vi.advanceTimersByTimeAsync(1)
+    // in this order, so that whoever asks again at once opens another session
+    expect(order).toEqual([`closed with ${CloseCode.PROTOCOL_ERROR}`, `failed with ${ErrorCode.TIMED_OUT}`])
   })
 
   it('wait 12 seconds for a connect, which the relay bounds at 10', async () => {

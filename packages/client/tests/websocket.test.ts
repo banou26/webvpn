@@ -609,31 +609,37 @@ describe('the WebSocket mux', () => {
     expect(await writer.write(Uint8Array.of(1)).catch((error: unknown) => error)).toBeInstanceOf(Error)
   })
 
-  it('closes a session a second after a request got no answer, unless something shows that the network is there', async () => {
+  it('closes a session that read nothing since a request that got no answer, as when the network is gone', async () => {
     vi.useFakeTimers()
-    const sockets = Array.from({ length: 6 }, () => new FakeSocket())
-    const [left, , heard, late, sending, sent] = sockets
-    for (const [at, socket] of sockets.entries()) {
+    const sockets = Array.from({ length: 3 }, () => new FakeSocket())
+    for (const socket of sockets) {
       const tcp = await tcpOver(socket, 0)
-      socket.drains = false
-      // in all but these, the request waits behind what the page sent before
-      if (![0, 2, 3].includes(at)) socket.bufferedAmount = 2 * 1024 * 1024
       void tcp.setOption({ type: 'noDelay', value: true }).catch(noop)
     }
+    // not an answer, but the network is there
     await vi.advanceTimersByTimeAsync(5000)
-    // the request alone, which the connection takes without a network too
-    left!.bufferedAmount = 0
-    // not an answer, but the relay's
-    heard!.receive(MuxKind.DATA, 7, Uint8Array.of(1))
-    sending!.bufferedAmount = 1024 * 1024
-    sent!.bufferedAmount = 0
-    await vi.advanceTimersByTimeAsync(5500)
-    // read only now, as by a page that stood still until its timers ran
-    late!.receive(MuxKind.DATA, 7, Uint8Array.of(1))
-    expect(sockets.every(({ closedWith }) => closedWith === undefined)).toBe(true)
-    await vi.advanceTimersByTimeAsync(500)
-    const stuck = [4001, 'the relay answers nothing']
-    expect(sockets.map(({ closedWith }) => closedWith)).toEqual([stuck, stuck, ...Array(4)])
+    sockets[1]!.receive(MuxKind.DATA, 7, Uint8Array.of(1))
+    await vi.advanceTimersByTimeAsync(4999)
+    sockets[2]!.receive(MuxKind.DATA, 7, Uint8Array.of(1))
+    expect(sockets[0]!.closedWith).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(1)
+    const closed = sockets.map(({ closedWith }) => closedWith)
+    expect(closed).toEqual([[4001, 'the relay answers nothing'], undefined, undefined])
+  })
+
+  it('lets a page that stood still for a minute read the answer that came meanwhile', async () => {
+    vi.useFakeTimers()
+    const socket = new FakeSocket()
+    const tcp = await tcpOver(socket, 0)
+    const asked = tcp.setOption({ type: 'noDelay', value: true })
+    await vi.advanceTimersByTimeAsync(2000)
+    // each timer that is due runs once, ahead of the messages
+    const { clock } = Date as unknown as { clock: { jump: (ms: number) => void } }
+    clock.jump(60_000)
+    const { id } = requests(socket).at(-1) as { id: number }
+    socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket({ type: 'ok', id }))
+    await asked
+    expect(socket.closedWith).toBeUndefined()
   })
 
   it('finishes and resets streams both ways', async () => {

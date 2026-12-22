@@ -83,13 +83,9 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
   let incomingUni!: ReadableStreamDefaultController<ReadableStream<Uint8Array>>
   let control!: ReadableStreamDefaultController<Uint8Array>
 
-  let given = 0
   // straight to the socket, ahead of whatever bulk data waits below
   const send = (kind: number, stream: number, payload?: Uint8Array) => {
-    if (socket.readyState !== OPEN) return
-    const frame = encodeMuxFrame(kind, stream, payload)
-    given += frame.byteLength
-    socket.send(frame)
+    if (socket.readyState === OPEN) socket.send(encodeMuxFrame(kind, stream, payload))
   }
 
   const ready: MuxStream[] = []
@@ -315,12 +311,7 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
       if (socket.bufferedAmount <= DATAGRAM_SHED_BYTES) send(MuxKind.DATAGRAM, 0, packet)
     },
     buffered: () => socket.bufferedAmount,
-    watch: () => {
-      const [read, behind, left] = [messages, socket.bufferedAmount, given - socket.bufferedAmount]
-      // What leaves at once only went to the send buffer of the connection, which takes it without a network too. That
-      // buffer is full while something waits here, so what leaves then does show that the network is there.
-      return () => messages === read && (!behind || given - socket.bufferedAmount === left)
-    },
+    heard: () => messages,
     closed,
     close,
   }
