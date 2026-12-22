@@ -153,6 +153,17 @@ describe('a socket whose bind failed', () => {
     expect(await outcome((sent) => socket.send('hello', 7000, '192.0.2.9', sent))).toBe(5)
     expect(relay.sockets[0]!.sent).toEqual([{ to: '192.0.2.9:7000', data: 'hello' }])
   })
+
+  it('connects again, and calls back for that connect alone', async () => {
+    const { relay, socket, log } = await failed()
+    relay.bindError = relayError(ErrorCode.ADDRESS_IN_USE)
+    socket.connect(7000, '192.0.2.9', () => log.push('the callback of the connect that failed'))
+    await wait(10)
+    relay.bindError = undefined
+    socket.connect(7000, '192.0.2.9', () => log.push('connected'))
+    await wait(10)
+    expect(log).toEqual(['error EADDRINUSE', 'error EADDRINUSE', 'listening', 'connected'])
+  })
 })
 
 describe('send', () => {

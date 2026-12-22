@@ -223,7 +223,11 @@ class Socket extends EventEmitter {
     const generation = ++this._generation
     this._connecting = true
     bound.then(async (ready) => {
-      if (!ready || this._closed) return void (this._connecting = false)
+      if (!ready || this._closed) {
+        this._connecting = false
+        if (callback) this.removeListener('connect', callback)
+        return
+      }
       const ip = await this._resolve(ready.provider, host)
       await ready.socket.connect({ ip, port }).catch((error: unknown) => {
         throw nodeError(error, 'connect', formatIp(ip), port)
