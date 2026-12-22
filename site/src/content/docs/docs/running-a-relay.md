@@ -82,7 +82,7 @@ Every setting is optional. A boolean is `true` or `false`, and a list is comma s
 | `WEBVPN_WEBSOCKET_PORT` | `8443` | The TCP port of the WebSocket and of `/load`. |
 | `WEBVPN_HTTP_ADDRESS` | `127.0.0.1` | The address of the plain HTTP listener. |
 | `WEBVPN_HTTP_PORT` | `8080` | The port of the plain HTTP listener. |
-| `WEBVPN_OWN_ADDRESSES` | the public IPv4 address the host sends from, or none with `WEBVPN_ALLOW_PRIVATE_TARGETS` | A list of the relay's own public addresses. See [own addresses](#own-addresses). |
+| `WEBVPN_OWN_ADDRESSES` | the public IPv4 address the host sends from, and `WEBVPN_ADDRESS` when that is public, or none with `WEBVPN_ALLOW_PRIVATE_TARGETS` | A list of the relay's own public addresses. See [own addresses](#own-addresses). |
 | `WEBVPN_WATCH_OWN_IPV6` | `true`, or `false` with `WEBVPN_ALLOW_PRIVATE_TARGETS` | Reads the relay's own global IPv6 addresses from the system at start and every second after, and treats each as an own address. Linux and macOS only. |
 
 ### Certificate
@@ -168,7 +168,7 @@ The relay decides about its own addresses itself, before the rules above. A conn
 
 A known limit, under any rules: a UDP socket that a client connected through an own address to another client's socket does not hear that socket's answers in two cases, when it is bound to one of the host's addresses and the other socket on every address, and when it is bound on every address and the other socket to one of the host's addresses while the own address is one the host holds. Without a connect, or with both bound alike, the answers arrive.
 
-The relay finds the public IPv4 address its host sends from, once, as it starts, and with `WEBVPN_WATCH_OWN_IPV6` every global IPv6 one, at start and every second after. So start it once the network is up, and again when the IPv4 address changes. It can't find an address its host does not hold itself, as in a container or behind a NAT, nor a second IPv4 one: set `WEBVPN_OWN_ADDRESSES` to every public address that leads to the host, in a container the IPv6 ones too. When you set it, even to nothing, the relay does not look for an IPv4 address itself. An address left out is a public address like any other, and a client that connects to it reaches whatever answers there, from inside the host's network. The log says so when the relay knows of no IPv4 one.
+The relay finds the public IPv4 address its host sends from, once, as it starts, and with `WEBVPN_WATCH_OWN_IPV6` every global IPv6 one, at start and every second after. `WEBVPN_ADDRESS` is one of its own too when that is public. So start it once the network is up, and again when the IPv4 address changes. It can't find an address its host does not hold itself, as in a container or behind a NAT, nor a second IPv4 one: set `WEBVPN_OWN_ADDRESSES` to every public address that leads to the host, in a container the IPv6 ones too. When you set it, even to nothing, no other IPv4 address is an own one. An address left out is a public address like any other, and a client that connects to it reaches whatever answers there, from inside the host's network. The log says so when the relay knows of no public IPv4 one.
 
 Up to version 0.6.8, the relay knew no address of its own unless it was told. So since 0.6.9 its clients reach no program of its host at the host's public addresses, such as a web server beside it. To let them, at every port of the host, set `WEBVPN_OWN_ADDRESSES` to nothing and `WEBVPN_WATCH_OWN_IPV6` to `false`.
 

@@ -90,14 +90,11 @@ impl Daemon {
         if settings.watch_own_ipv6 {
             relay.watch_own_ipv6().context("WEBVPN_WATCH_OWN_IPV6: the system's IPv6 addresses could not be read")?;
         }
-        if public_only {
-            match relay.own_addresses().iter().any(IpAddr::is_ipv4) {
-                true => info!("a client that connects to the host's public IPv4 address reaches none of its programs"),
-                false => warn!(
-                    "no public IPv4 address of the host is known: if it has one, name it in WEBVPN_OWN_ADDRESSES, or a \
-                     client that connects to it does so from inside the host's network"
-                ),
-            }
+        if public_only && !relay.own_addresses().iter().any(|&ip| ip.is_ipv4() && egress::is_public(ip)) {
+            warn!(
+                "no public IPv4 address of the host is known: if it has one, name it in WEBVPN_OWN_ADDRESSES, or a \
+                 client that connects to it does so from inside the host's network"
+            );
         }
 
         let mut carriers = JoinSet::new();

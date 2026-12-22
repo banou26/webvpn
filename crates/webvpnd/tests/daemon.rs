@@ -490,6 +490,23 @@ async fn a_renewed_certificate_is_served_to_the_next_connection_after_the_reread
     before.connect_and_echo(1, echo().await).await;
 }
 
+#[tokio::test]
+async fn a_self_signed_certificate_is_renewed_by_the_clock_and_not_by_timers() {
+    let mut settings = settings();
+    settings.renew = Duration::from_secs(3600);
+    let daemon = within(Daemon::start(settings)).await.unwrap();
+    let port = daemon.ports().http;
+    let first = http(port, "/cert-hash").await.1;
+    // the timers go three hours ahead of the clock, as they fall behind it while a computer sleeps
+    tokio::time::pause();
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    assert_eq!(http(port, "/cert-hash").await.1, first);
+}
+
 // A browser takes a certificate by its hash for 14 days, however long the relay runs.
 #[tokio::test]
 async fn a_new_self_signed_certificate_and_its_hash_follow_the_first() {
@@ -540,9 +557,9 @@ async fn the_program_refuses_a_value_that_does_not_parse_by_its_name() {
 
 #[tokio::test]
 async fn the_program_answers_health_and_exits_0_on_sigterm() {
-    // an IPv6 address alone leaves it open where the host's IPv4 one leads
+    // an IPv6 address or a private one alone leaves it open where the host's public IPv4 one leads
     let warned = "no public IPv4 address of the host is known";
-    for (own, warns) in [("2001:db8::7", true), ("2001:db8::7,203.0.113.7", false)] {
+    for (own, warns) in [("2001:db8::7,10.0.0.7", true), ("8.8.8.8", false)] {
         let said = started_and_stopped(own).await;
         assert!(said.contains("no credential is set: the relay is open to every client"), "{said}");
         assert_eq!(said.contains(warned), warns, "{said}");
