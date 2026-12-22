@@ -299,6 +299,8 @@ where
     let to_client = download;
     let mut down = Box::pin(async move {
         let mut buf = vec![0; 64 * 1024];
+        // what the peer sent in the running second: an answer is less than the buffer takes, and a download more
+        let (mut second, mut sent) = (Instant::now(), 0);
         // set once the upload is held: how long a write may wait for the client before the stream is reset
         let mut stall: Option<Duration> = None;
         let peer_reset = loop {
@@ -310,12 +312,17 @@ where
                         metrics.add(Counter::InboundBytes, n as u64);
                     }
                     session.policy.relayed(Direction::Down, n).await;
+                    if second.elapsed() >= Duration::from_secs(1) {
+                        (second, sent) = (Instant::now(), 0);
+                    }
+                    sent += n;
                     let mut written = 0;
                     while written < n {
+                        let ahead = (sent < buf.len()).then_some(n - written);
                         // biased, so a write the client takes always comes ahead of the wait
                         let write = tokio::select! {
                             biased;
-                            write = to_client.write(&buf[written..n]) => write,
+                            write = session.transport.write(ahead, to_client.write(&buf[written..n])) => write,
                             _ = &mut upload_held, if stall.is_none() => {
                                 stall = Some(held_wait());
                                 continue;

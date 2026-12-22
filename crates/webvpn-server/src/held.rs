@@ -599,6 +599,9 @@ pub(crate) async fn watch<T: Transport, S: Session>(session: Arc<SessionHandle<T
         uploads.looks.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let ticked = now >= next;
+        if ticked {
+            transport.follow_path();
+        }
         let streams = if ticked { uploads.backlogged() } else { Vec::new() };
         let mut live = streams.iter().filter(|mark| !mark.shed.is_cancelled());
         let (mut periods, live_count) = (0, live.clone().count());
@@ -727,9 +730,9 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     /// A carrier with QUIC's windows and no stream, as the watch sees a WebTransport session, the window it was last
-    /// set to, and for one that reports it, what its connection received, as the test says with
-    /// [`received`](Windowed::received).
-    struct Windowed(AtomicU64, Option<Mutex<UploadReceived>>);
+    /// set to, for one that reports it, what its connection received, as the test says with
+    /// [`received`](Windowed::received), and how often it was told to follow its path.
+    struct Windowed(AtomicU64, Option<Mutex<UploadReceived>>, AtomicUsize);
 
     impl Windowed {
         /// Reports `bytes` more of stream data received, in datagrams that carry 1400 bytes of it each.
@@ -791,16 +794,20 @@ mod tests {
         fn upload_received(&self) -> Option<UploadReceived> {
             self.1.as_ref().map(|received| *received.lock().unwrap())
         }
+
+        fn follow_path(&self) {
+            self.2.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// A session over [`Windowed`] that holds one socket, and no UDP packet queued.
     fn session_with_a_socket(config: Config) -> Arc<SessionHandle<Windowed, BasicSession>> {
-        with_a_socket(Windowed(AtomicU64::new(MIB), None), config)
+        with_a_socket(Windowed(AtomicU64::new(MIB), None, AtomicUsize::new(0)), config)
     }
 
     /// A session over a [`Windowed`] that reports what its connection received, that holds one socket.
     fn reporting_session(config: Config) -> Arc<SessionHandle<Windowed, BasicSession>> {
-        with_a_socket(Windowed(AtomicU64::new(MIB), Some(Mutex::default())), config)
+        with_a_socket(Windowed(AtomicU64::new(MIB), Some(Mutex::default()), AtomicUsize::new(0)), config)
     }
 
     fn with_a_socket(transport: Windowed, config: Config) -> Arc<SessionHandle<Windowed, BasicSession>> {
@@ -902,6 +909,14 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_with_a_socket_follows_its_path_once_a_period() {
+        let session = session_with_a_socket(Config::default());
+        let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
+        tokio::time::sleep(10 * PERIOD + PERIOD / 2).await;
+        assert_eq!(session.transport.2.load(Ordering::Relaxed), 10);
     }
 
     // Once the readers read what a backlog held, the window has followed it down as it drained, and the relay's reads
@@ -1060,7 +1075,8 @@ mod tests {
     // client sends on the control stream. A socket wakes its watch, which looks each period from then on.
     #[tokio::test(start_paused = true)]
     async fn a_session_with_windows_and_no_socket_takes_no_look_until_it_takes_a_socket() {
-        let (session, _replies) = handle(Windowed(AtomicU64::new(MIB), None), local(), Config::default());
+        let carrier = Windowed(AtomicU64::new(MIB), None, AtomicUsize::new(0));
+        let (session, _replies) = handle(carrier, local(), Config::default());
         let looks = || session.uploads.looks.load(Ordering::Relaxed);
         let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
         let mut control = session.uploads.count(&[1; 64 * 1024][..]);

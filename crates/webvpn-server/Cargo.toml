@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 [features]
 default = ["webtransport", "websocket"]
 # The WebTransport carrier.
-webtransport = ["dep:wtransport"]
+webtransport = ["dep:quinn", "dep:wtransport"]
 # The WebSocket carrier, for clients without WebTransport.
 websocket = ["dep:futures", "dep:tokio-rustls", "dep:tokio-tungstenite"]
 # Closes a WebTransport session with a CLOSE_WEBTRANSPORT_SESSION capsule, the only close whose code a browser
@@ -32,6 +32,8 @@ anyhow = "1"
 bytes = "1"
 futures = { version = "0.3", optional = true }
 libc = "0.2.191"
+# named for its version alone: wtransport takes it from 0.11.6, and `Connection::set_send_window` came with 0.11.9
+quinn = { version = "0.11.9", default-features = false, optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 socket2 = "0.5.7"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

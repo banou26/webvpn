@@ -7,10 +7,10 @@
 //! The types these take come from [`wtransport`], at the version this crate pins, which is re-exported here so a
 //! program needs no dependency of its own on it.
 
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use tokio::sync::oneshot;
@@ -55,7 +55,7 @@ pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identit
         .congestion_controller_factory(Arc::new(BbrConfig::default()))
         .stream_receive_window(quinn::VarInt::from_u32(STREAM_WINDOW))
         .receive_window(quinn::VarInt::from_u32(SMALL_WINDOW))
-        .send_window(u64::from(CONNECTION_WINDOW))
+        .send_window(SEND_WINDOW)
         .max_concurrent_bidi_streams(quinn::VarInt::from_u32(CLIENT_STREAMS))
         .max_concurrent_uni_streams(quinn::VarInt::from_u32(CLIENT_STREAMS))
         .datagram_send_buffer_size(8 * 1024 * 1024)
@@ -77,11 +77,30 @@ pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identit
 const STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 
 /// The most a client may send across its connection before the relay read it, so the most the relay holds of one
-/// session's upload, and the most it buffers of a download its client has not acknowledged. A socket whose destination
-/// stopped reading keeps a stream window of it, and quinn grants more only once an eighth of the window is free again,
-/// so the session's other uploads keep their speed with 14 such sockets and stop with 15, as they did with windows of
-/// 16 and 256 MiB (Chromium 156, measured 2026-12-06).
+/// session's upload. A socket whose destination stopped reading keeps a stream window of it, and quinn grants more only
+/// once an eighth of the window is free again, so the session's other uploads keep their speed with 14 such sockets and
+/// stop with 15, as they did with windows of 16 and 256 MiB (Chromium 156, measured 2026-12-06).
 const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
+
+/// What the relay holds of a session's downloads, at first and at the least, until its client acknowledged that and all
+/// before it on the stream.
+/// [`follow_path`](Transport::follow_path) raises it to three times what the path carries at once, up to
+/// [`MOST_SEND_WINDOW`]. quinn takes what it holds off the client's connection window before it sends it, and Chromium
+/// gives that credit back only once half of its 15 MiB was read. So with more than that half held, there comes a time
+/// after each update when no stream has credit, the control stream included, for as long as the link takes to send the
+/// rest. Most of what is held is also in flight at once, and what the link's queue has no room for is lost: beside 4
+/// downloads at 100 Mbit/s and 100 ms, a small exchange took 0.9 to 1.4 s with 64 MiB and 0.2 s so, and the link
+/// dropped half as much (Chrome 158, measured 2026-12-22).
+const SEND_WINDOW: u64 = 4 * 1024 * 1024;
+
+/// The most the window is, whatever the path carries: 1 Gbit/s at a round trip of 100 ms.
+const MOST_SEND_WINDOW: u64 = 12 * 1024 * 1024;
+
+/// What the relay holds past the send window of what must not wait behind downloads ([`Transport::write`]). They keep
+/// that window full on a slow path and take most of the room quinn gives back, which one lost packet keeps from a
+/// download until it was sent again: without this room, a small exchange beside 4 downloads at 20 Mbit/s and 100 ms
+/// took 0.8 to 1.2 s, and 0.2 to 0.4 s so (Chrome 158, measured 2026-12-22).
+const AHEAD_WINDOW: u64 = 1024 * 1024;
 
 /// How much a client may send across its connection before the relay read it, until its session is admitted: what the
 /// endpoint grants at the handshake. Setup takes a few frames of at most 4 KiB each. quinn never takes back credit it
@@ -148,6 +167,48 @@ pub struct WtTransport {
     headers: TaskTracker,
     /// A token for each of those tasks whose opener went away.
     orphans: TaskTracker,
+    /// The last look of [`follow_path`](Transport::follow_path).
+    look: Arc<Mutex<Look>>,
+}
+
+/// What [`follow_path`](Transport::follow_path) saw of a session's path, and the send window it set.
+struct Look {
+    at: Instant,
+    /// The bytes the path had carried: those the connection sent, without those it found lost.
+    carried: u64,
+    /// The shortest round trip, without the queue that downloads make.
+    rtt: Duration,
+    send_window: u64,
+    /// That window, or the one before where it was wider, which quinn may still hold.
+    held: u64,
+    /// What the session's sockets may still send past the send window, half of [`AHEAD_WINDOW`] at the most, and a
+    /// quarter of what the path carries since. So what goes ahead leaves the other half to the relay's own words, and
+    /// what waits for room in the window gets it, however many sockets send.
+    ahead: u64,
+}
+
+impl Look {
+    /// The look after this one, at a path that has carried `carried` bytes and has the round trip `rtt`. Its window is
+    /// three times what the path carried at once since this one, room for a lost packet to be sent again, past which
+    /// quinn gives none back: with twice, downloads over 300 Mbit/s and 100 ms that lost 1 packet in 200 were 8 to 15%
+    /// slower. quinn's congestion window does not say what the path carries: its BBR came to 130 MiB where that was 1.2
+    /// MiB at once (Chrome 158, measured 2026-12-22). The window falls by at most half of what was carried, since quinn
+    /// takes nothing more of a download while it holds more than the window.
+    fn next(&self, at: Instant, carried: u64, rtt: Duration) -> Self {
+        // less than before when losses are found later than the look that counted their bytes
+        let (since, rtt) = (carried.saturating_sub(self.carried), rtt.min(self.rtt));
+        let elapsed = (at - self.at).as_secs_f64();
+        let wanted = match elapsed < 1.0 {
+            // a look right behind another would take a burst for the path's rate
+            true => (3.0 * since as f64 / elapsed.max(0.1) * rtt.as_secs_f64()) as u64,
+            // after a rest, the time since the last look says nothing of that rate
+            false => self.send_window,
+        };
+        let send_window =
+            wanted.clamp(SEND_WINDOW, MOST_SEND_WINDOW).max(self.send_window.saturating_sub(since / 2));
+        let ahead = (self.ahead + since / 4).min(AHEAD_WINDOW / 2);
+        Self { at, carried, rtt, send_window, held: send_window.max(self.send_window), ahead }
+    }
 }
 
 /// How many streams of one session whose opener went away may wait on their WebTransport header before the session's
@@ -160,7 +221,12 @@ const HEADERS_WAITING: usize = 100;
 impl WtTransport {
     /// The session of a connection `SessionRequest::accept` returned.
     pub fn new(connection: Connection) -> Self {
-        Self { connection, headers: TaskTracker::new(), orphans: TaskTracker::new() }
+        let (headers, orphans) = (TaskTracker::new(), TaskTracker::new());
+        // an endpoint may have been made with another window
+        connection.quic_connection().set_send_window(SEND_WINDOW);
+        let (at, rtt) = (Instant::now(), connection.rtt());
+        let look = Look { at, carried: 0, rtt, send_window: SEND_WINDOW, held: SEND_WINDOW, ahead: AHEAD_WINDOW / 2 };
+        Self { connection, headers, orphans, look: Arc::new(Mutex::new(look)) }
     }
 
     /// The stream `opening` once its WebTransport header is written, in a task of its own that outlives a caller who
@@ -177,9 +243,10 @@ impl WtTransport {
         send: fn(&mut S) -> &mut SendStream,
     ) -> Result<S> {
         let (mut opened, taken) = oneshot::channel();
-        let orphans = self.orphans.clone();
+        let (orphans, look) = (self.orphans.clone(), self.look.clone());
+        let quic = self.connection.quic_connection().clone();
         self.headers.spawn(async move {
-            let mut opening = std::pin::pin!(opening);
+            let mut opening = std::pin::pin!(with_room(&quic, &look, Some(0), opening));
             let stream = tokio::select! {
                 stream = &mut opening => stream,
                 () = opened.closed() => {
@@ -191,6 +258,35 @@ impl WtTransport {
         });
         Ok(taken.await??.take())
     }
+}
+
+/// Runs `write`, and where one with `ahead` finds no room, with the send window [`AHEAD_WINDOW`] larger for that
+/// moment, while the session's sockets have those bytes left.
+async fn with_room<F: Future>(
+    quic: &quinn::Connection,
+    look: &Mutex<Look>,
+    ahead: Option<usize>,
+    write: F,
+) -> F::Output {
+    let mut write = std::pin::pin!(write);
+    poll_fn(|cx| {
+        // held by every write, so that a download's on another thread never meets the larger window, and until that
+        // window is back, since a look may set another; so no `write` may itself run another
+        let mut look = look.lock().unwrap();
+        let polled = write.as_mut().poll(cx);
+        let bytes = match ahead {
+            Some(bytes) if polled.is_pending() && bytes as u64 <= look.ahead => bytes as u64,
+            _ => return polled,
+        };
+        quic.set_send_window(look.held + AHEAD_WINDOW);
+        let polled = write.as_mut().poll(cx);
+        quic.set_send_window(look.send_window);
+        if polled.is_ready() {
+            look.ahead -= bytes;
+        }
+        polled
+    })
+    .await
 }
 
 /// A stream on its way from the task that wrote its header to its opener. Dropped before the opener took it, as when
@@ -323,6 +419,24 @@ impl Transport for WtTransport {
         self.connection.quic_connection().set_receive_window(bytes);
     }
 
+    fn write<F: Future + Send>(&self, ahead: Option<usize>, write: F) -> impl Future<Output = F::Output> + Send {
+        with_room(self.connection.quic_connection(), &self.look, ahead, write)
+    }
+
+    /// Sets the QUIC connection's send window to three times what the path carried at once since the last call, from 4
+    /// to 12 MiB.
+    fn follow_path(&self) {
+        let quic = self.connection.quic_connection();
+        let (stats, mut look) = (quic.stats(), self.look.lock().unwrap());
+        let carried = stats.udp_tx.bytes.saturating_sub(stats.path.lost_bytes);
+        let next = look.next(Instant::now(), carried, quic.rtt());
+        // each setting wakes the connection's driver, and most sessions stay at the least
+        if next.send_window != look.send_window {
+            quic.set_send_window(next.send_window);
+        }
+        *look = next;
+    }
+
     /// quinn's statistics of the connection: the UDP datagrams routed to it and their bytes, counted before decryption
     /// (quinn-proto 0.11.19, connection/mod.rs:1138-1139), and the STREAM frames it decoded, as a count of frames
     /// (connection/stats.rs:57). quinn counts no stream bytes it received that it would give.
@@ -432,6 +546,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::OnceLock;
+    use std::task::{Context, Poll, Waker};
 
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1115,6 +1230,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_send_window_follows_what_the_path_carried_and_falls_by_half_of_it_at_the_most() {
+        // looks `ms` apart between which `carried` bytes got through, on a path with a round trip of `rtt` ms
+        let look = |send_window, carried: i64, ms, rtt| {
+            let (at, rtt) = (std::time::Instant::now(), Duration::from_millis(rtt));
+            let look = Look { at, carried: 1000, rtt, send_window, held: 0, ahead: 0 };
+            look.next(at + Duration::from_millis(ms), 1000u64.saturating_add_signed(carried), rtt)
+        };
+        let after = |send_window, carried, ms, rtt| look(send_window, carried, ms, rtt).send_window;
+        let (at_20, at_200, at_500) = (750_000, 7_500_000, 18_750_000);
+        assert_eq!(after(SEND_WINDOW, at_20, 300, 100), SEND_WINDOW);
+        assert_eq!(after(SEND_WINDOW, at_200, 300, 100), 7_500_000, "200 Mbit/s carry 2.5 MB at once");
+        assert_eq!(after(SEND_WINDOW, at_500, 300, 200), MOST_SEND_WINDOW);
+        assert_eq!(after(MOST_SEND_WINDOW, at_20, 300, 100), MOST_SEND_WINDOW - 375_000);
+        assert_eq!(after(SEND_WINDOW + 1000, at_20, 300, 100), SEND_WINDOW);
+        assert_eq!(after(MOST_SEND_WINDOW, 0, 300, 100), MOST_SEND_WINDOW, "an idle session keeps its window");
+        assert_eq!(after(MOST_SEND_WINDOW, at_200, 5000, 100), MOST_SEND_WINDOW, "a rest says nothing of the path");
+        assert_eq!(after(MOST_SEND_WINDOW, -500, 300, 100), MOST_SEND_WINDOW, "bytes found lost later");
+        assert_eq!(after(SEND_WINDOW, 64 * 1024, 0, 200), SEND_WINDOW, "a burst is not the path's rate");
+
+        assert_eq!(look(SEND_WINDOW, at_20, 300, 100).ahead, at_20 as u64 / 4);
+        assert_eq!(look(SEND_WINDOW, at_200, 300, 100).ahead, AHEAD_WINDOW / 2);
+
+        let now = look(SEND_WINDOW, at_200, 300, 30);
+        let queued = now.next(now.at, now.carried, Duration::from_millis(300));
+        assert_eq!(queued.rtt, now.rtt, "the queue that downloads make counts as the path");
+    }
+
     #[tokio::test]
     async fn the_tuned_config_keeps_its_numbers_and_its_congestion_controller() {
         let (identity, hash) = identity();
@@ -1126,7 +1269,7 @@ mod tests {
             "max_idle_timeout: Some(30000),",
             "stream_receive_window: 4194304,",
             " receive_window: 1048576,",
-            "send_window: 67108864,",
+            "send_window: 4194304,",
             "initial_mtu: 1200,",
             "upper_bound: 1452,",
             "keep_alive_interval: Some(5s),",
@@ -1335,9 +1478,17 @@ mod tests {
 
     /// A transport on a raw client with the QUIC settings `client`, and the client.
     async fn connected(client: quinn::TransportConfig) -> (WtTransport, Raw) {
+        let bind = ServerConfig::builder().with_bind_address(loopback());
+        connected_to(|identity| server_config(bind, identity), client).await
+    }
+
+    /// The same on an endpoint with the config `server` makes.
+    async fn connected_to(
+        server: impl FnOnce(Identity) -> ServerConfig,
+        client: quinn::TransportConfig,
+    ) -> (WtTransport, Raw) {
         let (identity, hash) = identity();
-        let endpoint = Endpoint::server(server_config(ServerConfig::builder().with_bind_address(loopback()), identity));
-        let endpoint = endpoint.unwrap();
+        let endpoint = Endpoint::server(server(identity)).unwrap();
         let (accepted, raw) = tokio::join!(
             within(async { endpoint.accept().await.await?.accept().await }),
             raw(endpoint.local_addr().unwrap(), &hash, client),
@@ -1367,6 +1518,53 @@ mod tests {
         let (_, download) = within(raw.connection.accept_bi()).await.unwrap();
         fill(&mut send).await;
         (transport, raw, (send, recv), download)
+    }
+
+    // quinn does not say its send window. What a stream takes shows it, while nothing is sent or acknowledged: the
+    // connection's tasks run on this test's one thread, which a poll does not leave.
+    #[tokio::test]
+    async fn a_stream_takes_what_the_window_set_for_the_path_leaves_and_more_only_ahead() {
+        let mut client = quinn::TransportConfig::default();
+        client.stream_receive_window(quinn::VarInt::from_u32(256 << 20));
+        client.receive_window(quinn::VarInt::from_u32(256 << 20));
+        // an endpoint of quinn's own settings, with a send window of 10 MB
+        let server = |identity| ServerConfig::builder().with_bind_address(loopback()).with_identity(identity).build();
+        let (transport, raw) = connected_to(server, client).await;
+        let (mut send, _recv) = within(transport.open_bi()).await.unwrap();
+        let _client = raw.accept().await;
+        let mut cx = Context::from_waker(Waker::noop());
+        // as a download, ahead for a socket or ahead for the relay itself
+        let mut takes = |ahead: Option<usize>| {
+            let mut taken = 0;
+            loop {
+                let write = transport.write(ahead, AsyncWriteExt::write(&mut send, &[0; 16 * 1024]));
+                let Poll::Ready(n) = std::pin::pin!(write).poll(&mut cx) else { return taken };
+                taken += n.unwrap() as u64;
+            }
+        };
+        let near = |taken: u64, wanted: u64| taken.abs_diff(wanted) <= 64 * 1024;
+        let first = takes(None);
+        assert!(near(first, SEND_WINDOW), "a stream took {first} bytes at first");
+        // as after a path that carried much, which then carried little
+        {
+            let mut look = transport.look.lock().unwrap();
+            (look.send_window, look.carried) = (MOST_SEND_WINDOW, 0);
+        }
+        transport.follow_path();
+        let more = takes(None);
+        assert!(near(more, MOST_SEND_WINDOW - SEND_WINDOW), "a stream took {more} bytes more");
+        // as after a look that lowered the window, while quinn still holds what the wider one let in
+        transport.look.lock().unwrap().send_window = SEND_WINDOW;
+        let sockets = takes(Some(16 * 1024));
+        assert!(near(sockets, AHEAD_WINDOW / 2), "sockets took {sockets} bytes ahead");
+        let own = takes(Some(0));
+        assert!(near(own, AHEAD_WINDOW / 2), "the relay itself took {own} bytes ahead of its sockets'");
+        assert_eq!(takes(None), 0, "a write that does not go ahead got room past the window");
+        // no two at once, so that one on another thread gets none either while the window is larger
+        for ahead in [None, Some(0)] {
+            let alone = transport.write(ahead, async { transport.look.try_lock().is_err() });
+            assert!(within(alone).await, "another write of the session may run beside one with {ahead:?}");
+        }
     }
 
     // The relay bounds what a client sent with quinn's statistics of the connection, for a client that keeps to QUIC:
@@ -1615,6 +1813,123 @@ mod tests {
             panic!("the connect was not answered with its socket");
         };
         socket_stream(&connection, socket).await;
+    }
+
+    // A client grants its whole window and then acknowledges nothing, as one whose network went away: what the relay
+    // took off the destination and the client did not get is what the relay holds.
+    #[tokio::test]
+    async fn a_download_nobody_acknowledges_holds_no_more_of_the_relay_than_its_most() {
+        let source = sends_connections().await;
+        let served = served(local(), Config::default());
+        let (through, cut) = path(served.address, Duration::from_millis(20)).await;
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(quinn::VarInt::from_u32(256 << 20));
+        transport.receive_window(quinn::VarInt::from_u32(256 << 20));
+        let (connection, mut control) = open_at(&served, through, transport).await;
+        let socket = tcp_connect(&mut control, 1, source).await;
+        let (_send, mut recv) = socket_stream(&connection, socket).await;
+        let got = Arc::new(AtomicUsize::new(0));
+        let count = got.clone();
+        let _reading = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = vec![0; 64 * 1024];
+            while let Ok(Some(n)) = recv.read(&mut buf).await {
+                count.fetch_add(n, Ordering::Relaxed);
+            }
+        }));
+        // long enough for the relay to look at the path a few times
+        tokio::time::sleep(5 * PERIOD).await;
+        cut.store(true, Ordering::Relaxed);
+
+        let taken = || served.relay.metrics().get(Counter::BytesDown);
+        let mut before = 0;
+        within(async {
+            while before != taken() {
+                before = taken();
+                tokio::time::sleep(PERIOD).await;
+            }
+        })
+        .await;
+        let held = before - got.load(Ordering::Relaxed) as u64;
+        // and what it wrote ahead while its reads were small, and the read it holds while it waits for room
+        let most = MOST_SEND_WINDOW + AHEAD_WINDOW + 64 * 1024;
+        assert!(before >= SEND_WINDOW, "the download did not fill the window: {before} bytes");
+        assert!(held <= most, "the relay holds {held} bytes of one download");
+    }
+
+    // The client's network goes away behind a download, so nothing is acknowledged any more and the download fills the
+    // send window, as it does behind a lost packet. What must not wait is written all the same, and the download takes
+    // none of that room, which it could only on more threads than the test's one.
+    #[tokio::test]
+    async fn past_a_send_window_full_of_a_download_answers_packets_and_new_sockets_are_still_written() {
+        let served = served(local(), Config { listen: true, ..Config::default() });
+        let (through, cut) = path(served.address, Duration::from_millis(20)).await;
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(quinn::VarInt::from_u32(256 << 20));
+        transport.receive_window(quinn::VarInt::from_u32(256 << 20));
+        let (connection, mut control) = open_at(&served, through, transport).await;
+
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let socket = tcp_connect(&mut control, 1, listener.local_addr().unwrap()).await;
+        let _answers = socket_stream(&connection, socket).await;
+        let (mut answering, _) = within(listener.accept()).await.unwrap();
+        let bind = ClientPacket::UdpBind { id: 2, local: loopback() };
+        let RelayPacket::Socket { socket, local: udp, .. } = control.ask(bind).await else { panic!("no UDP socket") };
+        let _packets = socket_stream(&connection, socket).await;
+        let listen = ClientPacket::TcpListen { id: 3, local: loopback() };
+        let RelayPacket::Socket { local: tcp, .. } = control.ask(listen).await else { panic!("no listener") };
+        let socket = tcp_connect(&mut control, 4, sends_connections().await).await;
+        let (_send, mut download) = socket_stream(&connection, socket).await;
+        let _reading = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = vec![0; 64 * 1024];
+            while let Ok(Some(_)) = download.read(&mut buf).await {}
+        }));
+        tokio::time::sleep(PERIOD).await;
+        cut.store(true, Ordering::Relaxed);
+        let count = |counter| served.relay.metrics().get(counter);
+        let reaches = |counter, least| {
+            within(async move {
+                while count(counter) < least {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        let mut before = 0;
+        within(async {
+            while before != count(Counter::BytesDown) {
+                before = count(Counter::BytesDown);
+                tokio::time::sleep(PERIOD).await;
+            }
+        })
+        .await;
+
+        // the second is read once the first was written
+        for answers in 1..=2 {
+            answering.write_all(b"!").await.unwrap();
+            reaches(Counter::BytesDown, before + answers).await;
+        }
+        tokio::net::UdpSocket::bind(loopback()).await.unwrap().send_to(b"!", udp).await.unwrap();
+        reaches(Counter::UdpBytesDelivered, 1).await;
+        let _calling = within(tokio::net::TcpStream::connect(tcp)).await.unwrap();
+        reaches(Counter::InboundAnnounced, 1).await;
+        tokio::time::sleep(PERIOD).await;
+        assert_eq!(count(Counter::BytesDown), before + 3, "the download took of the room past the send window");
+
+        // a download in small reads has 64 KiB of that room in a second, and then waits as any other
+        let _trickling = AbortOnDropHandle::new(tokio::spawn(async move {
+            while answering.write_all(&[7; 1024]).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }));
+        let mut after = before;
+        within(async {
+            while after != count(Counter::BytesDown) {
+                after = count(Counter::BytesDown);
+                tokio::time::sleep(PERIOD).await;
+            }
+        })
+        .await;
+        let took = after - before;
+        assert!((60 * 1024..200 * 1024).contains(&took), "a download in small reads took {took} bytes of that room");
     }
 
     /// The value of the series `name` on the relay's metrics page.

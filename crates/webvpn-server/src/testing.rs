@@ -3,6 +3,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -169,6 +170,9 @@ pub(crate) struct Stream {
 /// The code and reason the session was closed with, once it was.
 type Closed = Option<(u32, String)>;
 
+/// How far ahead each write of the relay went ([`Transport::write`]).
+type Ahead = Arc<std::sync::Mutex<Vec<Option<usize>>>>;
+
 /// The relay's side of an in-memory session.
 pub(crate) struct MemoryTransport {
     peer: IpAddr,
@@ -177,6 +181,7 @@ pub(crate) struct MemoryTransport {
     streams: Mutex<mpsc::UnboundedReceiver<DuplexStream>>,
     to_client: mpsc::UnboundedSender<Vec<u8>>,
     closed: watch::Sender<Closed>,
+    ahead: Ahead,
     /// Makes every stream the relay opens for a socket fail, as on a session with no room for more streams.
     pub refuse_streams: bool,
 }
@@ -188,6 +193,7 @@ pub(crate) struct Client {
     streams: mpsc::UnboundedSender<DuplexStream>,
     from_relay: mpsc::UnboundedReceiver<Vec<u8>>,
     closed: watch::Receiver<Closed>,
+    pub ahead: Ahead,
 }
 
 /// A session from a client at `peer`: the relay's side and the client's.
@@ -197,6 +203,7 @@ pub(crate) fn session(peer: IpAddr) -> (MemoryTransport, Client) {
     let (streams_to_relay, streams) = mpsc::unbounded_channel();
     let (to_client, from_relay) = mpsc::unbounded_channel();
     let (closed, closed_by_relay) = watch::channel(None);
+    let ahead = Ahead::default();
     let transport = MemoryTransport {
         peer,
         opened,
@@ -204,6 +211,7 @@ pub(crate) fn session(peer: IpAddr) -> (MemoryTransport, Client) {
         streams: Mutex::new(streams),
         to_client,
         closed,
+        ahead: ahead.clone(),
         refuse_streams: false,
     };
     let client = Client {
@@ -212,6 +220,7 @@ pub(crate) fn session(peer: IpAddr) -> (MemoryTransport, Client) {
         streams: streams_to_relay,
         from_relay,
         closed: closed_by_relay,
+        ahead,
     };
     (transport, client)
 }
@@ -251,6 +260,11 @@ impl Transport for MemoryTransport {
 
     fn send_datagram(&self, data: Vec<u8>) -> Result<()> {
         self.to_client.send(data).map_err(|_| anyhow!("the client is gone"))
+    }
+
+    fn write<F: Future + Send>(&self, ahead: Option<usize>, write: F) -> impl Future<Output = F::Output> + Send {
+        self.ahead.lock().unwrap().push(ahead);
+        write
     }
 
     async fn control_stream(&self) -> Result<(Recording, DuplexStream)> {

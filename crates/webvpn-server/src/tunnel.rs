@@ -306,7 +306,7 @@ async fn run<T: Transport, S: Session>(
     });
 
     let mut writer = Box::pin(write_downloads(
-        &mut send,
+        (&mut send, &*session.transport),
         &*session.policy,
         metrics,
         (&budget, mtu),
@@ -431,8 +431,8 @@ fn queue_needs_flush(queued_packets: usize, available_permits: usize, mtu: usize
 }
 
 /// Writes a tunnel's queued packets to its stream. `budget` is the queue's room, with the tunnel's mtu.
-async fn write_downloads<W: SendHalf, S: Session>(
-    to_client: &mut W,
+async fn write_downloads<W: SendHalf, T: Transport, S: Session>(
+    (to_client, transport): (&mut W, &T),
     policy: &S,
     metrics: &Metrics,
     (budget, mtu): (&Arc<Semaphore>, usize),
@@ -469,14 +469,15 @@ async fn write_downloads<W: SendHalf, S: Session>(
         let (mut taken, mut emptied, mut closed) = (0, false, false);
         while let Some((packet, reservation)) = next.take() {
             taken += 1;
-            if !batch.fits(packet.len()) && !batch.write(to_client, metrics).await {
+            if !batch.fits(packet.len()) && !batch.write(to_client, transport, false, metrics).await {
                 return;
             }
             // Counted and metered as it leaves the queue, so a packet the full queue drops is neither. While a
             // policy that paces waits here, any earlier frames flush first and this packet keeps its place in the
             // queue, so the queue fills and drops the newest, and the forwarder's channel stays empty.
             metrics.add(Counter::BytesDown, packet.len() as u64);
-            if !pace(policy.relayed(Direction::Down, packet.len()), batch.write(to_client, metrics)).await {
+            let paced = policy.relayed(Direction::Down, packet.len());
+            if !pace(paced, batch.write(to_client, transport, false, metrics)).await {
                 return;
             }
             batch.add(&packet, reservation);
@@ -493,7 +494,7 @@ async fn write_downloads<W: SendHalf, S: Session>(
                 Err(mpsc::error::TryRecvError::Disconnected) => closed = true,
             }
         }
-        if !batch.write(to_client, metrics).await || closed {
+        if !batch.write(to_client, transport, emptied, metrics).await || closed {
             return;
         }
         let is_busy = busy.read(taken, Instant::now());
@@ -551,14 +552,22 @@ impl Batch {
         self.packets += 1;
     }
 
-    /// Writes the frames held, if any, and says whether the stream took them. The packets give their places in the
-    /// queue back once the write ended and not before, as a packet did when each was a write of its own: the queue
-    /// and the write that waits on the client never hold more than `QUEUE_BYTES` together.
-    async fn write<W: SendHalf>(&mut self, stream: &mut W, metrics: &Metrics) -> bool {
+    /// Writes the frames held, if any, `ahead` of the session's downloads or in turn, and says whether the stream took
+    /// them. The packets give their places in the queue back once the write ended and not before, as a packet did when
+    /// each was a write of its own: the queue and the write that waits on the client never hold more than `QUEUE_BYTES`
+    /// together.
+    async fn write<W: SendHalf>(
+        &mut self,
+        stream: &mut W,
+        transport: &impl Transport,
+        ahead: bool,
+        metrics: &Metrics,
+    ) -> bool {
         if self.frames.is_empty() {
             return true;
         }
-        let written = stream.write_all(&self.frames).await;
+        let ahead = ahead.then_some(self.frames.len());
+        let written = transport.write(ahead, stream.write_all(&self.frames)).await;
         self.reservation = None;
         if written.is_ok() {
             metrics.add(Counter::IpPacketsDown, self.packets);
@@ -1946,8 +1955,9 @@ mod tests {
         // Failed write: permits return, `IpPacketsDown` stays 0, and subsequent retry on an open stream starts clean.
         let (mut closed_send, closed_recv) = tokio::io::duplex(64);
         drop(closed_recv);
+        let (carrier, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
         let metrics = Metrics::default();
-        assert!(!batch.write(&mut closed_send, &metrics).await);
+        assert!(!batch.write(&mut closed_send, &carrier, false, &metrics).await);
         assert_eq!(metrics.get(Counter::IpPacketsDown), 0);
         assert_eq!(sem.available_permits(), QUEUE_BYTES);
         assert!(batch.has_capacity());
@@ -1972,7 +1982,7 @@ mod tests {
         batch.add(&jumbo, sem.clone().try_acquire_many_owned(jumbo.len() as u32).unwrap());
         assert!(!batch.fits(0), "a packet joined one that is over the bound alone");
         assert!(batch.frames.capacity() > BATCH_BYTES);
-        assert!(batch.write(&mut open_send, &metrics).await);
+        assert!(batch.write(&mut open_send, &carrier, false, &metrics).await);
         assert_eq!(metrics.get(Counter::IpPacketsDown), 1);
         assert!(!batch.has_capacity());
         assert_eq!((batch.packets, sem.available_permits()), (0, QUEUE_BYTES));
@@ -1985,14 +1995,16 @@ mod tests {
     async fn a_batch_that_kept_its_buffer_stays_within_its_bound_for_a_larger_packet() {
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
         let place = |bytes: u32| budget.clone().try_acquire_many_owned(bytes).unwrap();
-        let (mut stream, _client) = tokio::io::duplex(1 << 20);
+        let (mut stream, _reads) = tokio::io::duplex(1 << 20);
+        let (carrier, client) = testing::session(IpAddr::from([192, 0, 2, 1]));
         let (mut batch, metrics) = (Batch::default(), Metrics::default());
 
         batch.add(&[1; 9000], place(9000));
         assert_eq!(batch.frames.capacity(), FRAME_HEAD_BYTES + 9000);
         // the next packet does not fit beside it, so the writer writes the batch, which keeps its buffer
         assert!(!batch.fits(12_000));
-        assert!(batch.write(&mut stream, &metrics).await);
+        assert!(batch.write(&mut stream, &carrier, false, &metrics).await);
+        assert_eq!(*client.ahead.lock().unwrap(), [None], "the carrier did not run the write, or ran it ahead");
         assert!(batch.has_capacity() && batch.fits(12_000));
 
         batch.add(&[2; 12_000], place(12_000));
@@ -2009,12 +2021,13 @@ mod tests {
     async fn the_packets_of_a_write_keep_their_places_in_the_queue_until_the_stream_took_it() {
         let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
         let (mut stream, mut client) = tokio::io::duplex(1000);
+        let (carrier, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
         let (mut batch, metrics) = (Batch::default(), Metrics::default());
         for _ in 0..3 {
             batch.add(&[7; 1400], budget.clone().try_acquire_many_owned(1400).unwrap());
         }
 
-        let mut written = std::pin::pin!(batch.write(&mut stream, &metrics));
+        let mut written = std::pin::pin!(batch.write(&mut stream, &carrier, false, &metrics));
         tokio::select! {
             biased;
             _ = &mut written => panic!("the stream took more than it holds"),
@@ -2097,7 +2110,9 @@ mod tests {
         }
         drop(queue);
 
-        write_downloads(&mut send, &policy, &metrics, (&budget, MTU.into()), &queued_packets, &flush, rx).await;
+        let (carrier, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
+        let room = (&budget, MTU.into());
+        write_downloads((&mut send, &carrier), &policy, &metrics, room, &queued_packets, &flush, rx).await;
         drop(send);
         for want in &expected {
             assert_eq!(read_frame(&mut recv).await.as_ref(), Some(want));
@@ -2107,6 +2122,17 @@ mod tests {
         assert_eq!(writes.sizes(), [64 * 102, 36 * 102]);
         assert_eq!(metrics.get(Counter::IpPacketsDown), COUNT as u64);
         assert_eq!(metrics.get(Counter::BytesDown), (COUNT * 100) as u64);
+    }
+
+    #[tokio::test]
+    async fn a_packet_with_no_other_waiting_goes_ahead_of_downloads() {
+        let mut harness = tunnelling(1).await;
+        let mut tunnel = harness.open(1, 0).await;
+        tunnel.send(&udp_from(0)).await;
+        harness.forwarder.sent(1).await;
+        assert!(harness.forwarder.deliver(0, toward_client(0, 0, 1400)));
+        tunnel.next().await;
+        assert_eq!(harness.client.ahead.lock().unwrap().last(), Some(&Some(FRAME_HEAD_BYTES + 1400)));
     }
 
     #[tokio::test]
@@ -2251,7 +2277,9 @@ mod tests {
             };
             tokio::spawn(async move {
                 let (policy, metrics, room) = (Metered::default(), Metrics::default(), (&budget, MTU.into()));
-                write_downloads(&mut stream, &policy, &metrics, room, &queued_packets, &flush, queued).await;
+                let (carrier, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
+                let to_client = (&mut stream, &carrier);
+                write_downloads(to_client, &policy, &metrics, room, &queued_packets, &flush, queued).await;
             });
             writer
         }
@@ -2491,7 +2519,8 @@ mod tests {
         let qp = queued_packets.clone();
         let fl = flush.clone();
         let writer = tokio::spawn(async move {
-            write_downloads(&mut send, &policy, &metrics, (&b, MTU.into()), &qp, &fl, rx).await;
+            let (carrier, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
+            write_downloads((&mut send, &carrier), &policy, &metrics, (&b, MTU.into()), &qp, &fl, rx).await;
         });
 
         let push = |seq: u16, len: usize| {

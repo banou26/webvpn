@@ -68,7 +68,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
             bail!("a UDP bind failed: code {code}");
         }
     };
-    let metrics = &session.relay.metrics;
+    let (metrics, transport) = (&session.relay.metrics, &*session.transport);
 
     let reply = RelayPacket::Socket { id, socket, local: hairpin.public_spelling(bound), remote: None };
     let (mut stream, upload) = match session.udp_carrier {
@@ -143,18 +143,18 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                 if !session.policy.takes_unasked_udp() && !asked.lock().unwrap().answers(from, Instant::now()) {
                     metrics.count(Counter::UdpDroppedUnasked);
                 } else {
-                    if stream.is_some() && !batch.fits(size) && !batch.write(stream.as_mut(), metrics, socket).await {
+                    if !batch.fits(size) && !batch.write(stream.as_mut(), transport, false, metrics, socket).await {
                         return;
                     }
                     metrics.add(Counter::BytesDown, size as u64);
                     let paced = session.policy.relayed(Direction::Down, size);
-                    if !pace(paced, batch.write(stream.as_mut(), metrics, socket)).await {
+                    if !pace(paced, batch.write(stream.as_mut(), transport, false, metrics, socket)).await {
                         metrics.count(Counter::UdpDeliverFailed);
                         return;
                     }
                     if lease().is_some_and(|lease| !hairpin.is_live(&lease)) && udp.peer_addr().is_ok() {
                         debug!(socket, "the relay socket a UDP socket is connected to closed, so it closes too");
-                        batch.write(stream.as_mut(), metrics, socket).await;
+                        batch.write(stream.as_mut(), transport, false, metrics, socket).await;
                         return;
                     }
                     let remote = Some(hairpin.public_spelling(from));
@@ -164,7 +164,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                     } else {
                         let mut frame = Vec::new();
                         packet.encode(&mut frame);
-                        match session.transport.send_datagram(frame) {
+                        match transport.send_datagram(frame) {
                             Ok(()) => metrics.add(Counter::UdpBytesDelivered, size as u64),
                             Err(failure) => {
                                 metrics.count(Counter::UdpDroppedSend);
@@ -192,7 +192,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                 };
             }
             if stream.is_some() {
-                if !batch.write(stream.as_mut(), metrics, socket).await {
+                if !batch.write(stream.as_mut(), transport, emptied, metrics, socket).await {
                     return;
                 }
                 let is_busy = busy.read(taken, Instant::now());
@@ -405,13 +405,21 @@ impl Batch {
         self.payload += packet.data.len() as u64;
     }
 
-    /// Writes the frames held, if any, and says whether the stream took them. A failed write counts every datagram of
-    /// the write as lost, whatever part of it the stream took.
-    async fn write<W: SendHalf>(&mut self, stream: Option<&mut W>, metrics: &Metrics, socket: u32) -> bool {
+    /// Writes the frames held, if any, `ahead` of the session's downloads or in turn, and says whether the stream took
+    /// them. A failed write counts every datagram of the write as lost, whatever part of it the stream took.
+    async fn write<W: SendHalf>(
+        &mut self,
+        stream: Option<&mut W>,
+        transport: &impl Transport,
+        ahead: bool,
+        metrics: &Metrics,
+        socket: u32,
+    ) -> bool {
         let (Some(stream), false) = (stream, self.frames.is_empty()) else {
             return true;
         };
-        let written = stream.write_all(&self.frames).await;
+        let ahead = ahead.then_some(self.frames.len());
+        let written = transport.write(ahead, stream.write_all(&self.frames)).await;
         match &written {
             Ok(()) => metrics.add(Counter::UdpBytesDelivered, self.payload),
             Err(failure) => {
@@ -2384,6 +2392,7 @@ mod tests {
         assert!(batch.datagrams > 1);
         let delivered = batch.datagrams * 1000;
         let (mut relay_send, mut client_recv) = tokio::io::duplex(256 * 1024);
+        let (carrier, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
         let metrics = Metrics::default();
         let read = tokio::spawn(async move {
             let mut total = 0;
@@ -2396,7 +2405,7 @@ mod tests {
                 total += n;
             }
         });
-        assert!(batch.write(Some(&mut relay_send), &metrics, SOCKET).await);
+        assert!(batch.write(Some(&mut relay_send), &carrier, false, &metrics, SOCKET).await);
         assert!(batch.has_capacity());
         batch.free();
         assert!(!batch.has_capacity());
@@ -2410,7 +2419,7 @@ mod tests {
         assert!(large.fits(jumbo.len()));
         large.add(&UdpPacket { socket: SOCKET, remote, data: &jumbo });
         assert!(large.frames.capacity() > BATCH_BYTES);
-        assert!(large.write(Some(&mut relay_send), &metrics, SOCKET).await);
+        assert!(large.write(Some(&mut relay_send), &carrier, false, &metrics, SOCKET).await);
         assert!(!large.has_capacity());
         assert_eq!(large.frames.capacity(), 0);
         drop(relay_send);
@@ -2423,6 +2432,7 @@ mod tests {
     async fn a_batch_that_kept_its_buffer_stays_within_its_bound_for_a_larger_frame() {
         let remote = Some(sa("192.0.2.1:443"));
         let (mut relay_send, _client_recv) = tokio::io::duplex(1 << 20);
+        let (carrier, client) = testing::session(IpAddr::from([192, 0, 2, 1]));
         let metrics = Metrics::default();
         let mut batch = Batch::default();
 
@@ -2432,7 +2442,8 @@ mod tests {
         // the next datagram does not fit beside it, so the download writes the batch, which keeps its buffer
         let second = vec![2; 50_000];
         assert!(!batch.fits(second.len()));
-        assert!(batch.write(Some(&mut relay_send), &metrics, SOCKET).await);
+        assert!(batch.write(Some(&mut relay_send), &carrier, false, &metrics, SOCKET).await);
+        assert_eq!(*client.ahead.lock().unwrap(), [None], "the carrier did not run the write, or ran it ahead");
         assert!(batch.has_capacity() && batch.fits(second.len()));
 
         batch.add(&UdpPacket { socket: SOCKET, remote, data: &second });

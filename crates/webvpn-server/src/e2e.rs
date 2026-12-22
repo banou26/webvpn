@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -90,6 +91,36 @@ async fn a_tcp_socket_carries_bytes_both_ways_through_a_whole_session() {
 }
 
 #[tokio::test]
+async fn what_a_tcp_socket_s_peer_sends_goes_ahead_of_downloads_up_to_64_kib_a_second() {
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = open().await;
+    session.control.send(ClientPacket::TcpConnect { id: 1, remote: site.local_addr().unwrap() }).await;
+    let RelayPacket::Socket { socket, .. } = session.reply().await else { panic!("no socket") };
+    let mut stream = session.stream(Opened::Bi, socket).await;
+    let (mut peer, _) = site.accept().await.unwrap();
+    let ahead = session.client.ahead.clone();
+    let own = ahead.lock().unwrap().len();
+
+    let started = Instant::now();
+    for _ in 0..70 {
+        peer.write_all(&[7; 1024]).await.unwrap();
+        timeout(WAIT, stream.recv.read_exact(&mut [0; 1024])).await.expect("the bytes in time").unwrap();
+    }
+    // what a machine too busy for that did in more than a second says nothing
+    if started.elapsed() < Duration::from_secs(1) {
+        let ahead = ahead.lock().unwrap();
+        assert_eq!(ahead[own..], [[Some(1024); 63].as_slice(), &[None; 7]].concat());
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    ahead.lock().unwrap().clear();
+    peer.write_all(b"more").await.unwrap();
+    timeout(WAIT, stream.recv.read_exact(&mut [0; 4])).await.expect("the bytes in time").unwrap();
+    assert_eq!(*ahead.lock().unwrap(), [Some(4)]);
+}
+
+#[tokio::test]
 async fn a_udp_socket_carries_packets_both_ways_through_a_whole_session() {
     let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let remote = echo.local_addr().unwrap();
@@ -117,6 +148,7 @@ async fn a_udp_socket_carries_packets_both_ways_through_a_whole_session() {
     let mut packet = vec![0; u32::from_be_bytes(length) as usize];
     timeout(WAIT, stream.recv.read_exact(&mut packet)).await.expect("the echo in time").unwrap();
     assert_eq!(UdpPacket::decode(&packet), Ok(UdpPacket { socket, remote: Some(remote), data: b"ping" }));
+    assert_eq!(session.client.ahead.lock().unwrap().last(), Some(&Some(4 + packet.len())), "it did not go ahead");
 
     session.control.send(ClientPacket::UdpClose { id: 2, socket }).await;
     assert_eq!(session.reply().await, RelayPacket::Ok { id: 2 });

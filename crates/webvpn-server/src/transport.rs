@@ -231,6 +231,22 @@ pub trait Transport: Send + Sync + 'static {
         None
     }
 
+    /// Runs `write`, one on a stream toward the client of an admitted session. With `ahead` it has room of its own in
+    /// what the carrier holds of the session's downloads, which keep that full on a slow path. The relay writes so what
+    /// must not wait behind them: with 0 bytes what it says itself, its answers on the control stream and a socket's
+    /// stream as it opens, and with their number the first 64 KiB a TCP socket's peer sends in a second, and UDP
+    /// packets and an IP tunnel's when no more wait. The carrier bounds those bytes, so that a session of many busy
+    /// sockets holds back neither the relay's own words nor its downloads. `write` must not itself run another with
+    /// this. The default runs `write` as it is, for a carrier whose downloads leave room to the other streams.
+    fn write<F: Future + Send>(&self, ahead: Option<usize>, write: F) -> impl Future<Output = F::Output> + Send {
+        let _ = ahead;
+        write
+    }
+
+    /// Fits what the carrier holds of the session's downloads to what its path carries now. The relay calls it about
+    /// every 300 ms while the session holds a socket. The default does nothing, for a carrier whose hold is fixed.
+    fn follow_path(&self) {}
+
     /// What the carrier holds of the client's upload that the relay has not read, in bytes, which the relay counts
     /// toward [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes). The default counts nothing, for
     /// a carrier that holds no upload of its own or sizes it by [`upload_windows`](Transport::upload_windows).
@@ -312,7 +328,8 @@ pub(crate) async fn open_bi_with_prefix<T: Transport, S: Session>(
     deadline: Option<Instant>,
 ) -> Result<(T::Send, T::Recv)> {
     let what = "the socket's stream was not open in time";
-    with_prefix(&session.relay.metrics, session.transport.open_bi(), socket, deadline, what).await
+    let opening = with_prefix(&session.relay.metrics, session.transport.open_bi(), socket, deadline, what);
+    session.transport.write(Some(0), opening).await
 }
 
 pub(crate) async fn open_udp_bi_with_prefix<T: Transport, S: Session>(
@@ -320,7 +337,8 @@ pub(crate) async fn open_udp_bi_with_prefix<T: Transport, S: Session>(
     socket: u32,
 ) -> Result<(T::Send, T::Recv)> {
     let what = "the UDP socket's stream was not open in time";
-    with_prefix(&session.relay.metrics, session.transport.open_udp_bi(), socket, None, what).await
+    let opening = with_prefix(&session.relay.metrics, session.transport.open_udp_bi(), socket, None, what);
+    session.transport.write(Some(0), opening).await
 }
 
 pub(crate) async fn open_ip_bi_with_prefix<T: Transport, S: Session>(
@@ -328,7 +346,8 @@ pub(crate) async fn open_ip_bi_with_prefix<T: Transport, S: Session>(
     socket: u32,
 ) -> Result<(T::Send, T::Recv)> {
     let what = "the tunnel's stream was not open in time";
-    with_prefix(&session.relay.metrics, session.transport.open_ip_bi(), socket, None, what).await
+    let opening = with_prefix(&session.relay.metrics, session.transport.open_ip_bi(), socket, None, what);
+    session.transport.write(Some(0), opening).await
 }
 
 pub(crate) async fn open_uni_with_prefix<T: Transport, S: Session>(
@@ -337,7 +356,8 @@ pub(crate) async fn open_uni_with_prefix<T: Transport, S: Session>(
 ) -> Result<T::Send> {
     let opening = async { Ok((session.transport.open_uni().await?, ())) };
     let what = "the UDP socket's stream was not open in time";
-    let (send, ()) = with_prefix(&session.relay.metrics, opening, socket, None, what).await?;
+    let opening = with_prefix(&session.relay.metrics, opening, socket, None, what);
+    let (send, ()) = session.transport.write(Some(0), opening).await?;
     Ok(send)
 }
 

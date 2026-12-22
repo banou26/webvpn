@@ -180,10 +180,11 @@ pub(crate) async fn run<T: Transport, S: Session>(
     }
 
     let (replies, mut reply_queue) = mpsc::channel(100);
+    let carrier = transport.clone();
     let mut writer = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut send = send;
         while let Some(packet) = reply_queue.recv().await {
-            write(&mut send, &packet).await?;
+            carrier.write(Some(0), write(&mut send, &packet)).await?;
             if matches!(packet, RelayPacket::Bye { .. }) {
                 send.deliver().await;
                 break;
@@ -1352,6 +1353,25 @@ mod tests {
             let config = Config { agent: "relay under test".into(), listen, ..Config::default() };
             let harness = Harness::start(config, auth, UdpCarrier::Bidi).await;
             assert_eq!(harness.hello, Hello::new(offered, "relay under test"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_and_the_stream_of_each_kind_of_socket_go_ahead_of_downloads() {
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (remote, local) = (site.local_addr().unwrap(), address("127.0.0.1:0"));
+        for (carrier, opening) in [
+            (UdpCarrier::Bidi, ClientPacket::TcpConnect { id: 1, remote }),
+            (UdpCarrier::Bidi, ClientPacket::UdpBind { id: 1, local }),
+            (UdpCarrier::UniStreamRequired, ClientPacket::UdpBind { id: 1, local }),
+            (UdpCarrier::Bidi, ClientPacket::IpOpen { id: 1 }),
+        ] {
+            let config = Config { forwarder: Some(Arc::new(TestForwarder::new(1400, 1))), ..Config::default() };
+            let mut harness = Harness::start_with(Probe::opening(1), config, Auth::None, carrier).await;
+            harness.control.send(client_hello()).await;
+            harness.control.send(opening.clone()).await;
+            let ahead = harness.client.ahead.clone();
+            testing::settled(&format!("{opening:?}"), || *ahead.lock().unwrap() == [Some(0); 2]).await;
         }
     }
 

@@ -163,8 +163,9 @@ pub struct Config {
     /// budget is small for the load: a larger one lets their windows grow.
     ///
     /// The process holds more memory than the count, which leaves out the first 4 MiB of each WebTransport session, the
-    /// 1 MiB of each connection in setup, and what a connection holds outside its streams, such as the datagrams a
-    /// WebTransport connection has not read yet. Leave room for it.
+    /// 1 MiB of each connection in setup, what a connection holds outside its streams, such as the datagrams a
+    /// WebTransport connection has not read yet, and the downloads a session's client has not acknowledged, up to 13
+    /// MiB over WebTransport. Leave room for it.
     pub max_held_upload_bytes: u64,
 }
 
