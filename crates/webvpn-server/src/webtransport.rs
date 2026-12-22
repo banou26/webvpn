@@ -56,8 +56,8 @@ pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identit
         .stream_receive_window(quinn::VarInt::from_u32(STREAM_WINDOW))
         .receive_window(quinn::VarInt::from_u32(SMALL_WINDOW))
         .send_window(u64::from(CONNECTION_WINDOW))
-        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(1024))
-        .max_concurrent_uni_streams(quinn::VarInt::from_u32(1024))
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(CLIENT_STREAMS))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(CLIENT_STREAMS))
         .datagram_send_buffer_size(8 * 1024 * 1024)
         .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER))
         // quinn's MTU is the UDP payload, so an initial MTU of 1500 loses every full-size packet on ordinary paths
@@ -88,6 +88,12 @@ const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 /// granted, so the endpoint grants this and the relay grows a session's window at admission to [`STREAM_WINDOW`], and
 /// past that as its uploads need, up to [`CONNECTION_WINDOW`].
 const SMALL_WINDOW: u32 = 1024 * 1024;
+
+/// The streams of each kind a client may have open at once, the least HTTP/3 asks a server to allow. It opens its
+/// session's and HTTP/3's own, and one for a UDP socket only while that socket's stream did not reach it. quinn sets
+/// memory aside for each at the connection's start, 128 KiB more for 1024 of both kinds, and one whose client sends
+/// half a packet and stops holds 64 KiB.
+const CLIENT_STREAMS: u32 = 100;
 
 /// The datagrams of one connection that quinn holds until its session reads them, past which it drops the oldest. A
 /// session reads them as they come, so they wait here while it is late and while the connection is still in setup.
@@ -1115,8 +1121,8 @@ mod tests {
         let config = server_config(ServerConfig::builder().with_bind_address(loopback()), identity);
         let transport = format!("{:?}", config.quic_config().transport);
         for expected in [
-            "max_concurrent_bidi_streams: 1024,",
-            "max_concurrent_uni_streams: 1024,",
+            "max_concurrent_bidi_streams: 100,",
+            "max_concurrent_uni_streams: 100,",
             "max_idle_timeout: Some(30000),",
             "stream_receive_window: 4194304,",
             " receive_window: 1048576,",
