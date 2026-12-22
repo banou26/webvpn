@@ -30,44 +30,80 @@ afterEach(() => {
 })
 
 describe('openOnce', () => {
-  it('gives every call with one function the same session, until it closes or drains, or did not open', async () => {
+  /** A source of numbered sessions, the ends of each, and the error it fails with once set. */
+  const numbered = () => {
     const sessions: { close: () => void, drain: () => void }[] = []
-    let failure: Error | undefined
-    const source = () => {
-      if (failure) throw failure
-      let [close, drain] = [() => {}, () => {}]
-      const closed = new Promise<void>((resolve) => { close = resolve })
-      const draining = new Promise<void>((resolve) => { drain = resolve })
-      sessions.push({ close, drain })
-      return Promise.resolve({ at: sessions.length, closed, draining })
+    const made: { failure?: Error, sessions: typeof sessions, source: () => Promise<{ at: number }> } = {
+      sessions,
+      source: () => {
+        if (made.failure) throw made.failure
+        let [close, drain] = [() => {}, () => {}]
+        const closed = new Promise<void>((resolve) => { close = resolve })
+        const draining = new Promise<void>((resolve) => { drain = resolve })
+        sessions.push({ close, drain })
+        return Promise.resolve({ at: sessions.length, closed, draining })
+      },
     }
-    const at = async () => (await openOnce(source)).at
+    return { ...made, made, at: async () => (await openOnce(made.source)).at }
+  }
+
+  it('gives every call with one function the same session, until it closes or drains, or did not open', async () => {
+    const { made, sessions, at } = numbered()
     expect(await Promise.all([at(), at()])).toEqual([1, 1])
     expect(await at()).toBe(1)
     sessions[0]!.close()
-    expect([await at(), await at()]).toEqual([1, 2])
+    expect([await at(), await at()]).toEqual([2, 2])
     sessions[1]!.drain()
-    await Promise.resolve()
     expect(await at()).toBe(3)
     // the end of an earlier session takes nothing from the one that followed it
     sessions[1]!.close()
-    await Promise.resolve()
     expect(await at()).toBe(3)
-    failure = new Error('the relay is down')
+    made.failure = new Error('the relay is down')
     sessions[2]!.close()
-    await Promise.resolve()
-    expect(await outcome(at())).toBe(failure)
-    failure = undefined
+    expect(await outcome(at())).toBe(made.failure)
+    made.failure = undefined
     expect(await at()).toBe(4)
+  })
+
+  it('gives the session of a relay that is about to stop while no other opens, until that one closed', async () => {
+    const { made, sessions, at } = numbered()
+    expect(await at()).toBe(1)
+    made.failure = new Error('the relay takes no new session')
+    sessions[0]!.drain()
+    expect(await Promise.all([at(), at()])).toEqual([1, 1])
+    expect(await at()).toBe(1)
+    sessions[0]!.close()
+    expect(await outcome(at())).toBe(made.failure)
+
+    made.failure = undefined
+    const both = at()
+    sessions[1]!.drain()
+    sessions[1]!.close()
+    expect(await both).toBe(2)
+    made.failure = new Error('the relay is gone')
+    expect(await outcome(at())).toBe(made.failure)
+  })
+
+  it('gives a new session also to what the function itself put on the end of the last one', async () => {
+    const ends: (() => void)[] = []
+    const again: Promise<{ at: number }>[] = []
+    const source = async () => {
+      const session = { at: ends.length + 1, closed: new Promise<void>((resolve) => ends.push(resolve)) }
+      session.closed.then(() => again.push(openOnce(source)))
+      return session
+    }
+    expect((await openOnce(source)).at).toBe(1)
+    ends[0]!()
+    await vi.waitFor(() => expect(again).toHaveLength(1))
+    expect((await again[0]!).at).toBe(2)
   })
 
   it('takes a provider of one\'s own, whose end may reject, or which has none', async () => {
     let made = 0
     const lost = async () => ({ at: ++made, closed: Promise.reject(new Error('the connection was lost')) })
     expect((await openOnce(lost)).at).toBe(1)
-    await Promise.resolve()
     expect((await openOnce(lost)).at).toBe(2)
-    const endless = async () => ({ at: ++made, closed: undefined })
+    const endless = async () => ({ at: ++made })
     expect([(await openOnce(endless)).at, (await openOnce(endless)).at]).toEqual([3, 3])
   })
 })

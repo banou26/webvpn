@@ -54,25 +54,40 @@ export type ConnectOptions = {
 
 type Ending = { closed?: Promise<unknown>, draining?: Promise<unknown> }
 
-const opened = new WeakMap<() => Promise<Ending>, Promise<Ending>>()
+/** The session of each function, and the one whose relay is about to stop. */
+const opened = new WeakMap<() => unknown, Promise<unknown>>()
+const leaving = new WeakMap<() => unknown, unknown>()
 
 /**
  * What `source` gives, such as `() => connect(options)`: made at the first call, and the same for every call with the
  * same function, until the promise rejects or the session closes or says that its relay is about to stop. The next
- * call then calls `source` again.
+ * call then calls `source` again. While that rejects, a session whose relay is about to stop is given until it closed.
  */
-export const openOnce = <T extends Ending>(source: () => Promise<T>): Promise<T> => {
+export const openOnce = <T>(source: () => Promise<T & Ending>): Promise<T> => {
   const held = opened.get(source) as Promise<T> | undefined
-  if (held) return held
+  // looked at again once it opened: a handler that `source` put on the session's end runs before the ones here
+  if (held) return held.then((session) => opened.get(source) === held ? session : openOnce(source))
   // a `source` that throws rejects too
-  const opening = new Promise<T>((resolve) => resolve(source()))
+  const opening = new Promise<T & Ending>((resolve) => resolve(source())).catch((error: unknown) => {
+    if (leaving.has(source)) return leaving.get(source) as T & Ending
+    throw error
+  })
   opened.set(source, opening)
   const forget = () => {
     if (opened.get(source) === opening) opened.delete(source)
   }
-  opening.then(({ closed, draining }) => {
-    closed?.then(forget, forget)
-    draining?.then(forget, forget)
+  opening.then((session) => {
+    const drained = () => {
+      forget()
+      leaving.set(source, session)
+    }
+    const ended = () => {
+      forget()
+      if (leaving.get(source) === session) leaving.delete(source)
+    }
+    // in this order, so that a session that did both is not kept
+    session.draining?.then(drained, drained)
+    session.closed?.then(ended, ended)
   }, forget)
   return opening
 }
