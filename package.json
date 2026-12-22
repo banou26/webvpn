@@ -6,7 +6,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build --workspaces --if-present && tsc -p packages/examples/tsconfig.nodenext.json",
+    "build": "npm run build --workspaces --if-present && tsc -p packages/examples/tsconfig.nodenext.json && node -e \"for (const name of ['client', 'client/stack', 'net', 'dgram']) require('@webvpn/' + name)\"",
     "typecheck": "npm run typecheck --workspaces",
     "test": "npm run test --workspaces --if-present"
   },

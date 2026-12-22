@@ -19,11 +19,11 @@
   "exports": {
     ".": {
       "types": "./build/index.d.ts",
-      "import": "./build/index.js"
+      "default": "./build/index.js"
     },
     "./stack": {
       "types": "./build/stack/index.d.ts",
-      "import": "./build/stack.js"
+      "default": "./build/stack.js"
     }
   },
   "files": [
