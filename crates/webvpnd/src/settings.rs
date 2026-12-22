@@ -27,8 +27,8 @@ pub struct Settings {
     pub http_port: u16,
     /// The PEM certificate chain and its private key, or `None` for a self-signed certificate.
     pub certificate: Option<CertificateFiles>,
-    /// How often the certificate files are read again.
-    pub reread: Duration,
+    /// How often the certificate files are read again, or a new self-signed certificate is made.
+    pub renew: Duration,
     /// The relay's settings apart from its policy, with the defaults of `Config` where no variable sets them.
     pub config: Config,
     /// Whether the public IPv4 address the host sends from is one of the relay's own: when no variable names any.
@@ -81,6 +81,8 @@ impl Settings {
             (None, None) => None,
             _ => bail!("WEBVPN_CERT and WEBVPN_KEY go together: set both, or neither for a self-signed certificate"),
         };
+        // a browser takes a self-signed one for 14 days
+        let renew = Duration::from_secs(if certificate.is_some() { 60 } else { 7 * 24 * 60 * 60 });
         #[cfg(not(target_os = "linux"))]
         vars.refuse_ip_tunnels()?;
         let defaults = Config::default();
@@ -115,7 +117,7 @@ impl Settings {
             http_address: vars.or("WEBVPN_HTTP_ADDRESS", Ipv4Addr::LOCALHOST.into())?,
             http_port: vars.or("WEBVPN_HTTP_PORT", 8080)?,
             certificate,
-            reread: Duration::from_secs(60),
+            renew,
             find_own_ipv4: vars.get("WEBVPN_OWN_ADDRESSES")?.is_none(),
             watch_own_ipv6: vars.or("WEBVPN_WATCH_OWN_IPV6", true)?,
             policy,
@@ -347,7 +349,7 @@ mod tests {
         assert_eq!((settings.webtransport_port, settings.websocket_port), (4433, 8443));
         assert_eq!((settings.http_address, settings.http_port), (IpAddr::from([127, 0, 0, 1]), 8080));
         assert!(settings.certificate.is_none());
-        assert_eq!(settings.reread, Duration::from_secs(60));
+        assert_eq!(settings.renew, Duration::from_secs(7 * 24 * 60 * 60));
         let config = Config::default();
         assert_eq!(settings.config.listen, config.listen);
         assert_eq!(settings.config.dns, None);
@@ -398,6 +400,7 @@ mod tests {
         assert_eq!((settings.http_address, settings.http_port), (IpAddr::from([0, 0, 0, 0]), 9000));
         let files = settings.certificate.unwrap();
         assert_eq!((files.cert.to_str(), files.key.to_str()), (Some("/certs/chain.pem"), Some("/certs/key.pem")));
+        assert_eq!(settings.renew, Duration::from_secs(60));
         let own: [IpAddr; 2] = ["203.0.113.7", "2001:db8::7"].map(|ip| ip.parse().unwrap());
         assert_eq!(settings.config.own_addresses, own);
         assert!(!settings.find_own_ipv4 && !settings.watch_own_ipv6);

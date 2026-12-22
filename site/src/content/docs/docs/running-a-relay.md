@@ -51,7 +51,7 @@ Both carriers serve the same certificate.
 
 **A certificate of your own:** set `WEBVPN_CERT` to the path of a PEM certificate chain and `WEBVPN_KEY` to the path of its private key. A certificate that cannot be read stops the program at start. The relay reads the two files again every 60 seconds and serves a renewed certificate to every session that opens after it, so a renewal needs no restart and closes no session. A read that fails keeps the certificate in use, and the log says so.
 
-**The self-signed certificate,** for development: with neither variable set, the relay makes one at start, and the log says so. It names `localhost`, `127.0.0.1`, `::1`, and `WEBVPN_ADDRESS` when that is an address other than `0.0.0.0`, `::` or loopback. It is valid for 14 days, and each start makes a new one, with a new hash.
+**The self-signed certificate,** for development: with neither variable set, the relay makes one at start, and the log says so. It names `localhost`, `127.0.0.1`, `::1`, and `WEBVPN_ADDRESS` when that is an address other than `0.0.0.0`, `::` or loopback. It is valid for 14 days. Each start makes a new one, with a new hash, and so does a relay that runs on, every 7 days.
 
 A browser takes the self-signed certificate only by its hash, which it does for a certificate valid for 14 days at most. `/cert-hash` on the HTTP listener answers the SHA-256 of the certificate in use, as a JSON array of 32 numbers that any origin may read:
 
@@ -59,7 +59,7 @@ A browser takes the self-signed certificate only by its hash, which it does for 
 curl http://127.0.0.1:8080/cert-hash
 ```
 
-A page passes that array to `new WebTransport()` in the `serverCertificateHashes` option, as `{ algorithm: 'sha-256', value: new Uint8Array(hash) }`.
+A page asks for it before each session, since it changes with the certificate, and passes that array to `new WebTransport()` in the `serverCertificateHashes` option, as `{ algorithm: 'sha-256', value: new Uint8Array(hash) }`.
 
 **The key exchange** has no setting. A browser that offers X25519MLKEM768, as Chrome, Firefox and Safari 26 do, gets it on both carriers, so what is recorded of a session today does not open to a quantum computer later. Any other client gets X25519 or P-256. With OpenSSL 3.5 or newer, this prints the group the WebSocket port gave:
 

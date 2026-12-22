@@ -457,7 +457,7 @@ async fn a_renewed_certificate_is_served_to_the_next_connection_after_the_reread
     let mut pair = Pair::new("reread");
     let first = pair.trusted();
     let mut settings = settings();
-    settings.reread = Duration::from_millis(100);
+    settings.renew = Duration::from_millis(100);
     let daemon = start(settings, &pair).await;
     let ports = daemon.ports();
     let port = ports.websocket.unwrap();
@@ -481,6 +481,24 @@ async fn a_renewed_certificate_is_served_to_the_next_connection_after_the_reread
     assert_eq!(http(ports.http, "/cert-hash").await.1, pair.hash.fmt(Sha256DigestFmt::BytesArray));
     // a session open before the renewal is untouched
     before.connect_and_echo(1, echo().await).await;
+}
+
+// A browser takes a certificate by its hash for 14 days, however long the relay runs.
+#[tokio::test]
+async fn a_new_self_signed_certificate_and_its_hash_follow_the_first() {
+    let mut settings = settings();
+    settings.renew = Duration::from_secs(1);
+    let daemon = within(Daemon::start(settings)).await.unwrap();
+    let port = daemon.ports().http;
+    let first = http(port, "/cert-hash").await.1;
+    within(async {
+        while http(port, "/cert-hash").await.1 == first {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let (_connection, mut control) = webtransport(&daemon).await;
+    assert!(matches!(control.next().await, RelayPacket::Hello(_)));
 }
 
 #[tokio::test]

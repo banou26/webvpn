@@ -39,7 +39,7 @@ pub struct Ports {
 /// One relay with the program's policy, serving on WebTransport and WebSocket, with its plain HTTP listener.
 ///
 /// [`start`](Self::start) takes the ports and serves at once; [`run`](Self::run) waits for the stop signal and stops
-/// the relay. Dropping it ends the accept loops, the HTTP listener and the certificate re-read; a session already
+/// the relay. Dropping it ends the accept loops, the HTTP listener and the certificate's renewal; a session already
 /// open runs on until it ends.
 pub struct Daemon {
     relay: Relay<Credentials>,
@@ -47,7 +47,7 @@ pub struct Daemon {
     drain: Duration,
     /// The accept loops of the two carriers, which end with the stop.
     carriers: JoinSet<()>,
-    /// The HTTP listener and the certificate re-read, which run until the daemon is dropped.
+    /// The HTTP listener and the certificate's renewal, which run until the daemon is dropped.
     background: JoinSet<()>,
 }
 
@@ -59,13 +59,10 @@ impl Daemon {
     /// port that cannot be taken is logged and leaves WebTransport serving alone. Logs name the ports the daemon holds
     /// and never an address.
     pub async fn start(settings: Settings) -> Result<Self> {
-        let Certificate { identity, tls, hash } = match &settings.certificate {
-            Some(files) => Certificate::read(files).await?,
-            None => {
-                warn!("no certificate is set: a self-signed one is served, which browsers take by hash for 14 days");
-                Certificate::self_signed(settings.address)?
-            }
-        };
+        if settings.certificate.is_none() {
+            warn!("no certificate is set: a self-signed one is served, which browsers take only by its hash");
+        }
+        let Certificate { identity, tls, hash } = Certificate::load(&settings.certificate, settings.address).await?;
         let taken = || format!("WebTransport could not take udp/{}", settings.webtransport_port);
         let address = (settings.address, settings.webtransport_port).into();
         let bind = ServerConfig::builder().with_bind_socket(webtransport::bind_socket(address).with_context(taken)?);
@@ -121,9 +118,8 @@ impl Daemon {
         let (hash_sender, hash) = watch::channel(hash);
         let mut background = JoinSet::new();
         background.spawn(serve_http(http, relay.clone(), hash));
-        if let Some(files) = settings.certificate {
-            background.spawn(reread(files, settings.reread, endpoint, tls_sender, hash_sender));
-        }
+        let (files, address) = (settings.certificate, settings.address);
+        background.spawn(renew(files, address, settings.renew, endpoint, tls_sender, hash_sender));
 
         info!("WebTransport listening on udp/{}", ports.webtransport);
         if let Some(port) = ports.websocket {
@@ -185,7 +181,9 @@ struct Certificate {
 }
 
 impl Certificate {
-    async fn read(files: &CertificateFiles) -> Result<Self> {
+    /// The one `files` hold, or without files a new self-signed one, which names `address`.
+    async fn load(files: &Option<CertificateFiles>, address: IpAddr) -> Result<Self> {
+        let Some(files) = files else { return Self::self_signed(address) };
         let identity =
             Identity::load_pemfiles(&files.cert, &files.key).await.context("the certificate was not read")?;
         Self::new(identity)
@@ -212,10 +210,11 @@ impl Certificate {
     }
 }
 
-/// Reads the certificate files every `every` and hands what they hold to both carriers and `/cert-hash`, so a renewed
-/// certificate is served without closing a session: open sessions keep the one they started with.
-async fn reread(
-    files: CertificateFiles,
+/// Loads the certificate again every `every` and hands it to both carriers and `/cert-hash`, so a renewed certificate
+/// is served without closing a session: open sessions keep the one they started with.
+async fn renew(
+    files: Option<CertificateFiles>,
+    address: IpAddr,
     every: Duration,
     endpoint: Arc<Endpoint<Server>>,
     tls: watch::Sender<Arc<rustls::ServerConfig>>,
@@ -225,8 +224,7 @@ async fn reread(
     ticker.tick().await;
     loop {
         ticker.tick().await;
-        // the files only, never a self-signed certificate, so a read in the middle of a renewal keeps the one in use
-        let certificate = match Certificate::read(&files).await {
+        let certificate = match Certificate::load(&files, address).await {
             Ok(certificate) => certificate,
             Err(error) => {
                 warn!("the certificate in use is kept: {error:#}");
