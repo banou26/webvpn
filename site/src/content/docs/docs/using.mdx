@@ -31,7 +31,7 @@ npm install @webvpn/client
 npm install @webvpn/net @webvpn/dgram
 ```
 
-Each package ships its JavaScript as an ES module, with its types. From an ES module (`"type": "module"` or a `.mts` file), the types resolve with TypeScript's `moduleResolution` set to `bundler`, `node16` or `nodenext`, and they need the `dom` lib. `@webvpn/net` and `@webvpn/dgram` describe their sockets with Node's own types, so they load `@types/node`, and with it Node's global declarations: `setTimeout`, for one, then returns a `Timeout` in the project's types.
+Each package ships its JavaScript as an ES module, with its types. `require` loads it too, in a Node that can require ES modules, and TypeScript takes that with `module` set to `node20` or `nodenext`. From an ES module (`"type": "module"` or a `.mts` file), the types resolve with TypeScript's `moduleResolution` set to `bundler`, `node16` or `nodenext`, and they need the `dom` lib. `@webvpn/net` and `@webvpn/dgram` describe their sockets with Node's own types, so they load `@types/node`, and with it Node's global declarations: `setTimeout`, for one, then returns a `Timeout` in the project's types.
 
 ## Connect to a relay
 
@@ -193,7 +193,7 @@ The stack reads the tunnel and sends on it from then on, so nothing else may. `s
 
 <Code code={sessionEndExample} lang="ts" />
 
-`openOnce(open)`, with a function such as `const open = () => connect(options)`, gives the session of an earlier call with that function, or calls it again once that session closed or its relay is about to stop. A page that asks for its session this way before each socket always has a live one.
+`openOnce(open)`, with a function such as `const open = () => connect(options)`, gives the session of an earlier call with that function, or calls it again once that session closed or its relay is about to stop. So a page that asks for its session this way before each socket goes on by itself after a relay's restart. While the relay stops and no other session opens, it gets the old one, which takes sockets until it closed.
 
 The codes a page reads in `closed`:
 
@@ -234,7 +234,7 @@ webpack and esbuild have the same setting, `resolve.alias` and `alias`. The pack
 ## What the client does not do
 
 - **It picks no relay.** `connect` opens a session with the relay its URLs name.
-- **It opens no session on its own.** A session that ended stays closed, until the page calls `connect` or `openOnce` again.
+- **It opens no session on its own.** A session that ended stays closed. A new one opens when the page calls `connect` or `openOnce`, or uses a socket of `net` or `dgram` that were given a function, also after its own `session.close()`.
 - **It keeps nothing between sessions.** A new session holds no socket and no credential of an earlier one.
 - **It shares no session between pages.** Each page or worker holds sessions of its own.
 - **It retries no request.** A request the relay does not answer in 10 seconds, or 12 for a connection, rejects with `TIMED_OUT`. Only a stack's lookup asks again, as [Sockets over a tunnel](#sockets-over-a-tunnel) says.

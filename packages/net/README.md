@@ -15,15 +15,16 @@ import { connect as openSession } from '@webvpn/client'
 import net, { setProvider } from '@webvpn/net'
 
 // the session opens at the first socket, and again once it ended; a session already open is taken too
-setProvider(() => openSession({ url: 'https://relay.example:4433', webSocketUrl: 'wss://relay.example:8443' }))
+const open = () => openSession({ url: 'https://relay.example:4433', webSocketUrl: 'wss://relay.example:8443' })
+setProvider(open)
 
 const socket = net.connect(6667, 'irc.example')
 socket.on('data', (data) => console.log(data.toString()))
 socket.write('NICK page\r\n')
 ```
 
-`createNet(session)` builds a copy of the module of its own, on that session alone. `@webvpn/dgram` given the same
-function shares its session.
+`createNet(session)` builds a copy of the module of its own, on that session alone. `@webvpn/dgram` given `open` too
+shares its session.
 
 ## Alias `net` to it
 
@@ -51,5 +52,5 @@ webpack and esbuild have the same setting, `resolve.alias` and `alias`. The pack
 - `server.close()` emits `close` once the relay closed the listener, without waiting for the accepted sockets to end.
 - `bytesWritten` counts what the relay took, not what waits in the buffer.
 - A socket option the relay refuses emits `error`. `setTypeOfService` keeps the value but does not send it.
-- A `for await` loop over a socket reads a few megabytes a second at most: in a page, the stream hands it each piece on
-  a timer. A `data` listener and `pipe` have no such limit.
+- Over the WebSocket, a `for await` loop over a socket reads a few megabytes a second at most: in a page, the stream
+  hands it each piece on a timer. A `data` listener and `pipe` have no such limit.
