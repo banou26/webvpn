@@ -33,6 +33,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::{CancellationToken, DropGuard, PollSender};
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 use webvpn_proto::mux::{self, kind, stream_type, CONTROL_STREAM};
 
@@ -121,7 +122,7 @@ const MAX_CLOSE_REASON_BYTES: usize = 123;
 /// end. Past this it keeps the newest one only, as RFC 6455 allows. A client that leaves so many unread that the
 /// relay's next frame does not fit ends its connection.
 const MAX_UNSENT_BYTES: usize = 256 * 1024;
-/// How long the writer is given to send what is queued ahead of the close, and the close.
+/// How long the writer is given to send what is queued ahead of the close, and the close, and the client to answer it.
 const WRITER_WAIT: Duration = Duration::from_secs(1);
 
 const PEER_RESET_PAYLOAD: [u8; 4] = webvpn_proto::reset::PEER_RESET.to_be_bytes();
@@ -687,36 +688,18 @@ struct Inner {
     datagram_in: AsyncMutex<mpsc::Receiver<InboundDatagram>>,
     close_tx: mpsc::Sender<(u16, String)>,
     cancel: CancellationToken,
-    /// Cancelled once the writer task ended.
+    /// Cancelled once the writer task ended, and the reader task before it.
     written: CancellationToken,
     /// Set once the client sent its WebSocket close.
     closed_by_client: Arc<AtomicBool>,
-    // A session can end without `close`; the guard then stops the tasks, which would otherwise hold the connection.
-    _cancel_guard: DropGuard,
+    /// The writer, which holds the reader. Dropped with the session, however that ends, this stops both at once: a
+    /// session that closed gave them their time in [`WsTransport::close`].
+    _tasks: AbortOnDropHandle<()>,
 }
 
 /// One client's session over the WebSocket mux.
 pub(crate) struct WsTransport {
     inner: Arc<Inner>,
-}
-
-/// The reader and writer tasks of one session.
-pub(crate) struct WsSessionTasks {
-    cancel: CancellationToken,
-    reader: tokio::task::JoinHandle<()>,
-    writer: tokio::task::JoinHandle<()>,
-}
-
-impl WsSessionTasks {
-    /// Stops both tasks at once. A session that closed gave its writer its time in `WsTransport::close`, so waiting
-    /// again here would hold the connection of a client that reads nothing a second longer.
-    pub(crate) async fn shutdown(self) {
-        self.cancel.cancel();
-        self.reader.abort();
-        self.writer.abort();
-        let _ = self.reader.await;
-        let _ = self.writer.await;
-    }
 }
 
 impl WsTransport {
@@ -891,7 +874,7 @@ pub(crate) fn spawn_session<S>(
     ws: WebSocketStream<S>,
     peer: IpAddr,
     metrics: Arc<Metrics>,
-) -> (WsTransport, WsSessionTasks)
+) -> WsTransport
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -905,7 +888,7 @@ pub(crate) fn spawn_session_with_pool<S>(
     peer: IpAddr,
     metrics: Arc<Metrics>,
     bytes: usize,
-) -> (WsTransport, WsSessionTasks)
+) -> WsTransport
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -917,7 +900,7 @@ fn spawn_with_session_budget<S>(
     peer: IpAddr,
     metrics: Arc<Metrics>,
     session_budget: Arc<ByteBudget>,
-) -> (WsTransport, WsSessionTasks)
+) -> WsTransport
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -935,16 +918,6 @@ where
     let datagram_pool = ByteBudget::new(DATAGRAM_IN_BYTES);
     let held_rose = Arc::new(Notify::new());
 
-    let writer = tokio::spawn(writer_task(
-        ws_sink,
-        priority_rx,
-        bulk_rx,
-        close_rx,
-        terminals.clone(),
-        send_states.clone(),
-        cancel.clone(),
-        written.clone().drop_guard(),
-    ));
     let reader = tokio::spawn(reader_task(
         ws_stream,
         inbound.clone(),
@@ -957,8 +930,19 @@ where
         cancel.clone(),
         closed_by_client.clone(),
     ));
+    let writer = tokio::spawn(writer_task(
+        ws_sink,
+        priority_rx,
+        bulk_rx,
+        close_rx,
+        terminals.clone(),
+        send_states.clone(),
+        cancel.clone(),
+        written.clone().drop_guard(),
+        AbortOnDropHandle::new(reader),
+    ));
 
-    let transport = WsTransport {
+    WsTransport {
         inner: Arc::new(Inner {
             peer,
             priority_tx,
@@ -974,12 +958,10 @@ where
             close_tx,
             written,
             closed_by_client,
-            _cancel_guard: cancel.clone().drop_guard(),
-            cancel: cancel.clone(),
+            cancel,
+            _tasks: AbortOnDropHandle::new(writer),
         }),
-    };
-    let tasks = WsSessionTasks { cancel, reader, writer };
-    (transport, tasks)
+    }
 }
 
 /// Stops routing the stream's upload and drops what the session holds of it, marks its send side so the download stops
@@ -1155,6 +1137,9 @@ async fn reader_task<S>(
         state.reset();
     }
     cancel.cancel();
+    // Read on until the client answered the close: a connection dropped with bytes unread, or that some reach later, is
+    // reset, and the reset drops what is still on its way to the client, the `Bye` and the close.
+    while let Some(Ok(_)) = ws_stream.next().await {}
 }
 
 /// Gives a stream back the share of its lane that a DATA frame held, which the writer took off it.
@@ -1177,6 +1162,7 @@ async fn writer_task<S>(
     send_states: SendStates,
     cancel: CancellationToken,
     _written: DropGuard,
+    reader: AbortOnDropHandle<()>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1312,6 +1298,8 @@ async fn writer_task<S>(
     // bounded, since a client that reads nothing never takes what is written ahead of the close
     let _ = tokio::time::timeout(WRITER_WAIT, ws_sink.close()).await;
     cancel.cancel();
+    // the connection is dropped once both tasks ended
+    let _ = reader.await;
 }
 
 #[cfg(test)]
@@ -1346,13 +1334,13 @@ mod tests {
 
     async fn ws_pair() -> (WsTransport, Client) {
         let (server, client) = ws_ends().await;
-        let (transport, _tasks) = spawn_session(server, LOCALHOST, Arc::default());
+        let transport = spawn_session(server, LOCALHOST, Arc::default());
         (transport, client)
     }
 
     async fn ws_pair_with(pool: Arc<ByteBudget>, metrics: Arc<Metrics>) -> (WsTransport, Client) {
         let (server, client) = ws_ends().await;
-        let (transport, _tasks) = spawn_with_session_budget(server, LOCALHOST, metrics, pool);
+        let transport = spawn_with_session_budget(server, LOCALHOST, metrics, pool);
         (transport, client)
     }
 
@@ -1545,7 +1533,7 @@ mod tests {
             // As a kernel's send buffer under a small bound does, the connection holds 16 KiB the client did not read.
             let unsent = 16 * 1024;
             let (server, mut client) = ws_ends_holding(unsent).await;
-            let (transport, _tasks) = spawn_session(server, LOCALHOST, Arc::default());
+            let transport = spawn_session(server, LOCALHOST, Arc::default());
             let (busy, window) = (3, INITIAL_STREAM_WINDOW as usize);
             let (mut sends, mut recvs) = (Vec::new(), Vec::new());
             let mut fresh_id = 0;
@@ -1585,7 +1573,7 @@ mod tests {
     async fn busy_streams_take_turns_on_the_bulk_lane_one_frame_each() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (server, mut client) = ws_ends_holding(16 * 1024).await;
-            let (transport, _tasks) = spawn_session(server, LOCALHOST, Arc::default());
+            let transport = spawn_session(server, LOCALHOST, Arc::default());
             let (mut sends, mut recvs) = (Vec::new(), Vec::new());
             for _ in 0..4 {
                 let (send, recv) = transport.open_bi().await.unwrap();
@@ -2221,7 +2209,7 @@ mod tests {
     async fn the_pongs_a_client_leaves_unread_are_bounded_and_the_last_ping_is_answered() {
         const PINGS: u32 = 16 * 1024;
         let (server, mut client) = ws_ends_holding(16 * 1024).await;
-        let (transport, _tasks) = spawn_session(server, LOCALHOST, Arc::default());
+        let transport = spawn_session(server, LOCALHOST, Arc::default());
         let (_control, mut requests) = transport.control_stream().await.unwrap();
         let before = testing::live();
         for ping in 0..PINGS {
@@ -2250,7 +2238,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_whose_unread_pongs_leave_no_room_for_a_frame_loses_its_session() {
         let (server, mut client) = ws_ends_holding(16 * 1024).await;
-        let (transport, _tasks) = spawn_session(server, LOCALHOST, Arc::default());
+        let transport = spawn_session(server, LOCALHOST, Arc::default());
         let (mut control, mut requests) = transport.control_stream().await.unwrap();
         for _ in 0..4096 {
             client.send(Message::Ping(vec![0; 125].into())).await.unwrap();
@@ -2589,10 +2577,9 @@ mod tests {
     async fn close_sends_the_session_code_and_reason_before_the_tasks_stop() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (server, mut client) = ws_ends().await;
-            let (transport, tasks) = spawn_session(server, LOCALHOST, Arc::default());
+            let transport = spawn_session(server, LOCALHOST, Arc::default());
             transport.close(close::RESTARTING, "the relay is stopping").await;
             drop(transport);
-            tasks.shutdown().await;
             let frame = next_close(&mut client).await;
             assert_eq!(u16::from(frame.code), 4004);
             assert_eq!(frame.reason.as_str(), "the relay is stopping");
@@ -2628,6 +2615,42 @@ mod tests {
         })
         .await
         .expect("the client never saw the session end");
+    }
+
+    // As when the policy's code panics: nothing gave the writer its time then, and here it waits on the client.
+    #[tokio::test]
+    async fn dropping_the_transport_lets_go_of_a_client_that_reads_nothing() {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (server, mut client) = ws_ends_holding(MAX_DATA_PAYLOAD).await;
+            let transport = spawn_session(server, LOCALHOST, Arc::default());
+            let (mut send, recv) = transport.open_bi().await.unwrap();
+            // The second frame finds room once the writer took the first, which the connection cannot hold.
+            send.write_all(&vec![1; 2 * MAX_DATA_PAYLOAD]).await.unwrap();
+            drop((send, recv, transport));
+            while client.send(Message::Binary(vec![2].into())).await.is_ok() {}
+        })
+        .await
+        .expect("the connection is still held");
+    }
+
+    // A connection dropped while the client still sends is reset, and the reset drops what is on its way to the client.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_keeps_the_connection_until_the_client_answered_it_or_a_second_passed() {
+        for answers in [true, false] {
+            let (transport, mut client) = ws_pair().await;
+            let start = tokio::time::Instant::now();
+            let closing = tokio::spawn(async move { transport.close(close::RESTARTING, "a restart").await });
+            tokio::time::sleep(WRITER_WAIT / 2).await;
+            // Part of an upload that was on its way.
+            send_frame(&mut client, kind::DATA, 1, b"late").await;
+            assert!(!closing.is_finished());
+            if answers {
+                assert_eq!(u16::from(next_close(&mut client).await.code), 4004);
+                assert!(client.next().await.is_none());
+            }
+            closing.await.unwrap();
+            assert_eq!(start.elapsed().as_millis() / 100, if answers { 5 } else { 10 });
+        }
     }
 
     #[tokio::test]

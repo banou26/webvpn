@@ -242,11 +242,8 @@ async fn connection<P: Policy>(
             return;
         }
     };
-    let (transport, tasks) = ws::spawn_session(ws, peer, relay.shared_metrics());
+    let transport = ws::spawn_session(ws, peer, relay.shared_metrics());
     relay.serve_setup(transport, UdpCarrier::UniStreamRequired, setup).await;
-    // Only after the session, whose close gave the writer a second to send it: a writer that still waits on a client
-    // reading nothing is stopped then instead of holding the connection.
-    tasks.shutdown().await;
 }
 
 /// The TLS handshake, the request head, then the WebSocket upgrade, or `None` once a plain request was answered.
@@ -469,11 +466,8 @@ mod tests {
         let (relay, peer) = (relay.clone(), [127, 0, 0, 1].into());
         let setup = relay.pending(peer).expect("a place among the sessions setting up");
         let metrics = relay.shared_metrics();
-        let (transport, tasks) = ws::spawn_session_with_pool(server, peer, metrics, pool);
-        tokio::spawn(async move {
-            relay.serve_setup(transport, UdpCarrier::UniStreamRequired, setup).await;
-            tasks.shutdown().await;
-        });
+        let transport = ws::spawn_session_with_pool(server, peer, metrics, pool);
+        tokio::spawn(async move { relay.serve_setup(transport, UdpCarrier::UniStreamRequired, setup).await });
         Client { ws: client, control: Vec::new() }
     }
 
