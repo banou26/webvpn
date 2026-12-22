@@ -98,10 +98,11 @@ pub(crate) struct RegisterSocket {
     pub refused: Box<dyn FnOnce(Refusal) + Send>,
 }
 
-/// The part of a session's setup the carrier started: the place it holds among sessions still setting up, and when
-/// setup must be over.
+/// The part of a session's setup the carrier started: the place it holds among sessions still setting up, its part of
+/// its visitor's share of them, for a client that showed its address to be its own, and when setup must be over.
 pub(crate) struct Setup {
     pub permit: OwnedSemaphorePermit,
+    pub share: Option<OwnedSemaphorePermit>,
     pub deadline: Instant,
 }
 
@@ -163,7 +164,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
         }
         closing = cut(&relay) => Err(closing),
     };
-    drop(setup.permit);
+    drop((setup.permit, setup.share));
     if let Err(closing) = greeted {
         return closing.close(&*transport, control.as_mut().map(|(send, _)| send)).await;
     }
@@ -1240,6 +1241,7 @@ mod tests {
             let setup_slots = Arc::new(Semaphore::new(1));
             let setup = Setup {
                 permit: setup_slots.clone().try_acquire_owned().unwrap(),
+                share: None,
                 deadline: Instant::now() + SETUP_TIME,
             };
             let ended = tokio::spawn(run(Arc::new(transport), policy.clone(), relay.clone(), auth, udp_carrier, setup));

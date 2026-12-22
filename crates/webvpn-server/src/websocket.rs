@@ -86,8 +86,9 @@ type Upgraded = WebSocketStream<Prefixed<Either<TlsStream<TcpStream>, TcpStream>
 ///   connection's receive window at most 4 MiB for its life;
 /// - has what waits unsent bounded near 128 KiB (`TCP_NOTSENT_LOWAT`), on Linux and Android;
 /// - takes a place among the sessions setting up as it is accepted, before anything is read from it, and is dropped
-///   when [`Config::max_pending_sessions`](crate::Config::max_pending_sessions) are setting up already, for the
-///   client to try again later;
+///   when [`Config::max_pending_sessions`](crate::Config::max_pending_sessions) are setting up already, or a quarter of
+///   that from its address, for the client to try again later. Behind something that ends TLS for the relay and dials
+///   it from another address than a loopback one, every client comes from that address, and they share its part;
 /// - has [`Config::setup_timeout`](crate::Config::setup_timeout) from its accept for the TLS handshake, the request
 ///   head, the WebSocket upgrade and the session's hello exchange, and is dropped past it, or closed with
 ///   `PROTOCOL_ERROR` once upgraded;
@@ -133,7 +134,7 @@ pub async fn serve<P: Policy>(relay: Relay<P>, listener: TcpListener, options: O
             reset_receive_mark(&tcp);
         }
         // Turned away before a task or a buffer is spent on it; the client's retry recovers.
-        let Some(setup) = relay.pending() else {
+        let Some(setup) = relay.pending(peer.ip()) else {
             continue;
         };
         let tls = options.tls.as_ref().map(|tls| tls.borrow().clone());
@@ -450,8 +451,9 @@ mod tests {
         let (server, client) = tokio::io::duplex(unsent);
         let server = WebSocketStream::from_raw_socket(server, Role::Server, Some(ws::websocket_config())).await;
         let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-        let (relay, setup) = (relay.clone(), relay.pending().expect("a place among the sessions setting up"));
-        let (peer, metrics) = ([127, 0, 0, 1].into(), relay.shared_metrics());
+        let (relay, peer) = (relay.clone(), [127, 0, 0, 1].into());
+        let setup = relay.pending(peer).expect("a place among the sessions setting up");
+        let metrics = relay.shared_metrics();
         let (transport, tasks) = ws::spawn_session_with_pool(server, peer, metrics, pool);
         tokio::spawn(async move {
             relay.serve_setup(transport, UdpCarrier::UniStreamRequired, setup).await;

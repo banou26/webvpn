@@ -16,6 +16,7 @@ use crate::hairpin::Hairpin;
 use crate::metrics::Metrics;
 use crate::policy::{Auth, Policy};
 use crate::session::{self, Setup, UdpCarrier};
+use crate::share::Shares;
 use crate::transport::Transport;
 use crate::tunnel::Forwarder;
 
@@ -47,10 +48,15 @@ pub struct Config {
     /// the forwarder's network must send on to the IP tunnel that holds the port (see
     /// [`Forwarder::public_ports`](crate::Forwarder::public_ports)); a UDP socket's there is refused.
     pub own_addresses: Vec<IpAddr>,
-    /// Sessions the relay holds in setup at once, from the client's arrival to its hello. A client that arrives
-    /// while that many are setting up is turned away at once: the WebSocket listener drops its connection before
-    /// reading anything, the WebTransport acceptor refuses it at the QUIC level, and [`Relay::serve`] closes the
-    /// session with `SESSION_LIMIT`.
+    /// Sessions the relay holds in setup at once, from the client's arrival to its hello. A client that arrives while
+    /// that many are setting up is turned away at once: the WebSocket listener drops its connection before reading
+    /// anything, the WebTransport acceptor refuses it at the QUIC level, and [`Relay::serve`] closes the session with
+    /// `SESSION_LIMIT`.
+    ///
+    /// One address, or one IPv6 /64, holds a quarter of the places at the most, and a loopback address any number. A
+    /// WebTransport client that has not shown its address to be its own counts apart, a sixteenth of the places for one
+    /// address. While that is taken, or half of all places are, it is first asked to show it, which takes it a round
+    /// trip.
     pub max_pending_sessions: usize,
     /// How long a session's setup may take, from the client's arrival (for a carrier of your own, from its call to
     /// [`Relay::serve`]) to its hello. A session past it is closed with `PROTOCOL_ERROR`.
@@ -270,6 +276,14 @@ struct Inner<P> {
     shared: Arc<Shared>,
     /// One permit for each session still setting up.
     setup_slots: Arc<Semaphore>,
+    /// How many of those one visitor may hold.
+    setup_shares: Shares,
+    /// How many of those may be held by clients that named one address and have not shown it to be their own.
+    #[cfg(feature = "webtransport")]
+    setup_claims: Shares,
+    /// The permits left under which such a client takes none: half of them.
+    #[cfg(feature = "webtransport")]
+    crowded_at: usize,
     /// Holds a token for each session from its admission until it ends.
     sessions: TaskTracker,
 }
@@ -284,11 +298,16 @@ impl<P: Policy> Relay<P> {
     /// A relay that admits sessions under `policy` and runs them as `config` says. It serves nothing until a carrier
     /// hands it a session.
     pub fn new(policy: P, config: Config) -> Self {
-        let setup_slots = Arc::new(Semaphore::new(config.max_pending_sessions.min(Semaphore::MAX_PERMITS)));
+        let places = config.max_pending_sessions.min(Semaphore::MAX_PERMITS);
         Self(Arc::new(Inner {
             policy,
             shared: Shared::new(config),
-            setup_slots,
+            setup_slots: Arc::new(Semaphore::new(places)),
+            setup_shares: Shares::new((places / 4).max(1)),
+            #[cfg(feature = "webtransport")]
+            setup_claims: Shares::new((places / 16).max(1)),
+            #[cfg(feature = "webtransport")]
+            crowded_at: places / 2,
             sessions: TaskTracker::new(),
         }))
     }
@@ -358,8 +377,8 @@ impl<P: Policy> Relay<P> {
     ///
     /// The session is closed with:
     /// - `RESTARTING` once [`stop`](Self::stop) was called, before the policy is asked;
-    /// - `SESSION_LIMIT` when [`Config::max_pending_sessions`] sessions are setting up already, and with the policy's
-    ///   message when [`Policy::admit`] refuses it;
+    /// - `SESSION_LIMIT` when [`Config::max_pending_sessions`] sessions are setting up already, or a quarter of that
+    ///   from the client's address, and with the policy's message when [`Policy::admit`] refuses it;
     /// - `HELD_UPLOAD` over WebTransport when the session kept more window than its share of
     ///   [`Config::max_held_upload_bytes`] for about 3 seconds while the relay was short of it;
     /// - `PROTOCOL_ERROR` when its setup, from this call to the client's hello, takes longer than
@@ -373,7 +392,7 @@ impl<P: Policy> Relay<P> {
     /// Nothing is returned: what ended a session is logged at debug level, names no client, and is counted by reason in
     /// the metrics ([`Ended`](crate::Ended)).
     pub async fn serve<T: Transport>(&self, transport: T, carrier: UdpCarrier) {
-        let Some(setup) = self.pending() else {
+        let Some(setup) = self.pending(transport.remote_ip()) else {
             let reason = "the relay holds as many sessions in setup as it allows";
             return session::refuse(&transport, close::SESSION_LIMIT, reason).await;
         };
@@ -383,10 +402,32 @@ impl<P: Policy> Relay<P> {
     /// A place among the sessions still setting up, with a deadline [`Config::setup_timeout`] from now. A built-in
     /// carrier takes it as a client arrives, before its own handshake, and hands it to
     /// [`serve_setup`](Self::serve_setup), so the place and the deadline cover the handshake too. `None` when
-    /// [`Config::max_pending_sessions`] are setting up: the carrier then turns the client away.
-    pub(crate) fn pending(&self) -> Option<Setup> {
-        let permit = self.0.setup_slots.clone().try_acquire_owned().ok()?;
-        Some(Setup { permit, deadline: Instant::now() + self.0.shared.config.setup_timeout })
+    /// [`Config::max_pending_sessions`] are setting up, or a quarter of that from `peer`: the carrier then turns the
+    /// client away.
+    pub(crate) fn pending(&self, peer: IpAddr) -> Option<Setup> {
+        self.place(&self.0.setup_shares, peer)
+    }
+
+    /// [`pending`](Self::pending) for a client that has not shown that the address `named` is its own, which counts
+    /// apart, or anyone could take another's part by naming it. `None` when half of the places are taken, or a
+    /// sixteenth of them by such clients that named the same address: the carrier then has the client show it.
+    #[cfg(feature = "webtransport")]
+    pub(crate) fn pending_unproven(&self, named: IpAddr) -> Option<Setup> {
+        if self.0.setup_slots.available_permits() <= self.0.crowded_at {
+            return None;
+        }
+        self.place(&self.0.setup_claims, named)
+    }
+
+    fn place(&self, shares: &Shares, peer: IpAddr) -> Option<Setup> {
+        let relay = &*self.0;
+        // every client of a relay on this computer, or behind a proxy here, comes from it, so they share all the places
+        let share = match peer.to_canonical().is_loopback() {
+            true => None,
+            false => Some(shares.of(peer).try_acquire_owned().ok()?),
+        };
+        let permit = relay.setup_slots.clone().try_acquire_owned().ok()?;
+        Some(Setup { permit, share, deadline: Instant::now() + relay.shared.config.setup_timeout })
     }
 
     /// [`serve`](Self::serve) with the place and deadline a carrier took itself, from [`pending`](Self::pending).
@@ -650,6 +691,36 @@ mod tests {
         within(first).await.unwrap();
         // The place the silent client held is free again.
         open(&relay).await;
+    }
+
+    #[test]
+    fn one_address_takes_a_quarter_of_the_setup_places_and_this_computer_s_any_number() {
+        let relay = Relay::new(Basic::default(), Config { max_pending_sessions: 8, ..Config::default() });
+        let at = |last| relay.pending(IpAddr::from([198, 51, 100, last]));
+        let mut first = vec![at(1), at(1)];
+        assert!(first.iter().all(Option::is_some) && at(1).is_none(), "one address took more than a quarter");
+        first.pop();
+        first.push(at(1));
+        assert!(first[1].is_some(), "a place given back is not free for its address");
+        let second = [at(2), at(2)];
+        assert!(second.iter().all(Option::is_some), "another address has no part of its own");
+        let here: Vec<_> = ["127.0.0.1", "::1", "::ffff:127.0.0.1", "127.0.0.1"].map(|ip| ip.parse().unwrap()).into();
+        let here: Vec<_> = here.into_iter().map(|ip| relay.pending(ip)).collect();
+        assert!(here.iter().all(Option::is_some), "a loopback address was held to a quarter");
+        assert!(at(3).is_none() && relay.pending(IpAddr::from([127, 0, 0, 1])).is_none(), "a ninth of eight places");
+    }
+
+    #[cfg(feature = "webtransport")]
+    #[test]
+    fn a_client_that_only_names_an_address_takes_none_of_its_part_and_none_past_half_of_the_places() {
+        let relay = Relay::new(Basic::default(), Config { max_pending_sessions: 32, ..Config::default() });
+        let named = |last| relay.pending_unproven(IpAddr::from([198, 51, 100, last]));
+        let claims = [named(1), named(1)];
+        assert!(claims.iter().all(Option::is_some) && named(1).is_none(), "one named address took over a sixteenth");
+        let own: Vec<_> = (0..9).map(|_| relay.pending(IpAddr::from([198, 51, 100, 1]))).collect();
+        assert_eq!(own.iter().flatten().count(), 8, "the address does not have its own quarter");
+        let others: Vec<_> = (2..32).map(named).collect();
+        assert_eq!(others.iter().flatten().count(), 6, "clients that proved nothing hold more than half with the rest");
     }
 
     #[tokio::test(start_paused = true)]

@@ -5,10 +5,9 @@
 //! reads no name, and the second compares the answer's question with the one it sent without reading it as a name.
 //! The relay keeps nothing and logs nothing of a lookup on any of them.
 
-use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex, Weak};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -20,6 +19,7 @@ use webvpn_proto::ErrorCode;
 use crate::metrics::{Counter, Metrics};
 use crate::plain_dns;
 use crate::policy::Refusal;
+use crate::share::Shares;
 use crate::system_dns;
 
 /// Where a relay looks its clients' names up, in [`Config::dns`](crate::Config::dns). A client asks with a whole DNS
@@ -94,7 +94,7 @@ enum Upstream {
 pub(crate) struct Resolver {
     upstream: Upstream,
     slots: Arc<Semaphore>,
-    visitors: Mutex<HashMap<IpAddr, Weak<Semaphore>>>,
+    visitors: Shares,
 }
 
 impl Resolver {
@@ -119,21 +119,12 @@ impl Resolver {
     }
 
     fn with(upstream: Upstream) -> Self {
-        Self { upstream, slots: Arc::new(Semaphore::new(MAX_LOOKUPS)), visitors: Mutex::default() }
+        Self { upstream, slots: Arc::new(Semaphore::new(MAX_LOOKUPS)), visitors: Shares::new(MAX_VISITOR_LOOKUPS) }
     }
 
-    /// The lookups one visitor may have at the resolver at once, shared by every session from its address. It is
-    /// kept only while one of those sessions holds it.
+    /// The lookups one visitor may have at the resolver at once, shared by every session from its address.
     pub fn visitor_slots(&self, ip: IpAddr) -> Arc<Semaphore> {
-        let mut visitors = self.visitors.lock().unwrap();
-        visitors.retain(|_, slots| slots.strong_count() > 0);
-        let visitor = visitor(ip);
-        if let Some(slots) = visitors.get(&visitor).and_then(Weak::upgrade) {
-            return slots;
-        }
-        let slots = Arc::new(Semaphore::new(MAX_VISITOR_LOOKUPS));
-        visitors.insert(visitor, Arc::downgrade(&slots));
-        slots
+        self.visitors.of(ip)
     }
 
     /// The resolver's whole answer to `query`, or `None` when it gave none in time. The caller refuses a query over
@@ -202,17 +193,6 @@ pub(crate) fn check_query(query: &[u8], metrics: &Metrics) -> Result<(), Refusal
     Err(Refusal::new(ErrorCode::REFUSED, "a DNS query holds at most 512 bytes"))
 }
 
-// IPv4 as it is, IPv6 as its /64: a client may take any address in its /64, so all of them are one visitor
-fn visitor(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-        }
-    }
-}
-
 // a name is walked by its length bytes and never read, and a pointer always ends one
 fn past_name(message: &[u8], mut at: usize) -> Option<usize> {
     loop {
@@ -250,7 +230,7 @@ mod tests {
     use crate::plain_dns::tests::{self as plain, Server};
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Condvar;
+    use std::sync::{Condvar, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -373,23 +353,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the resolver saw {} lookups, not {lookups}, in {:?}", seen.load(Ordering::SeqCst), started.elapsed());
-    }
-
-    #[test]
-    fn a_visitor_is_every_session_from_one_address_kept_only_while_one_holds_it() {
-        let dns = Resolver::new(&Dns::Https(String::new()));
-        let first = dns.visitor_slots(IpAddr::from([198, 51, 100, 60]));
-        assert!(Arc::ptr_eq(&first, &dns.visitor_slots(IpAddr::from([198, 51, 100, 60]))));
-        assert!(Arc::ptr_eq(&first, &dns.visitor_slots("::ffff:198.51.100.60".parse().unwrap())));
-        assert!(!Arc::ptr_eq(&first, &dns.visitor_slots(IpAddr::from([198, 51, 100, 61]))));
-        let v6 = dns.visitor_slots("2001:db8:1:2::7".parse().unwrap());
-        assert!(Arc::ptr_eq(&v6, &dns.visitor_slots("2001:db8:1:2:ffff::9".parse().unwrap())));
-        assert!(!Arc::ptr_eq(&v6, &dns.visitor_slots("2001:db8:1:3::7".parse().unwrap())));
-
-        drop((first, v6));
-        let _next = dns.visitor_slots(IpAddr::from([198, 51, 100, 62]));
-        let visitors = dns.visitors.lock().unwrap();
-        assert_eq!(visitors.keys().collect::<Vec<_>>(), [&IpAddr::from([198, 51, 100, 62])]);
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ mod plain_dns;
 mod policy;
 mod relay;
 mod session;
+mod share;
 mod system_dns;
 mod tcp;
 #[cfg(test)]

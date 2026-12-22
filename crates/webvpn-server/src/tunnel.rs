@@ -760,6 +760,7 @@ mod tests {
         let policy = Metered::default();
         let setup = Setup {
             permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            share: None,
             deadline: Instant::now() + WAIT,
         };
         let ended =

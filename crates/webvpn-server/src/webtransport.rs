@@ -354,8 +354,10 @@ impl Transport for WtTransport {
 /// ([`Config::max_pending_sessions`](crate::Config::max_pending_sessions)), and its QUIC and HTTP/3 handshakes count
 /// against [`Config::setup_timeout`](crate::Config::setup_timeout) with the hello exchange: a client still in its
 /// handshake at the deadline is dropped. An arrival is refused at the QUIC level, which a browser's dial
-/// reports at once, while every place is taken and from the moment [`Relay::stop`] is called. Every accepted session
-/// goes to the relay, which admits it or closes it with its code: see [`Relay::serve`].
+/// reports at once, while every place is taken, or its address's part of them, and from the moment [`Relay::stop`] is
+/// called. While half of the places are taken, or a sixteenth by arrivals that named its address, an arrival first
+/// shows that the address is its own, which takes it a round trip (QUIC's Retry). Every accepted session goes to the
+/// relay, which admits it or closes it with its code: see [`Relay::serve`].
 ///
 /// Make `endpoint` from [`server_config`]. The relay bounds what each client may send it unread, toward
 /// [`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes), from the window that config grants at the
@@ -385,7 +387,19 @@ pub async fn serve<P: Policy>(relay: Relay<P>, endpoint: Arc<Endpoint<Server>>) 
             incoming = endpoint.accept() => incoming,
             () = &mut done => break,
         };
-        let setup = if relay.stopping() { None } else { relay.pending() };
+        let peer = incoming.remote_address().ip();
+        let setup = if relay.stopping() {
+            None
+        } else if incoming.remote_address_validated() {
+            relay.pending(peer)
+        } else if let Some(setup) = relay.pending_unproven(peer) {
+            Some(setup)
+        } else {
+            // a first packet may name an address that is not its sender's: this one is asked to come again with what is
+            // sent there
+            incoming.retry();
+            continue;
+        };
         match setup {
             Some(setup) => {
                 connections.spawn(connection(relay.clone(), incoming, setup));
@@ -831,6 +845,33 @@ mod tests {
         within(silent.closed()).await;
         assert!(start.elapsed() >= SETUP, "dropped after {:?}", start.elapsed());
         // the place is free again
+        served.open().await;
+    }
+
+    /// The first datagram of a new client's connection, which is all that a sender with a false address ever sends.
+    async fn first_packet(hash: &Sha256Digest) -> Vec<u8> {
+        let socket = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
+        let client = quinn::Endpoint::client(loopback()).unwrap();
+        let config = client_config(hash).quic_config().clone();
+        let _connecting = client.connect_with(config, socket.local_addr().unwrap(), "localhost").unwrap();
+        let mut packet = [0; 2048];
+        let size = within(socket.recv(&mut packet)).await.unwrap();
+        packet[..size].to_vec()
+    }
+
+    #[tokio::test]
+    async fn first_packets_nobody_answers_for_leave_half_of_the_setup_places_to_clients_that_do() {
+        const PLACES: usize = 16;
+        let served = served(Basic::default(), Config { max_pending_sessions: PLACES, ..Config::default() });
+        let sender = std::net::UdpSocket::bind(loopback()).unwrap();
+        for _ in 0..PLACES {
+            sender.send_to(&first_packet(&served.hash).await, served.address).unwrap();
+        }
+        let free = || std::iter::from_fn(|| served.relay.pending(loopback().ip())).collect::<Vec<_>>().len();
+        settled("the first packets were not taken in", || free() == PLACES / 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(free(), PLACES / 2, "first packets nobody answers for take more than half of the places");
+        // a client that answers what is sent to it still opens its session
         served.open().await;
     }
 
