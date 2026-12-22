@@ -409,7 +409,7 @@ An accept loop of your own stops taking clients once `relay.stopping()` is true.
 
 - **It reads no environment variable.** The settings are the `Config` and the policy the program builds.
 - **It looks up no name unless told.** Lookups are off until the program sets `Config::dns` to one of its three forms.
-- **It logs no address.** It logs through `tracing`, and nothing it logs names a client. The program chooses the subscriber.
+- **It logs no address.** It logs through `tracing`, and nothing it logs names a client. The program chooses the subscriber. One line of the QUIC library below it does name one: when a send fails, quinn-udp warns with the client's address, under the target `quinn_udp`. `webvpnd` leaves that target out of its log.
 - **It keeps no state between relays.** Each relay has its own sessions and its own counts, and writes nothing to disk. A new relay starts from nothing.
 - **It installs no signal handler.** The program waits for the signal it stops on, and calls `stop`.
 - **It raises no limit.** A TCP connection a client holds takes two open files, a listener or a UDP socket one, and the connection of a session over the WebSocket one, in setup too, so a program that holds many raises its open-files limit itself, as `webvpnd` does. [On Windows](#on-windows) the program asks for timers of a millisecond itself.
