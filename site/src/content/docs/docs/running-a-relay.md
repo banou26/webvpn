@@ -160,7 +160,7 @@ openssl rand -hex 16
 
 `WEBVPN_ALLOW_PRIVATE_TARGETS=true` lifts the first rule: clients also reach private, local and reserved addresses, such as the other machines on the relay's network. It is for a relay on a network you trust.
 
-`WEBVPN_CREDENTIALS` lifts the last rule. The relay's hello tells each client that a credential is required. Until the client presents one from the list, the relay answers its socket requests and its lookups with `AUTH_REQUIRED`. A credential not on the list is answered `AUTH_FAILED`, and the session stays as it was. A session with none accepted within 15 seconds of its client's arrival, or with ten refused before the first accepted one, is closed. The other rules still apply.
+`WEBVPN_CREDENTIALS` lifts the last rule. The relay's hello tells each client that a credential is required. Until the client presents one from the list, the relay answers its socket requests and its lookups with `AUTH_REQUIRED`. A credential not on the list is answered `AUTH_FAILED`, and the session stays as it was. A session with none accepted within 15 seconds of its client's arrival is closed. The other rules still apply.
 
 ### Own addresses
 

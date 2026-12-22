@@ -178,11 +178,11 @@ A credential is opaque to the protocol: the relay's operator defines its bytes a
 `Auth` at any time and again later, for example with a renewed credential. `Ok` means the session now carries that
 identity. `Error` leaves the session exactly as it was. `AuthClear` returns the session to no identity.
 
-A relay that requires a credential may close a session with `PROTOCOL_ERROR` when it accepted none within the session's
-setup time, or refused several before the first one it accepted.
-
 A relay may then close what the session could not open without its identity: a listener, a UDP socket or a tunnel.
 It tells each one with `Closed` and `AUTH_REQUIRED`, after the `Ok` that answers `AuthClear`.
+
+A relay that requires a credential may close a session with `PROTOCOL_ERROR` when it accepted none within the session's
+setup time.
 
 A credential, like every request body, fits one client frame: it holds at most 4092 bytes, the frame's 4096 less the
 `id`.

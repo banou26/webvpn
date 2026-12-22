@@ -141,10 +141,6 @@ const NOT_TAKEN: &str = "the relay does not take this request";
 /// The reason a session closed for the relay's bound on held upload carries, for a person.
 pub(crate) const HELD_OVER: &str = "the session kept more of the relay's budget for upload than its share";
 
-/// The credentials a client may have refused on a relay that requires one, before the first accepted one. A short one is
-/// guessed at the speed of new sessions then, not at that of one session's requests.
-const MAX_REFUSED_CREDENTIALS: u32 = 10;
-
 /// How long the relay gives its `Bye` to reach the client before it closes the session anyway. It covers the wait for
 /// room in the reply queue, the write and [`SendHalf::deliver`] together, so a client that reads nothing, or that
 /// does not end the session once it read the `Bye`, holds a closing session no longer. A client that reads ends the
@@ -221,7 +217,6 @@ pub(crate) async fn run<T: Transport, S: Session>(
         auth,
         authenticated: false,
         accepted: CancellationToken::new(),
-        refused: 0,
         register,
         lookups: JoinSet::new(),
         answers: Arc::new(Semaphore::new(WAITING_ANSWERS_BYTES)),
@@ -542,8 +537,6 @@ struct State<T: Transport, S: Session> {
     authenticated: bool,
     /// Cancelled once a credential was accepted, for good.
     accepted: CancellationToken,
-    /// The credentials refused before that.
-    refused: u32,
     sockets: Registry<S::Permit>,
     /// Given to each listener, for the connections it accepts.
     register: mpsc::Sender<RegisterSocket>,
@@ -610,9 +603,6 @@ impl<T: Transport, S: Session> State<T, S> {
         if let Some(reply) = reply {
             self.handle.reply(reply).await;
         }
-        if self.auth == Auth::Required && self.refused == MAX_REFUSED_CREDENTIALS {
-            return Err(Closing::NO_CREDENTIAL);
-        }
         Ok(())
     }
 
@@ -629,7 +619,6 @@ impl<T: Transport, S: Session> State<T, S> {
                 RelayPacket::Ok { id }
             }
             Err(refusal) => {
-                self.refused += u32::from(!self.accepted.is_cancelled());
                 metrics.count(Counter::AuthRefused);
                 error(id, refusal)
             }
@@ -1624,7 +1613,9 @@ mod tests {
         let past = SETUP_TIME + Duration::from_secs(1);
         let asked = |id| ClientPacket::TcpConnect { id, remote: address(SITE) };
         let mut harness = Harness::open(Config::default(), Auth::Required).await;
-        assert_eq!(harness.codes([asked(1)]).await, [(1, ErrorCode::AUTH_REQUIRED)]);
+        let refused = ClientPacket::Auth { id: 2, credential: b"another".to_vec() };
+        let codes = [(1, ErrorCode::AUTH_REQUIRED), (2, ErrorCode::CAPACITY)];
+        assert_eq!(harness.codes([asked(1), refused]).await, codes);
         tokio::time::advance(past).await;
         assert_eq!(testing::bye(&mut harness.control, &mut harness.client).await.0, close::PROTOCOL_ERROR);
 
@@ -1645,24 +1636,6 @@ mod tests {
             }
             tokio::time::advance(past).await;
             assert_eq!(harness.ask(ClientPacket::TcpClose { id: 3, socket: 9 }).await, RelayPacket::Ok { id: 3 });
-        }
-    }
-
-    #[tokio::test]
-    async fn a_relay_that_requires_a_credential_closes_a_session_at_the_tenth_refused_before_one_is_accepted() {
-        let refused = |id| ClientPacket::Auth { id, credential: b"another".to_vec() };
-        let mut harness = Harness::open(Config::default(), Auth::Required).await;
-        assert_eq!(harness.codes((1..=10).map(refused)).await.len(), 10, "each is answered");
-        assert_eq!(testing::bye(&mut harness.control, &mut harness.client).await.0, close::PROTOCOL_ERROR);
-
-        for auth in [Auth::Required, Auth::Optional] {
-            let mut harness = Harness::open(Config::default(), auth).await;
-            harness.codes((1..=9).map(refused)).await;
-            if auth == Auth::Required {
-                harness.ask(ClientPacket::Auth { id: 10, credential: ACCEPTED.to_vec() }).await;
-            }
-            assert_eq!(harness.codes((11..=30).map(refused)).await.len(), 20, "each is answered");
-            assert_eq!(harness.ask(ClientPacket::TcpClose { id: 31, socket: 9 }).await, RelayPacket::Ok { id: 31 });
         }
     }
 

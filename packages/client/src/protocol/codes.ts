@@ -49,7 +49,7 @@ export const ErrorCode = {
 /** The code a session is closed with. */
 export const CloseCode = {
   NORMAL: 0,
-  /** A frame could not be read, or setup did not finish in time. */
+  /** A frame could not be read, setup did not finish in time, or no credential was accepted where one is required. */
   PROTOCOL_ERROR: 1,
   VERSION_MISMATCH: 2,
   SESSION_LIMIT: 3,
