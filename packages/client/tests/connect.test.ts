@@ -82,6 +82,16 @@ describe('openOnce', () => {
     expect(await both).toBe(2)
     made.failure = new Error('the relay is gone')
     expect(await outcome(at())).toBe(made.failure)
+
+    made.failure = undefined
+    expect(await at()).toBe(3)
+    sessions[2]!.drain()
+    expect(await at()).toBe(4)
+    sessions[3]!.drain()
+    // it takes nothing from the one that is given now
+    sessions[2]!.close()
+    made.failure = new Error('the relay is gone')
+    expect(await at()).toBe(4)
   })
 
   it('gives a new session also to what the function itself put on the end of the last one', async () => {
