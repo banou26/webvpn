@@ -200,6 +200,84 @@ describe('a read', () => {
   })
 })
 
+describe('a destroyed socket that connects again', () => {
+  const twice = () => {
+    const { relay, net } = setup()
+    const peers = [fakeSocket(), fakeSocket()]
+    let connects = 0
+    relay.next = () => peers[connects++]!.socket
+    const socket = new net.Socket()
+    const emitted = (event: string) => new Promise((resolve) => socket.once(event, resolve))
+    return { relay, socket, first: peers[0]!, second: peers[1]!, emitted }
+  }
+
+  it('carries only what is written then, though its last connection died with writes on their way', async () => {
+    const { socket, first, second, emitted } = twice()
+    const read: unknown[] = []
+    socket.setEncoding('utf8')
+    socket.on('data', (data) => read.push(data))
+    socket.on('error', () => {})
+    socket.connect(443, '198.51.100.9')
+    await emitted('connect')
+    first.stall()
+    const failed: string[] = []
+    for (const text of ['one', 'two']) socket.write(text, (error) => failed.push(`${text} ${describeError(error)}`))
+    await wait(0)
+    first.reset()
+    await emitted('close')
+    expect(failed).toHaveLength(2)
+
+    socket.connect(443, '198.51.100.9')
+    await emitted('connect')
+    expect([socket.destroyed, socket.bytesWritten]).toEqual([false, 0])
+    second.send('hello')
+    socket.end('three')
+    await emitted('finish')
+    second.end()
+    await emitted('close')
+    expect([first.received(), second.received(), read]).toEqual(['', 'three', ['hello']])
+    expect([first.teardown, second.teardown]).toEqual([['close'], ['close']])
+  })
+
+  it('may do so in its close listener, and write there', async () => {
+    const { relay, socket, first } = twice()
+    relay.next = relayError(ErrorCode.CONNECTION_REFUSED)
+    const log: string[] = []
+    socket.on('error', (error) => log.push(`error ${describeError(error)}`))
+    socket.once('close', () => {
+      relay.next = first.socket
+      socket.connect(443, '198.51.100.9')
+      socket.write('again', (error) => log.push(`again ${describeError(error)}`))
+    })
+    socket.connect(443, '198.51.100.9')
+    socket.write('first', (error) => log.push(`first ${describeError(error)}`))
+    await vi.waitFor(() => expect(log).toEqual(['error ECONNREFUSED', 'first ERR_SOCKET_CLOSED_BEFORE_CONNECTION', 'again ok']))
+    expect(first.received()).toBe('again')
+    socket.destroy()
+  })
+
+  it('waits for its close event, and takes nothing of a connect it gave up', async () => {
+    const { relay, socket, second, emitted } = twice()
+    const late = fakeSocket()
+    let open!: (socket: typeof late.socket) => void
+    relay.next = new Promise((resolve) => { open = resolve })
+    const log: string[] = []
+    for (const event of ['connect', 'close']) socket.on(event, () => log.push(event))
+    socket.connect(1, '198.51.100.9')
+    socket.write('pay 100')
+    await wait(0)
+    relay.next = second.socket
+    socket.destroy()
+    socket.connect(2, '198.51.100.9')
+    await emitted('connect')
+    open(late.socket)
+    await wait(10)
+    expect(log).toEqual(['close', 'connect'])
+    expect([late.received(), late.teardown, second.teardown]).toEqual(['', ['close'], []])
+    socket.destroy()
+  })
+})
+
 describe('the lifecycle', () => {
   it('a refused connection destroys the socket, with one error and then close', async () => {
     const { settled } = refused()

@@ -48,8 +48,11 @@ const resolve = async (provider: Provider, host: string) => {
 
 class Socket extends Duplex {
   declare _provider: () => Promise<Provider>
+  declare _readableState: { flowing: boolean | null, encoding: unknown, decoder: unknown, closeEmitted: boolean }
+  _options: DuplexOptions
   _local?: Endpoint
   _remote?: Endpoint
+  /** The connection, from the connect to the destroy. What comes of an earlier one is dropped. */
   _connection?: Promise<Connected | undefined>
   _connected = false
   _destroyError?: Error
@@ -65,7 +68,9 @@ class Socket extends Duplex {
   constructor(options?: DuplexOptions & { allowHalfOpen?: boolean, fd?: number }) {
     if (options?.fd !== undefined) throw new Error('file descriptors are not supported')
     // as Node's net.Socket: not half open unless asked, and destroyed once both sides ended
-    super({ ...options, allowHalfOpen: Boolean(options?.allowHalfOpen), autoDestroy: true })
+    const own = { ...options, allowHalfOpen: Boolean(options?.allowHalfOpen), autoDestroy: true }
+    super(own)
+    this._options = own
   }
 
   _use(socket: TcpSocket): Connected {
@@ -82,15 +87,20 @@ class Socket extends Duplex {
     this.read(0)
   }
 
-  _open(connection: Promise<TcpSocket>, host: string, port: number) {
+  _open(connecting: Promise<TcpSocket>, host: string, port: number) {
     this.connecting = true
-    this._connection = connection.then((socket) => this._use(socket), (error: unknown) => {
-      this.connecting = false
-      if (!this.destroyed) this.destroy(nodeError(error, 'connect', host, port))
+    const connection: Socket['_connection'] = connecting.then((socket) => {
+      if (this._connection === connection) return this._use(socket)
+      // destroyed meanwhile: as Node, nothing it wrote goes out
+      socket.close().catch(noop)
+      return undefined
+    }, (error: unknown) => {
+      if (this._connection === connection) this.destroy(nodeError(error, 'connect', host, port))
       return undefined
     })
-    this._connection.then((connected) => {
-      if (!connected || this.destroyed) return
+    this._connection = connection
+    connection.then((connected) => {
+      if (!connected || this._connection !== connection) return
       this.connecting = false
       this._connected = true
       this.emit('connect')
@@ -104,9 +114,9 @@ class Socket extends Duplex {
     const connection = this._connection
     if (!connection) return void this.once('connect', () => this._read())
     connection.then((connected) => {
-      if (!connected) return void this.push(null)
+      if (!connected || this._connection !== connection) return
       connected.reader.read().then(({ value, done }) => {
-        if (this.destroyed) return
+        if (this._connection !== connection) return
         if (done) {
           this.push(null)
           // as Node: 'end' is emitted once the buffer is empty, even with no reader
@@ -124,7 +134,7 @@ class Socket extends Duplex {
         }
       }, (error: unknown) => {
         // destroy() emits 'error' itself; emitting it first would let a listener read again
-        this.destroy(nodeError(error, 'read'))
+        if (this._connection === connection) this.destroy(nodeError(error, 'read'))
       })
     })
   }
@@ -134,18 +144,17 @@ class Socket extends Duplex {
     if (!connection) return callback(new Error('the socket is not connected'))
     connection
       .then(async (connected) => {
-        if (!connected) throw new Error('the socket is not connected')
         // the write is awaited before Node hears of it, or its count of buffered bytes never brings 'drain'
-        await connected.writer.ready
-        await connected.writer.write(chunk)
+        await connected?.writer.ready
+        await connected?.writer.write(chunk)
       })
       // once destroyed, the stream hears no more of this write: 'close' settles its callback
       .then(() => {
-        if (this.destroyed) return
+        if (this._connection !== connection) return
         this.bytesWritten += chunk.byteLength
         this._restartTimer()
         callback()
-      }, (error: unknown) => this._fail(error))
+      }, (error: unknown) => this._fail(connection, error))
   }
 
   /**
@@ -153,8 +162,8 @@ class Socket extends Duplex {
    * callback gets first. The stream is not told: it would call back only that write and the writes behind it, and
    * leave the end callbacks this class keeps to 'close'.
    */
-  _fail(error: unknown) {
-    if (this.destroyed) return
+  _fail(connection: Socket['_connection'], error: unknown) {
+    if (this._connection !== connection) return
     const failure = nodeError(error, 'read')
     for (const settle of this._pending) settle(failure)
     this.destroy(failure)
@@ -167,8 +176,8 @@ class Socket extends Duplex {
     connection
       .then((connected) => connected?.writer.close())
       .then(() => {
-        if (!this.destroyed) callback()
-      }, (error: unknown) => this._fail(error))
+        if (this._connection === connection) callback()
+      }, (error: unknown) => this._fail(connection, error))
   }
 
   // The relay closes in order on `close`, sending the peer what it holds of this side, as Linux sends what Node handed
@@ -184,6 +193,7 @@ class Socket extends Duplex {
     this._connection
       ?.then((connected) => connected && (this._resetRequested ? connected.socket.reset() : connected.socket.close()))
       .catch(noop)
+    this._connection = undefined
     setTimeout(() => callback(error))
   }
 
@@ -197,21 +207,16 @@ class Socket extends Duplex {
     if (event === 'finish') for (const settle of this._endCallbacks.splice(0)) settle()
     if (event !== 'close' || !this.destroyed) return super.emit(event, ...args)
     const hadError = this._destroyError !== undefined
+    // taken before 'close', whose listeners may connect again and write
+    const [error, pending] = [this._destroyError, [...this._pending]]
+    const settleAll = (first: Error) => pending.forEach((settle, at) => settle(at ? error ?? first : first))
     if (!this._connected) {
       const emitted = super.emit('close', hadError)
-      this._settlePending(coded('Socket closed before the connection was established', 'ERR_SOCKET_CLOSED_BEFORE_CONNECTION'))
+      settleAll(coded('Socket closed before the connection was established', 'ERR_SOCKET_CLOSED_BEFORE_CONNECTION'))
       return emitted
     }
-    this._settlePending(Object.assign(coded('write ECANCELED', 'ECANCELED'), { syscall: 'write' }))
+    settleAll(Object.assign(coded('write ECANCELED', 'ECANCELED'), { syscall: 'write' }))
     return super.emit('close', hadError)
-  }
-
-  _settlePending(first: Error) {
-    let error = first
-    for (const settle of this._pending) {
-      settle(error)
-      error = this._destroyError ?? error
-    }
   }
 
   destroySoon(): void {
@@ -280,12 +285,13 @@ class Socket extends Duplex {
   }
 
   _setOption(option: TcpOption) {
-    if (!this._connection) return void this.emit('error', new Error('a socket option needs a connect first'))
-    this._connection.then(async (connected) => {
+    const connection = this._connection
+    if (!connection) return void this.emit('error', new Error('a socket option needs a connect first'))
+    connection.then(async (connected) => {
       try {
         await connected?.socket.setOption(option)
       } catch (error) {
-        if (!this.destroyed) this.emit('error', error)
+        if (this._connection === connection) this.emit('error', error)
       }
     })
   }
@@ -336,11 +342,25 @@ class Socket extends Duplex {
 
   connect(...args: unknown[]): this {
     const { host = 'localhost', port, callback } = netArgs(args)
+    // as Node, a destroyed socket may connect again, here once its 'close' was emitted
+    if (this.destroyed && !this._readableState.closeEmitted) return this.once('close', () => this.connect(...args))
     const provider = this._provider()
+    if (this.destroyed) this._renew()
     if (callback) this.once('connect', callback)
     const ip = parseIp(host)
     this._open(provider.then((ready) => ready.tcpConnect(ip ? { ip, port } : { name: host, port })), host, port)
     return this
+  }
+
+  /** A destroyed socket as new, but for its listeners, its encoding and whether it flows. */
+  _renew() {
+    const { flowing, encoding, decoder } = this._readableState
+    // the stream's own `_undestroy` would keep the write the destroy cut off, and hold every later one behind it
+    Reflect.apply(Duplex, this, [this._options])
+    Object.assign(this._readableState, { flowing, encoding, decoder })
+    this._connected = this._resetRequested = false
+    this._local = this._remote = undefined
+    this.bytesRead = this.bytesWritten = 0
   }
 
   address(): Endpoint | {} {
