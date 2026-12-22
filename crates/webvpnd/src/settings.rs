@@ -90,7 +90,7 @@ impl Settings {
             listen: vars.or("WEBVPN_LISTEN", defaults.listen)?,
             // an endpoint only: the host's own resolver, or a server inside its network, would give every client the
             // names of the host's network
-            dns: vars.get("WEBVPN_DNS_UPSTREAM")?.filter(|url| !url.trim().is_empty()).map(Dns::Https),
+            dns: vars.dns_endpoint()?,
             max_sockets_per_session: vars.or("WEBVPN_MAX_SOCKETS_PER_SESSION", defaults.max_sockets_per_session)?,
             max_held_upload_bytes: vars.held_upload(defaults.max_held_upload_bytes)?,
             own_addresses: vars.list("WEBVPN_OWN_ADDRESSES")?,
@@ -197,6 +197,17 @@ impl<F: Fn(&str) -> Result<String, VarError>> Vars<F> {
         T::Err: Display,
     {
         Ok(self.parsed(name)?.unwrap_or(default))
+    }
+
+    /// The endpoint lookups go to, or `None` for a relay that looks up no names. With anything but a web address every
+    /// lookup would fail.
+    fn dns_endpoint(&self) -> Result<Option<Dns>> {
+        let name = "WEBVPN_DNS_UPSTREAM";
+        let Some(url) = self.get(name)?.filter(|url| !url.trim().is_empty()) else { return Ok(None) };
+        if !["https://", "http://"].iter().any(|scheme| url.starts_with(scheme)) {
+            bail!("{name} is no web address: give a DNS over HTTPS endpoint, such as https://dns.example/dns-query");
+        }
+        Ok(Some(Dns::Https(url)))
     }
 
     /// The relay's budget for held upload, above 0: at 0, a WebTransport session's uploads would never be granted
@@ -427,6 +438,8 @@ mod tests {
             ("WEBVPN_OWN_ADDRESSES", "203.0.113.7,"),
             ("WEBVPN_WATCH_OWN_IPV6", "yes"),
             ("WEBVPN_LISTEN", "1"),
+            ("WEBVPN_DNS_UPSTREAM", "192.0.2.53"),
+            ("WEBVPN_DNS_UPSTREAM", "resolver.example/dns-query"),
             ("WEBVPN_MAX_SOCKETS_PER_SESSION", "many"),
             ("WEBVPN_MAX_HELD_UPLOAD_BYTES", "1GiB"),
             ("WEBVPN_MAX_SESSIONS", "1.5"),
@@ -469,14 +482,17 @@ mod tests {
     }
 
     #[test]
-    fn an_unset_empty_or_blank_dns_variable_looks_up_no_name_and_any_other_value_is_an_endpoint() {
+    fn an_unset_empty_or_blank_dns_variable_looks_up_no_name_and_a_web_address_is_an_endpoint() {
         assert_eq!(parse(&[]).unwrap().config.dns, None);
         for blank in ["", " ", "\t\n"] {
             assert_eq!(parse(&[("WEBVPN_DNS_UPSTREAM", blank)]).unwrap().config.dns, None, "{blank:?}");
         }
-        // the daemon names neither the host's resolver nor a DNS server: such a value is an endpoint that fails
-        for value in ["https://dns.example/dns-query", "192.0.2.53", "192.0.2.53:53", "[2001:db8::53]:53", "system"] {
+        for value in ["https://dns.example/dns-query", "http://192.0.2.53/dns-query"] {
             assert_eq!(parse(&[("WEBVPN_DNS_UPSTREAM", value)]).unwrap().config.dns, Some(Dns::Https(value.into())));
+        }
+        // the daemon asks neither the host's resolver nor a DNS server
+        for value in ["192.0.2.53", "192.0.2.53:53", "[2001:db8::53]:53", "system", "ftp://dns.example"] {
+            assert!(refusal(&[("WEBVPN_DNS_UPSTREAM", value)]).starts_with("WEBVPN_DNS_UPSTREAM is no web address"));
         }
     }
 

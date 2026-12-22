@@ -97,7 +97,7 @@ Set both or neither. With neither, the relay serves a [self-signed certificate](
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `WEBVPN_LISTEN` | `true` | Lets clients listen for inbound TCP connections. |
-| `WEBVPN_DNS_UPSTREAM` | none | The DNS over HTTPS endpoint (RFC 8484) that answers the clients' name lookups. A redirect is not followed. Unset, empty or blank, the relay looks up no names, for a lookup or for a connection to a name. Any other value is taken as an endpoint: `webvpnd` asks neither the host's own resolver nor a plain DNS server. |
+| `WEBVPN_DNS_UPSTREAM` | none | The DNS over HTTPS endpoint (RFC 8484) that answers the clients' name lookups. A redirect is not followed. Unset, empty or blank, the relay looks up no names, for a lookup or for a connection to a name. Any other value must start with `https://` or `http://`: `webvpnd` asks neither the host's own resolver nor a plain DNS server. |
 | `WEBVPN_ALLOW_PRIVATE_TARGETS` | `false` | Lets clients reach private, local and reserved addresses. |
 | `WEBVPN_MIN_BIND_PORT` | `1024` | The lowest port a client may bind a UDP socket or listen on. Port `0`, any free port, always passes. |
 

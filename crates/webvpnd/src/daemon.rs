@@ -71,7 +71,9 @@ impl Daemon {
         let webtransport_port = endpoint.local_addr()?.port();
 
         let (max_sessions, public_only) = (settings.policy.max_sessions, !settings.policy.allow_private_targets);
-        if !settings.credentials.is_empty() {
+        if settings.credentials.is_empty() {
+            warn!("no credential is set: the relay is open to every client");
+        } else {
             info!("a client presents a credential before it opens a socket");
         }
         let forwarder = forwarder(&settings)?;

@@ -27,7 +27,8 @@ async fn main() -> Result<()> {
         }
     };
     Daemon::start(settings).await?.run(stop).await;
-    Ok(())
+    // not by a return, which would wait for a name lookup of the system that is still under way
+    std::process::exit(0)
 }
 
 /// The program's log, `info` and above unless `rust_log` says otherwise. quinn-udp's warning of a send that failed is

@@ -536,15 +536,18 @@ async fn the_program_answers_health_and_exits_0_on_sigterm() {
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(program.stdout.take().unwrap()).lines();
+    let mut said = String::new();
     let port: u16 = within(async {
         loop {
             let line = lines.next_line().await.unwrap().expect("the program logs its HTTP port");
             if let Some((_, rest)) = line.split_once("HTTP listening on tcp/") {
                 break rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap();
             }
+            said += &line;
         }
     })
     .await;
+    assert!(said.contains("no credential is set: the relay is open to every client"), "{said}");
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
     let (head, body) = http(port, "/health").await;
