@@ -32,7 +32,7 @@ anyhow = "1"
 bytes = "1"
 futures = { version = "0.3", optional = true }
 libc = "0.2.191"
-ml-kem = { version = "0.3.8", default-features = false, features = ["getrandom", "zeroize"], optional = true }
+ml-kem = { version = "0.3.8", default-features = false, features = ["getrandom"], optional = true }
 # named for its version alone: wtransport takes it from 0.11.6, and `Connection::set_send_window` came with 0.11.9
 quinn = { version = "0.11.9", default-features = false, optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
