@@ -609,18 +609,31 @@ describe('the WebSocket mux', () => {
     expect(await writer.write(Uint8Array.of(1)).catch((error: unknown) => error)).toBeInstanceOf(Error)
   })
 
-  it('closes a session that read nothing since a request that got no answer, as when the network is gone', async () => {
+  it('closes a session a second after a request got no answer, unless something shows that the network is there', async () => {
     vi.useFakeTimers()
-    const sockets = [new FakeSocket(), new FakeSocket()]
-    for (const socket of sockets) {
+    const sockets = Array.from({ length: 6 }, () => new FakeSocket())
+    const [left, , heard, late, sending, sent] = sockets
+    for (const [at, socket] of sockets.entries()) {
       const tcp = await tcpOver(socket, 0)
+      socket.drains = false
+      // in all but these, the request waits behind what the page sent before
+      if (![0, 2, 3].includes(at)) socket.bufferedAmount = 2 * 1024 * 1024
       void tcp.setOption({ type: 'noDelay', value: true }).catch(noop)
     }
     await vi.advanceTimersByTimeAsync(5000)
-    // not an answer, but the network is there
-    sockets[1]!.receive(MuxKind.DATA, 7, Uint8Array.of(1))
-    await vi.advanceTimersByTimeAsync(5000)
-    expect(sockets.map(({ closedWith }) => closedWith)).toEqual([[4001, 'the relay answers nothing'], undefined])
+    // the request alone, which the connection takes without a network too
+    left!.bufferedAmount = 0
+    // not an answer, but the relay's
+    heard!.receive(MuxKind.DATA, 7, Uint8Array.of(1))
+    sending!.bufferedAmount = 1024 * 1024
+    sent!.bufferedAmount = 0
+    await vi.advanceTimersByTimeAsync(5500)
+    // read only now, as by a page that stood still until its timers ran
+    late!.receive(MuxKind.DATA, 7, Uint8Array.of(1))
+    expect(sockets.every(({ closedWith }) => closedWith === undefined)).toBe(true)
+    await vi.advanceTimersByTimeAsync(500)
+    const stuck = [4001, 'the relay answers nothing']
+    expect(sockets.map(({ closedWith }) => closedWith)).toEqual([stuck, stuck, ...Array(4)])
   })
 
   it('finishes and resets streams both ways', async () => {
@@ -754,12 +767,7 @@ describe('an IP tunnel over the WebSocket mux', () => {
 
   it('drops the newest packets once 256 KiB wait for the relay, with what the WebSocket holds unsent', async () => {
     const socket = new FakeSocket()
-    // a WebSocket whose buffer never drains
-    const send = socket.send.bind(socket)
-    socket.send = (data) => {
-      socket.bufferedAmount += data.byteLength
-      send(data)
-    }
+    socket.drains = false
     const { tunnel } = await tunnelled(socket)
     socket.bufferedAmount = 0
     let taken = 0
@@ -775,11 +783,7 @@ describe('an IP tunnel over the WebSocket mux', () => {
   it('drops every packet while a socket of the session uploads', async () => {
     vi.useFakeTimers()
     const socket = new FakeSocket()
-    const send = socket.send.bind(socket)
-    socket.send = (data) => {
-      socket.bufferedAmount += data.byteLength
-      send(data)
-    }
+    socket.drains = false
     const { session, tunnel } = await tunnelled(socket)
     const remote = { ip: Uint8Array.of(203, 0, 113, 9), port: 80 }
     const connecting = session.tcpConnect(remote)

@@ -221,13 +221,14 @@ describe('requests', () => {
     expect((await next).id).toBe(3)
   })
 
-  it('close a session that answered nothing since its hello when one times out', async () => {
+  it('close a session that answered nothing since its hello a second after one timed out', async () => {
     vi.useFakeTimers()
     const { relay, session } = await opened()
     const binding = outcome(session.udpBind(ANY))
     await relay.next()
     await vi.advanceTimersByTimeAsync(10_000)
     expect(await binding).toMatchObject({ code: ErrorCode.TIMED_OUT })
+    await vi.advanceTimersByTimeAsync(1000)
     expect(await session.closed).toMatchObject({ code: CloseCode.PROTOCOL_ERROR })
   })
 

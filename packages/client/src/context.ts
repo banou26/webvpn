@@ -62,8 +62,11 @@ export type Carrier = {
   sendDatagram: (packet: Uint8Array) => void,
   /** The bytes the carrier took but did not send yet, on a carrier whose writes resolve before they leave. */
   buffered?: () => number,
-  /** The messages read so far, on a carrier that takes minutes to find out that its network is gone. */
-  heard?: () => number,
+  /**
+   * Called just before a request goes out, on a carrier that takes minutes to find its network gone. What it returns
+   * says whether nothing has shown since that the network is there.
+   */
+  watch?: () => () => boolean,
   /** Opens a stream toward the relay only, on a carrier that has such streams. */
   openUni?: () => Promise<WritableStream<Uint8Array>>,
   /**

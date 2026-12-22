@@ -112,6 +112,8 @@ type Upgraded = WebSocketStream<Prefixed<Either<TlsStream<TcpStream>, TcpStream>
 ///   head, the WebSocket upgrade and the session's hello exchange, and is dropped past it, or closed with
 ///   `PROTOCOL_ERROR` once upgraded;
 /// - is dropped when its request head is longer than 8 KiB;
+/// - is pinged every 15 seconds, and ends as one whose network is gone when no whole message came for 90 seconds, not
+///   even an answer to a ping;
 /// - is closed on a WebSocket frame or message from the client longer than 256 KiB and 5 bytes;
 /// - is answered by [`Options::http`] when it is not a WebSocket upgrade.
 ///
@@ -651,7 +653,7 @@ mod tests {
         quiet.hello().await;
         // Reading a ping answers it.
         tokio::spawn(async move { while let Some(Ok(_)) = quiet.ws.next().await {} });
-        sleep(Duration::from_secs(49)).await;
+        sleep(Duration::from_secs(89)).await;
         assert_eq!(relay.sessions(), 2);
         sleep(Duration::from_secs(4)).await;
         assert_eq!(relay.sessions(), 1);

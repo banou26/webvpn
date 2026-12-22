@@ -126,9 +126,11 @@ const MAX_UNSENT_BYTES: usize = 256 * 1024;
 const WRITER_WAIT: Duration = Duration::from_secs(1);
 /// How often the writer pings the client.
 const PING_EVERY: Duration = Duration::from_secs(15);
-/// How long a client may send nothing, not even an answer to a ping, before its network counts as gone and the session
-/// ends. The system would take about 16 minutes to say so. Three pings and some room; QUIC's own limit is 30 seconds.
-const QUIET_LIMIT: Duration = Duration::from_secs(50);
+/// How long no whole message may come from a client, not even an answer to a ping, before its network counts as gone
+/// and the session ends. The system would take about 16 minutes to say so. A ping waits behind what the connection
+/// holds unsent, up to 190 KiB: on a line of 48 kbit/s, with a download that the page left unread, the first answer
+/// came after 65 s (Chromium, measured 2026-12-23).
+const QUIET_LIMIT: Duration = Duration::from_secs(90);
 
 const PEER_RESET_PAYLOAD: [u8; 4] = webvpn_proto::reset::PEER_RESET.to_be_bytes();
 
@@ -774,9 +776,13 @@ impl Transport for WsTransport {
     }
 
     async fn close(&self, code: u32, reason: &str) {
-        let reason = &reason[..reason.floor_char_boundary(MAX_CLOSE_REASON_BYTES)];
-        let _ = self.inner.close_tx.try_send((webvpn_proto::close::websocket(code), reason.to_owned()));
-        self.inner.cancel.cancel();
+        // A connection that ended by itself carries no code: a client that comes back in that moment would read it as
+        // an end it asked for.
+        if !self.inner.cancel.is_cancelled() {
+            let reason = &reason[..reason.floor_char_boundary(MAX_CLOSE_REASON_BYTES)];
+            let _ = self.inner.close_tx.try_send((webvpn_proto::close::websocket(code), reason.to_owned()));
+            self.inner.cancel.cancel();
+        }
         // The writer may wait on a client that reads slowly. Waiting for it here keeps the session open until the
         // `Bye` and the close went out, so a stop, which waits for its sessions and then lets its program end, does
         // not drop them.
@@ -2659,10 +2665,31 @@ mod tests {
         }
     }
 
-    // What it sends is its answers to pings alone, as from a page that does not read its downloads yet.
+    // As when a page stood still for that long and goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_reads_again_just_after_the_session_ended_for_its_silence_gets_no_code() {
+        let (server, mut client) = ws_ends_holding(MAX_DATA_PAYLOAD).await;
+        let transport = spawn_session(server, LOCALHOST, Arc::default());
+        let (mut send, _recv) = transport.open_bi().await.unwrap();
+        // the writer waits on the connection, which cannot hold the first frame
+        send.write_all(&vec![1; 2 * MAX_DATA_PAYLOAD]).await.unwrap();
+        transport.inner.cancel.cancelled().await;
+        let closing = tokio::spawn(async move { transport.close(close::NORMAL, "the session ended").await });
+        tokio::time::sleep(WRITER_WAIT / 2).await;
+        let close = loop {
+            if let Message::Close(frame) = client.next().await.expect("ws ended").expect("ws error") {
+                break frame;
+            }
+        };
+        assert_eq!(close, None);
+        closing.await.unwrap();
+    }
+
+    // What it sends is its answers to pings alone, as from a page that does not read its downloads yet. Each ping waits
+    // behind 190 KiB, the most a connection was seen to hold unsent: 62 here and the 128 this client reads ahead.
     #[tokio::test(start_paused = true)]
     async fn a_client_whose_line_is_full_for_minutes_is_pinged_and_keeps_its_session() {
-        let (server, mut client) = ws_ends_holding(16 * 1024).await;
+        let (server, mut client) = ws_ends_holding(62 * 1024).await;
         let transport = spawn_session(server, LOCALHOST, Arc::default());
         let (window, mut left) = (INITIAL_STREAM_WINDOW as usize, 8 * INITIAL_STREAM_WINDOW as usize);
         for _ in 0..8 {
@@ -2675,8 +2702,8 @@ mod tests {
         }
         let start = tokio::time::Instant::now();
         while left > 0 {
-            // 64 KiB a second
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            // 32 kbit/s
+            tokio::time::sleep(Duration::from_secs(4)).await;
             let frame = next_raw(&mut client).await;
             if let (kind::DATA, _, payload) = parts(&frame) {
                 left -= payload.len();

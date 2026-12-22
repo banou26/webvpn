@@ -31,6 +31,9 @@ const AGENT = '@webvpn/client'
 const REQUEST_TIMEOUT_MS = 10_000
 // the relay answers a connect within 10 seconds (spec/protocol.md, Limits), the same way
 const CONNECT_TIMEOUT_MS = 12_000
+// A page that stood still or slept runs its timers before it reads what came meanwhile, so whether the session is stuck
+// shows only this long after a request timed out.
+const STUCK_AFTER_MS = 1000
 // a WebTransport session can be ready and then never deliver its control stream (seen on Firefox)
 const SETUP_TIMEOUT_MS = 4000
 
@@ -60,7 +63,8 @@ export type Session = {
    * Resolves when the session ended, with a `CloseCode` and a reason: the relay's `bye` when it said one, else the
    * carrier's close, else `LOST` for a carrier that ended with no code. A lost network ends a WebTransport session
    * after about 30 seconds. A WebSocket finds out only after minutes, so there a request that timed out ends the
-   * session, with `PROTOCOL_ERROR`, when nothing came from the relay since it was sent. Never rejects.
+   * session a second later, with `PROTOCOL_ERROR`, when nothing came since it was sent and it does not wait behind
+   * an upload that still moves. Never rejects.
    */
   closed: Promise<CloseInfo>,
   /** Resolves when the relay says it is about to stop. The sockets keep working; new ones belong on a new session. */
@@ -122,8 +126,8 @@ const dispose = ({ reader, writable }: Omit<SocketStream, 'head'>) => {
  */
 export const openSession = async (carrier: Carrier, options: { agent?: string } = {}): Promise<Session> => {
   let ended: WebVpnError | undefined
-  // Set by the first frame after the hello. A request with no answer on a session that read nothing since, or nothing
-  // since the request on a carrier that counts its messages, is a session that is stuck, not one slow target.
+  // Set by the first frame after the hello. A request with no answer on a session that read nothing since, or since the
+  // request where the carrier watches for it, is a session that is stuck, not one slow target.
   let heard = false
   const pending = new Map<number, { settle: (reply: RelayPacket) => void, fail: (error: WebVpnError) => void }>()
   const late = new Map<number, { at: number, opens?: Opens }>()
@@ -205,13 +209,14 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
       if (frame.byteLength - FRAME_HEADER_BYTES > MAX_CLIENT_FRAME_BYTES) {
         return reject(new WebVpnError(ErrorCode.OTHER, `a request holds at most ${MAX_CLIENT_FRAME_BYTES} bytes`))
       }
-      const before = carrier.heard?.()
+      const stuck = carrier.watch?.() ?? (() => !heard)
       const timer = setTimeout(() => {
         pending.delete(id)
         remember(late, id, { at: Date.now(), opens }, LATE_REPLY_MS, LATE_REPLY_MAX)
-        const stuck = carrier.heard ? carrier.heard() === before : !heard
-        if (stuck) fail(CloseCode.PROTOCOL_ERROR, 'the relay answers nothing')
         reject(new WebVpnError(ErrorCode.TIMED_OUT, `the relay did not answer in ${timeoutMs} ms`))
+        setTimeout(() => {
+          if (stuck() && !ended) fail(CloseCode.PROTOCOL_ERROR, 'the relay answers nothing')
+        }, STUCK_AFTER_MS)
       }, timeoutMs)
       pending.set(id, {
         settle: (reply) => {

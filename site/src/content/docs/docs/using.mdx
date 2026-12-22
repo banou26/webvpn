@@ -202,7 +202,7 @@ The codes a page reads in `closed`:
 | 0 | `NORMAL` | The page closed the session with `session.close()`. |
 | 1 | `PROTOCOL_ERROR` | A side could not read a frame, the relay accepted no credential where it requires one, or the relay answered nothing, as over a WebSocket whose network is gone. |
 | 4 | `RESTARTING` | The relay stopped. A new session may open at once. |
-| 5 | `LOST` | The connection ended with no code, as a lost network does. |
+| 5 | `LOST` | The connection ended with no code, as a lost network does, or, over the WebSocket, a computer that slept or a page that stood still for 90 seconds. |
 | 6 | `HELD_UPLOAD` | Over WebTransport, the session kept more room for its unread upload than its share for about 3 seconds, while the relay was short of it. A new session may open at once. |
 
 A session that ends in its setup makes `connect` reject instead, with the code in `closeCode`: `SESSION_LIMIT` for a relay that holds as many sessions as it allows, `VERSION_MISMATCH` for a relay whose version does not suit, and `RESTARTING` for a relay that is stopping. [Closing a session](/docs/protocol/#closing-a-session) lists every code. To tell a relay of another version from one that is broken or out of reach, read `closeCode`, never the message, which is for a person: a relay of any version that serves no version this client speaks ends the setup in `VERSION_MISMATCH`, unless it is full or stopping, as [what every version keeps](/docs/protocol/#what-every-version-keeps) says.

@@ -24,6 +24,8 @@ export const v4 = (text: string, port: number): Address => ({ ip: Uint8Array.fro
 export class FakeSocket {
   readyState = 1
   bufferedAmount = 0
+  /** Whether what the client sends leaves at once, and does not wait in `bufferedAmount`. */
+  drains = true
   binaryType = 'blob'
   sent: { kind: number, stream: number, payload: Uint8Array }[] = []
   closedWith: [number, string] | undefined
@@ -32,6 +34,7 @@ export class FakeSocket {
   closeListeners: ((event: { code: number, reason: string }) => void)[] = []
 
   send(data: Uint8Array) {
+    if (!this.drains) this.bufferedAmount += data.byteLength
     this.sent.push(decodeMuxFrame(data.slice())!)
   }
 

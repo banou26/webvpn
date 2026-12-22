@@ -134,7 +134,7 @@ A carrier accepts clients and hands each one's session to the relay. Each built-
 - `Options::tls` takes a `watch::Receiver<Arc<ServerConfig>>`, with the `ServerConfig` of `websocket::rustls`, for `wss://`. Make one with `websocket::server_config(chain, key)`, from the certificate chain and its private key: a config made with rustls's own builder lacks [the key exchange](#the-key-exchange) browsers prefer. A new value applies to the connections accepted after it, so a renewed certificate needs no restart. The listener speaks HTTP/1.1 only, so the ALPN protocols of a config made otherwise must be empty or `http/1.1`.
 - `Options::http` takes a `websocket::Handler`, an `Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>`. Given the method and the path without its query, it returns the JSON body of a `200`, or `None` for a `404`. It runs on the async runtime, so it must answer at once. Any origin may read its answer and nothing may cache it, so it should carry counts only.
 
-Each client is pinged every 15 seconds, and the session of one that sent nothing for 50, not even an answer to a ping, ends as one that lost its network.
+Each client is pinged every 15 seconds, and the session of one from which no whole message came for 90, not even an answer to a ping, ends as one that lost its network.
 
 `websocket::serve` returns once the relay is stopping, and drops the listener. While it serves, the relay refuses a client's listener on the listener's port, at any address, with `ADDRESS_IN_USE`.
 
