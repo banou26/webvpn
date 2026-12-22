@@ -160,6 +160,9 @@ class Socket extends EventEmitter {
       socket.closed.then((closed) => this._ended(closed))
       return { provider: ready, socket, writer: socket.writable.getWriter() }
     }).catch((error: unknown) => {
+      // as Node, a socket whose bind failed is not bound, and may bind again
+      this._bound = undefined
+      if (callback) this.removeListener('listening', callback)
       if (!this._closed) this.emit('error', error)
       return undefined
     })

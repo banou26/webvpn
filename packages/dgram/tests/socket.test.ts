@@ -125,6 +125,36 @@ describe('bind', () => {
   })
 })
 
+describe('a socket whose bind failed', () => {
+  const failed = async () => {
+    const { relay, dgram } = setup()
+    relay.bindError = relayError(ErrorCode.ADDRESS_IN_USE)
+    const socket = dgram.createSocket('udp4')
+    const log: string[] = []
+    socket.on('error', (error: Error & { code?: string }) => log.push(`error ${error.code}`))
+    socket.on('listening', () => log.push('listening'))
+    socket.bind(6881, () => log.push('the callback of the bind that failed'))
+    await wait(10)
+    relay.bindError = undefined
+    return { relay, socket, log }
+  }
+
+  // Node 26.14.0 on Linux does both (measured 2026-12-22)
+  it('binds again, as to the next port', async () => {
+    const { relay, socket, log } = await failed()
+    socket.bind(6882)
+    await wait(10)
+    expect(log).toEqual(['error EADDRINUSE', 'listening'])
+    expect(relay.binds).toEqual(['0.0.0.0:6881', '0.0.0.0:6882'])
+  })
+
+  it('binds to a free port at its next send, which goes out', async () => {
+    const { relay, socket } = await failed()
+    expect(await outcome((sent) => socket.send('hello', 7000, '192.0.2.9', sent))).toBe(5)
+    expect(relay.sockets[0]!.sent).toEqual([{ to: '192.0.2.9:7000', data: 'hello' }])
+  })
+})
+
 describe('send', () => {
   it('sends in each of Node\'s forms and calls back with the bytes sent', async () => {
     const { socket, udp } = await bound()
