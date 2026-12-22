@@ -6,9 +6,11 @@ const ERRORS = {
   EADDRINUSE: [-98, 'address already in use'],
   EADDRNOTAVAIL: [-99, 'address not available'],
   ENETUNREACH: [-101, 'network is unreachable'],
+  EISCONN: [-106, 'socket is already connected'],
   ETIMEDOUT: [-110, 'connection timed out'],
   ECONNREFUSED: [-111, 'connection refused'],
   EHOSTUNREACH: [-113, 'host is unreachable'],
+  EALREADY: [-114, 'connection already in progress'],
 } as const
 
 type Code = keyof typeof ERRORS
@@ -44,7 +46,7 @@ export const lookupError = (hostname: string) =>
  * name's first A record and its refusal does not say which address that was, so the message names the host instead,
  * and `address`, which Node only ever gives an address, is left out.
  */
-const connectError = (code: Code, host: string, port: number) => {
+export const connectError = (code: Code, host: string, port: number) => {
   const local = AT_ONCE.has(code) ? ` - Local (${host.includes(':') ? '::' : '0.0.0.0'}:0)` : ''
   return Object.assign(
     new Error(`connect ${code} ${host}:${port}${local}`),

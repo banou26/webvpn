@@ -6,7 +6,7 @@ import { dnsAddresses, dnsQuery, formatIp, parseIp, WebVpnError } from '@webvpn/
 import { EventEmitter } from 'events'
 import { Duplex } from 'readable-stream'
 
-import { lookupError, nodeError } from './errors.js'
+import { connectError, lookupError, nodeError } from './errors.js'
 
 type Endpoint = { address: string, family: string, port: number }
 type Connected = {
@@ -48,13 +48,18 @@ const resolve = async (provider: Provider, host: string) => {
 
 class Socket extends Duplex {
   declare _provider: () => Promise<Provider>
-  declare _readableState: { flowing: boolean | null, encoding: unknown, decoder: unknown, closeEmitted: boolean }
+  declare _readableState: Record<'flowing' | 'encoding' | 'decoder' | 'pipes', unknown> & { closeEmitted: boolean }
+  declare _writableState: { defaultEncoding: BufferEncoding }
   _options: DuplexOptions
   _local?: Endpoint
   _remote?: Endpoint
   /** The connection, from the connect to the destroy. What comes of an earlier one is dropped. */
   _connection?: Promise<Connected | undefined>
   _connected = false
+  /** The arguments of a connect that waits for the 'close' of the connection before it. */
+  _again?: unknown[]
+  /** The last option set of each type, which every connection of this socket gets, as in Node. */
+  _kept = new Map<TcpOption['type'], TcpOption>()
   _destroyError?: Error
   _resetRequested = false
   _timer?: ReturnType<typeof setTimeout>
@@ -103,6 +108,7 @@ class Socket extends Duplex {
       if (!connected || this._connection !== connection) return
       this.connecting = false
       this._connected = true
+      for (const option of this._kept.values()) this._sendOption(option)
       this.emit('connect')
       this.emit('ready')
       // as Node, a socket reads from the start unless paused, so a far side's end is seen with no reader attached
@@ -197,15 +203,41 @@ class Socket extends Duplex {
     setTimeout(() => callback(error))
   }
 
+  destroy(error?: Error): this {
+    // it takes a connect back that still waits
+    if (this._again) this.connecting = false
+    this._again = undefined
+    return super.destroy(error)
+  }
+
   /**
-   * As Node's net.Socket: the end callbacks run before 'finish', and once destroyed every pending write and end
-   * callback runs, the write in flight failing with ECANCELED and the ones behind it with the destroy's error, before
-   * 'close'. A socket that never connected runs them after 'close', the first failing with
-   * ERR_SOCKET_CLOSED_BEFORE_CONNECTION instead. 'close' carries whether the destroy had an error.
+   * As Node's net.Socket: the end callbacks run before 'finish', and 'close' follows the error of a destroy also when
+   * that has no listener or one that throws, which is reported as uncaught.
    */
   emit(event: string | symbol, ...args: any[]): boolean {
     if (event === 'finish') for (const settle of this._endCallbacks.splice(0)) settle()
-    if (event !== 'close' || !this.destroyed) return super.emit(event, ...args)
+    if (!this.destroyed || (event !== 'error' && event !== 'close')) return super.emit(event, ...args)
+    let heard = true
+    try {
+      heard = event === 'close' ? this._emitClose() : super.emit(event, ...args)
+    } catch (error) {
+      queueMicrotask(() => { throw error })
+    }
+    const again = event === 'close' ? this._again : undefined
+    if (again) {
+      this._again = undefined
+      this.connect(...again)
+    }
+    return heard
+  }
+
+  /**
+   * As Node's net.Socket: every pending write and end callback runs before 'close', the write in flight failing with
+   * ECANCELED and the ones behind it with the destroy's error. A socket that never connected runs them after 'close',
+   * the first failing with ERR_SOCKET_CLOSED_BEFORE_CONNECTION instead. 'close' carries whether the destroy had an
+   * error.
+   */
+  _emitClose(): boolean {
     const hadError = this._destroyError !== undefined
     // taken before 'close', whose listeners may connect again and write
     const [error, pending] = [this._destroyError, [...this._pending]]
@@ -217,6 +249,13 @@ class Socket extends Duplex {
     }
     settleAll(Object.assign(coded('write ECANCELED', 'ECANCELED'), { syscall: 'write' }))
     return super.emit('close', hadError)
+  }
+
+  // The stream would flow on at its next tick, which is a timer in a page: 4 ms or more each time a `pipe` waited
+  resume(): this {
+    super.resume()
+    queueMicrotask(() => { while (this.readableFlowing && this.read() !== null); })
+    return this
   }
 
   destroySoon(): void {
@@ -237,7 +276,7 @@ class Socket extends Duplex {
   }
 
   setTimeout(timeout: number, callback?: () => void): this {
-    if (callback) this.on('timeout', callback)
+    if (callback) this.once('timeout', callback)
     this.timeout = timeout
     this._restartTimer()
     return this
@@ -285,9 +324,13 @@ class Socket extends Duplex {
   }
 
   _setOption(option: TcpOption) {
+    this._kept.set(option.type, option)
+    if (this._connected) this._sendOption(option)
+  }
+
+  _sendOption(option: TcpOption) {
     const connection = this._connection
-    if (!connection) return void this.once('connect', () => this._setOption(option))
-    connection.then(async (connected) => {
+    connection?.then(async (connected) => {
       try {
         await connected?.socket.setOption(option)
       } catch (error) {
@@ -343,7 +386,12 @@ class Socket extends Duplex {
   connect(...args: unknown[]): this {
     const { host = 'localhost', port, callback } = netArgs(args)
     // as Node, a destroyed socket may connect again, here once its 'close' was emitted
-    if (this.destroyed && !this._readableState.closeEmitted) return this.once('close', () => this.connect(...args))
+    if (this.destroyed && !this._readableState.closeEmitted) {
+      this._again = args
+      this.connecting = true
+      return this
+    }
+    if (this._connection) return this.destroy(connectError(this.connecting ? 'EALREADY' : 'EISCONN', host, port))
     const provider = this._provider()
     if (this.destroyed) this._renew()
     if (callback) this.once('connect', callback)
@@ -352,12 +400,13 @@ class Socket extends Duplex {
     return this
   }
 
-  /** A destroyed socket as new, but for its listeners, its encoding and whether it flows. */
+  /** A destroyed socket as new, but for its listeners, pipes, encodings and options, and whether it flows. */
   _renew() {
-    const { flowing, encoding, decoder } = this._readableState
+    const { flowing, encoding, decoder, pipes } = this._readableState
+    const { defaultEncoding } = this._writableState
     // the stream's own `_undestroy` would keep the write the destroy cut off, and hold every later one behind it
-    Reflect.apply(Duplex, this, [this._options])
-    Object.assign(this._readableState, { flowing, encoding, decoder })
+    Reflect.apply(Duplex, this, [{ ...this._options, allowHalfOpen: this.allowHalfOpen, defaultEncoding }])
+    Object.assign(this._readableState, { flowing, encoding, decoder, pipes })
     this._connected = this._resetRequested = false
     this._local = this._remote = undefined
     this.bytesRead = this.bytesWritten = 0

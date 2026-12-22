@@ -1,6 +1,8 @@
 import type { Socket } from 'node:net'
 
 import { ErrorCode } from '@webvpn/client'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vite-plus/test'
 
 import { createNet } from '../src'
@@ -33,6 +35,35 @@ const watch = (socket: Socket) => {
     return log
   }
   return { log, write, end, settled }
+}
+
+/** The messages of the errors that nothing caught while `run` ran, which would otherwise end the test's process. */
+const uncaughtIn = async (run: () => Promise<void>) => {
+  const events = ['uncaughtException', 'unhandledRejection'] as const
+  const handlers = events.map((event) => [event, process.listeners(event as 'uncaughtException')] as const)
+  const uncaught: string[] = []
+  for (const event of events) process.removeAllListeners(event).on(event, (error: Error) => uncaught.push(error.message))
+  try {
+    await run()
+  } finally {
+    for (const [event, listeners] of handlers) {
+      process.removeAllListeners(event)
+      for (const listener of listeners) process.on(event, listener)
+    }
+  }
+  return uncaught
+}
+
+/** Runs `run` with `process.nextTick` as a page has it, a timer, here one of 100 ms. */
+const withSlowTicks = async (run: () => Promise<void>) => {
+  // by hand: `vi.spyOn` left its mock in place for the tests after this one in about half of the runs
+  const { nextTick } = process
+  process.nextTick = (callback: (...args: any[]) => void, ...args: any[]) => void setTimeout(callback, 100, ...args)
+  try {
+    await run()
+  } finally {
+    process.nextTick = nextTick
+  }
 }
 
 const setup = () => {
@@ -160,43 +191,50 @@ describe('a read', () => {
     let read = 0
     socket.on('data', () => { read++ })
     await wait(10)
-    // by hand: `vi.spyOn` left its mock in place for the tests after this one in about half of the runs
-    const { nextTick } = process
-    process.nextTick = (callback: (...args: any[]) => void, ...args: any[]) => void setTimeout(callback, 100, ...args)
-    try {
+    await withSlowTicks(async () => {
       for (let chunk = 0; chunk < 20; chunk++) peer.send('x')
       await vi.waitFor(() => expect(read).toBe(20))
-    } finally {
-      process.nextTick = nextTick
-      socket.destroy()
-    }
+    })
+    socket.destroy()
+  })
+
+  it('goes on as soon as the stream it is piped into has room again, without waiting for the next tick', async () => {
+    const { socket, peer } = await connected()
+    let taken = 0
+    // each chunk fills it, and the next one waits in the socket by the time it has room again
+    const sink = Object.assign(new EventEmitter(), {
+      write: () => {
+        taken++
+        setTimeout(() => sink.emit('drain'))
+        return false
+      },
+    })
+    socket.pipe(sink as unknown as NodeJS.WritableStream)
+    await wait(10)
+    await withSlowTicks(async () => {
+      for (let chunk = 0; chunk < 20; chunk++) peer.send('x')
+      await vi.waitFor(() => expect(taken).toBe(20))
+    })
+    socket.destroy()
   })
 
   it('goes on after a data listener that throws, whose error is reported as uncaught', async () => {
     const { socket, peer } = await connected()
-    const handlers = (['uncaughtException', 'unhandledRejection'] as const).map((event) => [event, process.listeners(event as 'uncaughtException')] as const)
-    const uncaught: string[] = []
-    for (const [event] of handlers) process.removeAllListeners(event).on(event, (error: Error) => uncaught.push(error.message))
-    try {
-      const read: string[] = []
-      socket.on('data', (data) => {
-        read.push(data.toString())
-        if (read.length === 1) throw new Error('a bug in the listener')
-      })
+    const read: string[] = []
+    socket.on('data', (data) => {
+      read.push(data.toString())
+      if (read.length === 1) throw new Error('a bug in the listener')
+    })
+    const uncaught = await uncaughtIn(async () => {
       await wait(10)
       for (const text of ['a', 'b', 'c']) {
         peer.send(text)
         await wait(10)
       }
       await vi.waitFor(() => expect(read).toEqual(['a', 'b', 'c']))
-      expect(uncaught).toEqual(['a bug in the listener'])
-    } finally {
-      for (const [event, listeners] of handlers) {
-        process.removeAllListeners(event)
-        for (const listener of listeners) process.on(event, listener)
-      }
-      socket.destroy()
-    }
+    })
+    expect(uncaught).toEqual(['a bug in the listener'])
+    socket.destroy()
   })
 })
 
@@ -276,6 +314,123 @@ describe('a destroyed socket that connects again', () => {
     expect([late.received(), late.teardown, second.teardown]).toEqual(['', ['close'], []])
     socket.destroy()
   })
+
+  // the logs of this and the next two are Node 26.13.1's against a real local TCP server (measured 2026-12-23)
+  it('is connecting from the connect on, and is destroyed by a destroy that comes before its close event', async () => {
+    const { relay, socket, emitted } = twice()
+    const log: string[] = []
+    for (const event of ['connect', 'close']) socket.on(event, () => log.push(event))
+    socket.connect(1, '198.51.100.9')
+    await emitted('connect')
+    socket.destroy()
+    socket.connect(2, '198.51.100.9')
+    expect([socket.connecting, socket.pending, socket.readyState]).toEqual([true, true, 'opening'])
+    socket.destroy()
+    await wait(30)
+    expect([socket.connecting, socket.destroyed, socket.readyState]).toEqual([false, true, 'closed'])
+    expect([log, relay.calls.connects.length]).toEqual([['connect', 'close'], 1])
+  })
+
+  it('emits close, and connects again, though its error had no listener or one that throws', async () => {
+    for (const listener of [undefined, () => { throw new Error('a bug in the listener') }]) {
+      const { relay, socket, first, emitted } = twice()
+      relay.next = relayError(ErrorCode.CONNECTION_REFUSED)
+      if (listener) socket.once('error', listener)
+      const uncaught = await uncaughtIn(async () => {
+        socket.connect(443, '198.51.100.9')
+        await emitted('close')
+        await wait(0)
+      })
+      expect(uncaught).toEqual([listener ? 'a bug in the listener' : 'connect ECONNREFUSED 198.51.100.9:443'])
+      relay.next = first.socket
+      socket.connect(443, '198.51.100.9')
+      await emitted('connect')
+      socket.destroy()
+    }
+  })
+
+  it('is destroyed by a second connect, while it connects or once it is connected, and leaves no socket open', async () => {
+    for (const [code, when] of [['EALREADY', 'connecting'], ['EISCONN', 'connected']] as const) {
+      const { relay, socket, first, emitted } = twice()
+      const errors: unknown[] = []
+      socket.on('error', ({ message }) => errors.push(message))
+      socket.connect(443, '198.51.100.9')
+      if (when === 'connected') await emitted('connect')
+      socket.connect(80, '198.51.100.9')
+      await emitted('close')
+      await wait(0)
+      expect([errors, relay.calls.connects.length, first.teardown]).toEqual([[`connect ${code} 198.51.100.9:80`], 1, ['close']])
+    }
+  })
+
+  it('sets its options on each connection, as Node', async () => {
+    const { socket, first, second, emitted } = twice()
+    socket.setNoDelay(false).setNoDelay(true)
+    socket.connect(443, '198.51.100.9')
+    await emitted('connect')
+    socket.setKeepAlive(true, 5000)
+    await wait(0)
+    const options = [{ type: 'noDelay', value: true }, { type: 'keepAlive', enabled: true, initialDelaySeconds: 5 }]
+    expect(first.options).toEqual(options)
+    socket.destroy()
+    socket.connect(443, '198.51.100.9')
+    await emitted('connect')
+    await wait(0)
+    expect(second.options).toEqual(options)
+    socket.destroy()
+  })
+
+  it('keeps its pipes, its default encoding and whether it is half open', async () => {
+    const { socket, first, second, emitted } = twice()
+    const [sink, taken] = [new PassThrough(), [] as string[]]
+    sink.on('data', (data) => taken.push(data.toString()))
+    socket.pipe(sink, { end: false })
+    socket.setDefaultEncoding('hex')
+    socket.allowHalfOpen = true
+    socket.connect(443, '198.51.100.9')
+    await emitted('connect')
+    first.send('one ')
+    await wait(10)
+    socket.destroy()
+    socket.connect(443, '198.51.100.9')
+    await emitted('connect')
+    second.send('two')
+    await vi.waitFor(() => expect(taken).toEqual(['one ', 'two']))
+    second.end()
+    await emitted('end')
+    await wait(10)
+    expect(socket.writable).toBe(true)
+    await new Promise((resolve) => socket.write('6869', resolve))
+    expect(second.received()).toBe('hi')
+    socket.unpipe(sink)
+    expect(socket.listenerCount('data')).toBe(0)
+    socket.destroy()
+  })
+
+  it('has nothing left of the connection before: no reset, no state, no late error', async () => {
+    const { relay, socket, first, second, emitted } = twice()
+    first.socket.reset = async () => { first.teardown.push('reset') }
+    const log: string[] = []
+    socket.on('error', (error) => log.push(describeError(error)))
+    socket.connect(443, '198.51.100.9')
+    await emitted('connect')
+    await wait(0)
+    socket.resetAndDestroy()
+    socket.connect(443, '198.51.100.9')
+    await emitted('connect')
+    first.reset()
+    await wait(10)
+    expect([log, socket.destroyed]).toEqual([[], false])
+    socket.destroy()
+    await emitted('close')
+    expect([first.teardown, second.teardown]).toEqual([['reset'], ['close']])
+
+    relay.next = relayError(ErrorCode.CONNECTION_REFUSED)
+    socket.connect(443, '198.51.100.9')
+    socket.write('lost', (error) => log.push(describeError(error)))
+    await emitted('close')
+    expect(log).toEqual(['ECONNREFUSED', 'ERR_SOCKET_CLOSED_BEFORE_CONNECTION'])
+  })
 })
 
 describe('the lifecycle', () => {
@@ -321,12 +476,15 @@ describe('the lifecycle', () => {
 
   it('an idle timeout only emits timeout, and the socket stays open', async () => {
     const { socket, log, settled } = await connected()
-    socket.setTimeout(20)
+    socket.setTimeout(20, () => log.push('its callback'))
     expect(socket.timeout).toBe(20)
     await wait(50)
     log.push(`after ${flags(socket)}`)
+    // as Node, the callback is there for one timeout
+    expect(socket.listenerCount('timeout')).toBe(1)
     socket.destroy()
-    expect(await settled()).toEqual(['timeout d=0 r=1 w=1', 'after d=0 r=1 w=1', 'close false d=1 r=0 w=0'])
+    expect(await settled())
+      .toEqual(['timeout d=0 r=1 w=1', 'its callback', 'after d=0 r=1 w=1', 'close false d=1 r=0 w=0'])
   })
 
   it('a reset from the far side destroys the socket with Node\'s ECONNRESET', async () => {
@@ -400,8 +558,9 @@ describe('the lifecycle', () => {
 
   it('the far side ending first ends this side too and closes, and a later end() calls back as already finished', async () => {
     const { socket, peer, log, end, settled } = await connected()
+    const closed = new Promise((resolve) => socket.once('close', resolve))
     peer.end()
-    await wait(10)
+    await closed
     log.push(`mid ${flags(socket)}`)
     end()
     expect(await settled()).toEqual([
