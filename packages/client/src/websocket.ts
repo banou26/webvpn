@@ -259,21 +259,9 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
 
   let settle!: (info: CloseInfo) => void
   const closed = new Promise<CloseInfo>((resolve) => { settle = resolve })
-  const close = (code: number, reason: string) => {
-    settle({ code, reason })
-    try {
-      // `encodeInto` takes whole characters only, so the cut falls on one
-      const { read } = new TextEncoder().encodeInto(reason, new Uint8Array(MAX_CLOSE_REASON_BYTES))
-      socket.close(4000 + code, reason.slice(0, read))
-    } catch {}
-  }
-
-  socket.onmessage = (event: MessageEvent) => {
-    if (event.data instanceof ArrayBuffer) receive(new Uint8Array(event.data))
-  }
-  socket.onclose = (event: CloseEvent) => {
+  const end = (info: CloseInfo) => {
     // first, so whoever reads the streams' end below finds the code already there
-    settle(closeInfo(event))
+    settle(info)
     clearTimeout(timer)
     const failure = new Error('the WebSocket closed')
     for (const stream of [...streams.values()]) terminate(stream, failure, false)
@@ -283,6 +271,22 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
       } catch {}
     }
   }
+  const close = (code: number, reason: string) => {
+    try {
+      // `encodeInto` takes whole characters only, so the cut falls on one
+      const { read } = new TextEncoder().encodeInto(reason, new Uint8Array(MAX_CLOSE_REASON_BYTES))
+      socket.close(4000 + code, reason.slice(0, read))
+    } catch {}
+    // not left to the close event, which comes up to a minute later when the network is gone
+    end({ code, reason })
+  }
+
+  let messages = 0
+  socket.onmessage = (event: MessageEvent) => {
+    messages++
+    if (event.data instanceof ArrayBuffer) receive(new Uint8Array(event.data))
+  }
+  socket.onclose = (event: CloseEvent) => end(closeInfo(event))
 
   const controlStream: Duplex = {
     readable: new ReadableStream<Uint8Array>({ start: (controller) => { control = controller } }),
@@ -307,6 +311,7 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
       if (socket.bufferedAmount <= DATAGRAM_SHED_BYTES) send(MuxKind.DATAGRAM, 0, packet)
     },
     buffered: () => socket.bufferedAmount,
+    heard: () => messages,
     closed,
     close,
   }

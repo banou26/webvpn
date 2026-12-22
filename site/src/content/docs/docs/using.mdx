@@ -198,7 +198,7 @@ The codes a page reads in `closed`:
 | Code | Name | When |
 | --- | --- | --- |
 | 0 | `NORMAL` | The page closed the session with `session.close()`. |
-| 1 | `PROTOCOL_ERROR` | A side could not read a frame, or the relay answered nothing. |
+| 1 | `PROTOCOL_ERROR` | A side could not read a frame, or the relay answered nothing, as over a WebSocket whose network is gone. |
 | 4 | `RESTARTING` | The relay stopped. A new session may open at once. |
 | 5 | `LOST` | The connection ended with no code, as a lost network does. |
 | 6 | `HELD_UPLOAD` | Over WebTransport, the session kept more room for its unread upload than its share for about 3 seconds, while the relay was short of it. A new session may open at once. |

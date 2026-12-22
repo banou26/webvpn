@@ -576,6 +576,20 @@ describe('the WebSocket mux', () => {
     expect(requests(sockets[1]!).map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpReset'])
   })
 
+  it('closes a session that read nothing since a request that got no answer, as when the network is gone', async () => {
+    vi.useFakeTimers()
+    const sockets = [new FakeSocket(), new FakeSocket()]
+    for (const socket of sockets) {
+      const tcp = await tcpOver(socket, 0)
+      void tcp.setOption({ type: 'noDelay', value: true }).catch(noop)
+    }
+    await vi.advanceTimersByTimeAsync(5000)
+    // not an answer, but the network is there
+    sockets[1]!.receive(MuxKind.DATA, 7, Uint8Array.of(1))
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(sockets.map(({ closedWith }) => closedWith)).toEqual([[4001, 'the relay answers nothing'], undefined])
+  })
+
   it('finishes and resets streams both ways', async () => {
     const { socket, open } = await mux()
     const first = await open(3)
@@ -651,6 +665,17 @@ describe('the WebSocket mux', () => {
     carrier.close(CloseCode.NORMAL, 'done')
     expect(socket.closedWith).toEqual([4000, 'done'])
     expect(await ending).toEqual({ code: CloseCode.NORMAL, reason: 'done' })
+  })
+
+  it('ends its streams as the client closes it, not at the close event, which a lost network holds up', async () => {
+    const { carrier, control, open } = await mux()
+    const { readable, writable } = await open(3, MuxStreamType.TCP, 0)
+    const reading = readable.getReader().read().catch((error: unknown) => error)
+    const writing = writable.getWriter().write(Uint8Array.of(1)).catch((error: unknown) => error)
+    carrier.close(CloseCode.NORMAL, 'done')
+    expect(await reading).toBeInstanceOf(Error)
+    expect(await writing).toBeInstanceOf(Error)
+    expect(await control.readable.getReader().read()).toEqual({ done: true, value: undefined })
   })
 
   it('cuts a close reason to the 123 UTF-8 bytes a WebSocket close takes, on a character', async () => {
