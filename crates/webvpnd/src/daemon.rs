@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -83,17 +83,21 @@ impl Daemon {
             config.forwarder = forwarder;
         }
         if settings.find_own_ipv4 {
-            config.own_addresses.extend(public_ipv4());
+            let bound = Some(settings.address).filter(|&ip| egress::is_public(ip));
+            config.own_addresses.extend(public_ipv4().into_iter().chain(bound));
         }
         let relay = Relay::new(Credentials::new(settings.policy, settings.credentials), config);
         if settings.watch_own_ipv6 {
             relay.watch_own_ipv6().context("WEBVPN_WATCH_OWN_IPV6: the system's IPv6 addresses could not be read")?;
         }
-        if public_only && relay.own_addresses().is_empty() {
-            warn!(
-                "no public address of the host is known: name it in WEBVPN_OWN_ADDRESSES, or a client that connects \
-                 to it does so from inside the host's network"
-            );
+        if public_only {
+            match relay.own_addresses().iter().any(IpAddr::is_ipv4) {
+                true => info!("a client that connects to the host's public IPv4 address reaches none of its programs"),
+                false => warn!(
+                    "no public IPv4 address of the host is known: if it has one, name it in WEBVPN_OWN_ADDRESSES, or a \
+                     client that connects to it does so from inside the host's network"
+                ),
+            }
         }
 
         let mut carriers = JoinSet::new();
@@ -214,7 +218,8 @@ impl Certificate {
 }
 
 /// Loads the certificate again every `every` and hands it to both carriers and `/cert-hash`, so a renewed certificate
-/// is served without closing a session: open sessions keep the one they started with.
+/// is served without closing a session: open sessions keep the one they started with. A self-signed one is renewed by
+/// the clock, which its end is told by too: a timer stands still while a computer sleeps.
 async fn renew(
     files: Option<CertificateFiles>,
     address: IpAddr,
@@ -223,10 +228,13 @@ async fn renew(
     tls: watch::Sender<Arc<rustls::ServerConfig>>,
     hash: watch::Sender<String>,
 ) {
-    let mut ticker = tokio::time::interval(every);
-    ticker.tick().await;
+    let mut loaded = SystemTime::now();
     loop {
-        ticker.tick().await;
+        tokio::time::sleep(every.min(Duration::from_secs(60))).await;
+        if files.is_none() && loaded.elapsed().is_ok_and(|age| age < every) {
+            continue;
+        }
+        loaded = SystemTime::now();
         let certificate = match Certificate::load(&files, address).await {
             Ok(certificate) => certificate,
             Err(error) => {
@@ -274,7 +282,8 @@ async fn serve_http(listener: TcpListener, relay: Relay<Credentials>, hash: watc
 
 async fn answer(mut tcp: TcpStream, relay: Relay<Credentials>, hash: watch::Receiver<String>) -> Result<()> {
     let mut head = Vec::new();
-    while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+    // lines that end without a carriage return too, as a check written in a shell sends them
+    while !head.windows(3).any(|end| end == b"\n\r\n" || end.ends_with(b"\n\n")) {
         if head.len() > 8192 || tcp.read_buf(&mut head).await? == 0 {
             return Ok(());
         }

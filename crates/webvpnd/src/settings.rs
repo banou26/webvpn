@@ -31,7 +31,8 @@ pub struct Settings {
     pub renew: Duration,
     /// The relay's settings apart from its policy, with the defaults of `Config` where no variable sets them.
     pub config: Config,
-    /// Whether the public IPv4 address the host sends from is one of the relay's own: when no variable names any.
+    /// Whether the public IPv4 address the host sends from is one of the relay's own, and a public one the carriers
+    /// bind: when no variable names any, and clients reach public addresses only.
     pub find_own_ipv4: bool,
     /// Whether the relay reads its own global IPv6 addresses from the system, see `Relay::watch_own_ipv6`.
     pub watch_own_ipv6: bool,
@@ -110,6 +111,8 @@ impl Settings {
             min_bind_port: vars.or("WEBVPN_MIN_BIND_PORT", basic.min_bind_port)?,
             ..basic
         };
+        // where clients may reach the host's network, that holds its programs and its neighbours at any address
+        let public_only = !policy.allow_private_targets;
         let settings = Self {
             address: vars.or("WEBVPN_ADDRESS", Ipv4Addr::UNSPECIFIED.into())?,
             webtransport_port: vars.or("WEBVPN_WEBTRANSPORT_PORT", 4433)?,
@@ -118,8 +121,8 @@ impl Settings {
             http_port: vars.or("WEBVPN_HTTP_PORT", 8080)?,
             certificate,
             renew,
-            find_own_ipv4: vars.get("WEBVPN_OWN_ADDRESSES")?.is_none(),
-            watch_own_ipv6: vars.or("WEBVPN_WATCH_OWN_IPV6", true)?,
+            find_own_ipv4: public_only && vars.get("WEBVPN_OWN_ADDRESSES")?.is_none(),
+            watch_own_ipv6: vars.or("WEBVPN_WATCH_OWN_IPV6", public_only)?,
             policy,
             credentials: vars.list("WEBVPN_CREDENTIALS")?,
             drain: Duration::from_secs(vars.or("WEBVPN_DRAIN_SECONDS", 5)?),
@@ -204,7 +207,8 @@ impl<F: Fn(&str) -> Result<String, VarError>> Vars<F> {
     fn dns_endpoint(&self) -> Result<Option<Dns>> {
         let name = "WEBVPN_DNS_UPSTREAM";
         let Some(url) = self.get(name)?.filter(|url| !url.trim().is_empty()) else { return Ok(None) };
-        if !["https://", "http://"].iter().any(|scheme| url.starts_with(scheme)) {
+        let start = url.trim_start().to_ascii_lowercase();
+        if !["https://", "http://"].iter().any(|scheme| start.starts_with(scheme)) {
             bail!("{name} is no web address: give a DNS over HTTPS endpoint, such as https://dns.example/dns-query");
         }
         Ok(Some(Dns::Https(url)))
@@ -487,13 +491,21 @@ mod tests {
         for blank in ["", " ", "\t\n"] {
             assert_eq!(parse(&[("WEBVPN_DNS_UPSTREAM", blank)]).unwrap().config.dns, None, "{blank:?}");
         }
-        for value in ["https://dns.example/dns-query", "http://192.0.2.53/dns-query"] {
+        for value in ["https://dns.example/dns-query", "http://192.0.2.53/dns-query", " HTTPS://dns.example/"] {
             assert_eq!(parse(&[("WEBVPN_DNS_UPSTREAM", value)]).unwrap().config.dns, Some(Dns::Https(value.into())));
         }
         // the daemon asks neither the host's resolver nor a DNS server
         for value in ["192.0.2.53", "192.0.2.53:53", "[2001:db8::53]:53", "system", "ftp://dns.example"] {
             assert!(refusal(&[("WEBVPN_DNS_UPSTREAM", value)]).starts_with("WEBVPN_DNS_UPSTREAM is no web address"));
         }
+    }
+
+    #[test]
+    fn where_clients_may_reach_private_addresses_no_address_is_the_relay_s_own_unless_named() {
+        let private = ("WEBVPN_ALLOW_PRIVATE_TARGETS", "true");
+        let settings = parse(&[private]).unwrap();
+        assert!(!settings.find_own_ipv4 && !settings.watch_own_ipv6);
+        assert!(parse(&[private, ("WEBVPN_WATCH_OWN_IPV6", "true")]).unwrap().watch_own_ipv6);
     }
 
     #[test]

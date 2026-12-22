@@ -275,6 +275,13 @@ async fn the_http_listener_answers_health_ready_metrics_and_the_certificate_hash
     assert_eq!(body, pair.hash.fmt(Sha256DigestFmt::BytesArray));
 
     assert_eq!(status(&http(port, "/other").await.0), "http/1.1 404 not found");
+
+    // as a health check written in a shell asks, with /dev/tcp and echo
+    let mut plain = within(TcpStream::connect((LOCALHOST, port))).await.unwrap();
+    plain.write_all(b"GET /ready HTTP/1.0\n\n").await.unwrap();
+    let mut answer = String::new();
+    within(plain.read_to_string(&mut answer)).await.unwrap();
+    assert!(answer.ends_with("\r\n\r\nReady"), "{answer}");
 }
 
 #[tokio::test]
@@ -533,6 +540,17 @@ async fn the_program_refuses_a_value_that_does_not_parse_by_its_name() {
 
 #[tokio::test]
 async fn the_program_answers_health_and_exits_0_on_sigterm() {
+    // an IPv6 address alone leaves it open where the host's IPv4 one leads
+    let warned = "no public IPv4 address of the host is known";
+    for (own, warns) in [("2001:db8::7", true), ("2001:db8::7,203.0.113.7", false)] {
+        let said = started_and_stopped(own).await;
+        assert!(said.contains("no credential is set: the relay is open to every client"), "{said}");
+        assert_eq!(said.contains(warned), warns, "{said}");
+    }
+}
+
+/// Runs the program with those own addresses, asks for its health and stops it. Returns what it logged as it started.
+async fn started_and_stopped(own: &str) -> String {
     let mut program = Command::new(env!("CARGO_BIN_EXE_webvpnd"))
         .env_clear()
         .envs([
@@ -540,6 +558,7 @@ async fn the_program_answers_health_and_exits_0_on_sigterm() {
             ("WEBVPN_WEBTRANSPORT_PORT", "0"),
             ("WEBVPN_WEBSOCKET_PORT", "0"),
             ("WEBVPN_HTTP_PORT", "0"),
+            ("WEBVPN_OWN_ADDRESSES", own),
         ])
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -557,7 +576,6 @@ async fn the_program_answers_health_and_exits_0_on_sigterm() {
         }
     })
     .await;
-    assert!(said.contains("no credential is set: the relay is open to every client"), "{said}");
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
     let (head, body) = http(port, "/health").await;
@@ -565,6 +583,7 @@ async fn the_program_answers_health_and_exits_0_on_sigterm() {
     let pid = program.id().unwrap().to_string();
     assert!(within(Command::new("kill").args(["-TERM", &pid]).status()).await.unwrap().success());
     assert_eq!(within(program.wait()).await.unwrap().code(), Some(0));
+    said
 }
 
 #[cfg(target_os = "linux")]
