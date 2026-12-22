@@ -115,7 +115,13 @@ class Socket extends Duplex {
         }
         this.bytesRead += value.byteLength
         this._restartTimer()
-        this.push(value)
+        // The next read is asked for here, also after a listener that threw. The stream would ask on its next tick,
+        // which is a timer in a page, 4 ms once nested and a second in a hidden tab, and never after a throw.
+        try {
+          this.push(value)
+        } finally {
+          this.read(0)
+        }
       }, (error: unknown) => {
         // destroy() emits 'error' itself; emitting it first would let a listener read again
         this.destroy(nodeError(error, 'read'))

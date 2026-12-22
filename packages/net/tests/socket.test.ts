@@ -1,7 +1,7 @@
 import type { Socket } from 'node:net'
 
 import { ErrorCode } from '@webvpn/client'
-import { describe, expect, it } from 'vite-plus/test'
+import { describe, expect, it, vi } from 'vite-plus/test'
 
 import { createNet } from '../src'
 import { address, fakeProvider, fakeSocket, relayError, wait } from './fake'
@@ -151,6 +151,52 @@ describe('the data', () => {
     await wait(20)
     expect(read).toBe(64 * 4096)
     socket.destroy()
+  })
+})
+
+describe('a read', () => {
+  it('asks for the peer\'s next bytes without waiting for the next tick, which is a slow timer in a page', async () => {
+    const { socket, peer } = await connected()
+    let read = 0
+    socket.on('data', () => { read++ })
+    await wait(10)
+    // by hand: `vi.spyOn` left its mock in place for the tests after this one in about half of the runs
+    const { nextTick } = process
+    process.nextTick = (callback: (...args: any[]) => void, ...args: any[]) => void setTimeout(callback, 100, ...args)
+    try {
+      for (let chunk = 0; chunk < 20; chunk++) peer.send('x')
+      await vi.waitFor(() => expect(read).toBe(20))
+    } finally {
+      process.nextTick = nextTick
+      socket.destroy()
+    }
+  })
+
+  it('goes on after a data listener that throws, whose error is reported as uncaught', async () => {
+    const { socket, peer } = await connected()
+    const handlers = (['uncaughtException', 'unhandledRejection'] as const).map((event) => [event, process.listeners(event as 'uncaughtException')] as const)
+    const uncaught: string[] = []
+    for (const [event] of handlers) process.removeAllListeners(event).on(event, (error: Error) => uncaught.push(error.message))
+    try {
+      const read: string[] = []
+      socket.on('data', (data) => {
+        read.push(data.toString())
+        if (read.length === 1) throw new Error('a bug in the listener')
+      })
+      await wait(10)
+      for (const text of ['a', 'b', 'c']) {
+        peer.send(text)
+        await wait(10)
+      }
+      await vi.waitFor(() => expect(read).toEqual(['a', 'b', 'c']))
+      expect(uncaught).toEqual(['a bug in the listener'])
+    } finally {
+      for (const [event, listeners] of handlers) {
+        process.removeAllListeners(event)
+        for (const listener of listeners) process.on(event, listener)
+      }
+      socket.destroy()
+    }
   })
 })
 

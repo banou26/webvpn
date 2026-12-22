@@ -51,3 +51,5 @@ webpack and esbuild have the same setting, `resolve.alias` and `alias`. The pack
 - `bytesWritten` counts what the relay took, not what waits in the buffer.
 - A socket option set before `connect`, or one the relay refuses, emits `error`. `setTypeOfService` keeps the value
   but does not send it.
+- A `for await` loop over a socket reads a few megabytes a second at most: in a page, the stream hands it each piece on
+  a timer. A `data` listener and `pipe` have no such limit.
