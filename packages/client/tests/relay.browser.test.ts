@@ -106,6 +106,31 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
     expect(error).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
   })
 
+  it('fails a write that waits for the peer, at the socket\'s abort and at the session\'s end', async () => {
+    const session = await opened()
+    const waiting = async () => {
+      const socket = await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })
+      const writer = socket.writable.getWriter()
+      await writer.write(encoder.encode('pause'))
+      let written = 0
+      const failed = outcome((async () => {
+        for (;; written++) await writer.write(new Uint8Array(1024 * 1024))
+      })())
+      for (let before = -1; before < written;) {
+        before = written
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
+      return { writer, failed }
+    }
+    const [aborted, open] = [await waiting(), await waiting()]
+    const reason = new Error('stop')
+    await limited(aborted.writer.abort(reason))
+    expect(await limited(aborted.failed)).toBe(reason)
+    session.close()
+    expect(await limited(open.failed)).toMatchObject({ closeCode: CloseCode.NORMAL })
+    expect(await limited(outcome(open.writer.write(Uint8Array.of(1))))).toMatchObject({ closeCode: CloseCode.NORMAL })
+  })
+
   it('accepts a connection on a listener', async () => {
     const session = await opened()
     const listener = await session.tcpListen({ ip: LOOPBACK, port: 0 })

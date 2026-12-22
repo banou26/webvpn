@@ -493,8 +493,8 @@ describe('the WebSocket mux', () => {
     expect(sizes(socket, 7)).toEqual([1])
     socket.receive(MuxKind.RESET, 7)
     const closed = writer.close().catch((error: unknown) => error)
-    // a failed close waits a second for the download to tell whether the peer reset
-    await vi.advanceTimersByTimeAsync(1000)
+    // a failed close waits a second for the download to tell whether the peer reset, and a turn for the session's end
+    await vi.advanceTimersByTimeAsync(1001)
     expect(await closed).toBeInstanceOf(Error)
     expect(socket.frames(MuxKind.FIN, 7)).toEqual([])
   })
@@ -515,6 +515,19 @@ describe('the WebSocket mux', () => {
     const reader = tcp.readable.getReader()
     expect((await reader.read()).value).toEqual(Uint8Array.of(5, 6))
     expect(await reader.read().catch((error: unknown) => error)).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+  })
+
+  it('fails a TCP socket\'s write with the session\'s error at once when the session ends', async () => {
+    vi.useFakeTimers()
+    const socket = new FakeSocket()
+    const tcp = await tcpOver(socket, 0)
+    let written: unknown
+    void tcp.writable.getWriter().write(Uint8Array.of(1)).catch((error: unknown) => { written = error })
+    await settle()
+    socket.end(4004, 'stopping')
+    // with no timer run, though nobody reads the socket, which would tell that its download ended too
+    await settle()
+    expect(written).toMatchObject({ closeCode: CloseCode.RESTARTING })
   })
 
   it('resets a TCP socket\'s stream at once when its writable is aborted while a write waits for credit', async () => {
@@ -574,6 +587,26 @@ describe('the WebSocket mux', () => {
     expect(ahead(sockets[1]!, 'tcpReset')).toBe(128 * 1024)
     await vi.advanceTimersByTimeAsync(10_000)
     expect(requests(sockets[1]!).map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpReset'])
+  })
+
+  it('stops a TCP socket\'s upload once the relay ended the stream of the closed socket', async () => {
+    const socket = new FakeSocket()
+    const tcp = await tcpOver(socket, 4 * 1024 * 1024)
+    const writer = tcp.writable.getWriter()
+    const written = writer.write(new Uint8Array(1024 * 1024)).catch((error: unknown) => error)
+    await settle()
+    const resetting = tcp.reset()
+    await settle()
+    const { id } = requests(socket).at(-1) as { id: number }
+    socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket({ type: 'ok', id }))
+    await resetting
+    expect(socket.frames(MuxKind.RESET, 7)).toEqual([])
+    socket.receive(MuxKind.FIN, 7)
+    expect(await written).toBeInstanceOf(Error)
+    expect(socket.frames(MuxKind.RESET, 7)).toHaveLength(1)
+    socket.receive(MuxKind.CREDIT, 7, u32(128 * 1024))
+    expect(total(socket, 7)).toBe(128 * 1024)
+    expect(await writer.write(Uint8Array.of(1)).catch((error: unknown) => error)).toBeInstanceOf(Error)
   })
 
   it('closes a session that read nothing since a request that got no answer, as when the network is gone', async () => {

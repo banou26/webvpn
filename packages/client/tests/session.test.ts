@@ -461,6 +461,8 @@ describe('a TCP socket', () => {
     await vi.waitFor(() => expect(stream.desiredSize()).toBe(1))
     stream.reset(ResetCode.CLOSED)
     expect(await isPending(socket.reset())).toBe(false)
+    // which in Firefox cuts the end of what was written before the close
+    expect(stream.seen.aborted).toBe(false)
     // the hello, the connect and the one close
     expect(relay.packets).toHaveLength(3)
   })
@@ -501,6 +503,44 @@ describe('a TCP socket', () => {
     relay.close(CloseCode.RESTARTING, 'the relay is stopping')
     expect(await outcome(socket.readable.getReader().read())).toMatchObject({ code: ErrorCode.OTHER })
     expect(await session.closed).toEqual({ code: CloseCode.RESTARTING, reason: 'the relay is stopping' })
+  })
+
+  it('fails the write in flight and later ones with the session\'s error, though the browser never settles them', async () => {
+    const { relay, session } = await opened()
+    const [first, second] = [await connected(relay, session), await connected(relay, session, 6)]
+    first.stream.holdWrites()
+    second.stream.holdWrites()
+    const writing = outcome(first.socket.writable.getWriter().write(Uint8Array.of(1)))
+    await settle()
+    relay.close(CloseCode.RESTARTING, 'the relay is stopping')
+    expect(await writing).toMatchObject({ closeCode: CloseCode.RESTARTING })
+    const later = outcome(second.socket.writable.getWriter().write(Uint8Array.of(1)))
+    expect(await later).toMatchObject({ closeCode: CloseCode.RESTARTING })
+  })
+
+  it('fails the write in flight at once when its writable is aborted, though the browser holds it', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    stream.holdWrites()
+    const writer = socket.writable.getWriter()
+    const writing = outcome(writer.write(Uint8Array.of(1)))
+    await settle()
+    const reason = new Error('stop')
+    expect(await isPending(writer.abort(reason))).toBe(false)
+    expect(await writing).toBe(reason)
+  })
+
+  it('gives the session\'s error where the browser failed the stream just ahead of the session\'s end', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    const reading = outcome(socket.readable.getReader().read())
+    stream.breakWrites(new Error('Connection lost.'))
+    const writing = outcome(socket.writable.getWriter().write(Uint8Array.of(1)))
+    stream.fail(new Error('Connection lost.'))
+    await settle()
+    relay.close(CloseCode.LOST, '')
+    expect(await reading).toMatchObject({ closeCode: CloseCode.LOST })
+    expect(await writing).toMatchObject({ closeCode: CloseCode.LOST })
   })
 })
 
