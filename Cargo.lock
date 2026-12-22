@@ -2004,11 +2004,11 @@ dependencies = [
 
 [[package]]
 name = "webvpn-proto"
-version = "0.6.7"
+version = "0.6.8"
 
 [[package]]
 name = "webvpn-server"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2030,7 +2030,7 @@ dependencies = [
 
 [[package]]
 name = "webvpn-stack"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "smoltcp",
  "webvpn-proto",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "webvpnd"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "axum",
