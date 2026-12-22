@@ -393,9 +393,8 @@ impl<P: Policy> Relay<P> {
     /// - `HELD_UPLOAD` over WebTransport when the session kept more window than its share of
     ///   [`Config::max_held_upload_bytes`] for about 3 seconds while the relay was short of it;
     /// - `PROTOCOL_ERROR` when its setup, from this call to the client's hello, takes longer than
-    ///   [`Config::setup_timeout`], when the relay requires a credential ([`Auth::Required`]) and accepted none by then
-    ///   or refused ten, or when the client breaks the protocol, and `VERSION_MISMATCH` when the client's version does
-    ///   not suit;
+    ///   [`Config::setup_timeout`], when the relay requires a credential ([`Auth::Required`]) and accepted none by
+    ///   then, or when the client breaks the protocol, and `VERSION_MISMATCH` when the client's version does not suit;
     /// - `NORMAL` when the client ends it.
     ///
     /// Before each close the client is told the same code and reason in a `Bye` on the control stream, whenever the
