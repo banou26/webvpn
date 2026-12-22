@@ -61,6 +61,12 @@ curl http://127.0.0.1:8080/cert-hash
 
 A page passes that array to `new WebTransport()` in the `serverCertificateHashes` option, as `{ algorithm: 'sha-256', value: new Uint8Array(hash) }`.
 
+**The key exchange** has no setting. A browser that offers X25519MLKEM768, as Chrome, Firefox and Safari 26 do, gets it on both carriers, so what is recorded of a session today does not open to a quantum computer later. Any other client gets X25519 or P-256. With OpenSSL 3.5 or newer, this prints the group the WebSocket port gave:
+
+```sh
+openssl s_client -connect relay.example.com:8443 -groups X25519MLKEM768 </dev/null 2>/dev/null | grep 'TLS1.3 group'
+```
+
 ## Settings
 
 Every setting is optional. A boolean is `true` or `false`, and a list is comma separated. A value that does not parse stops the program at start, with a message that names the variable and never repeats its value.

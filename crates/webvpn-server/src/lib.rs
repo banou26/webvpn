@@ -23,6 +23,8 @@ mod system_dns;
 mod tcp;
 #[cfg(test)]
 mod testing;
+#[cfg(any(feature = "webtransport", feature = "websocket"))]
+mod tls;
 mod transport;
 #[cfg(all(feature = "tun", target_os = "linux"))]
 pub mod tun;

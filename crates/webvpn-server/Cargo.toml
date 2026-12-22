@@ -12,9 +12,9 @@ categories = ["network-programming", "web-programming"]
 [features]
 default = ["webtransport", "websocket"]
 # The WebTransport carrier.
-webtransport = ["dep:quinn", "dep:wtransport"]
+webtransport = ["dep:ml-kem", "dep:quinn", "dep:rustls", "dep:wtransport"]
 # The WebSocket carrier, for clients without WebTransport.
-websocket = ["dep:futures", "dep:tokio-rustls", "dep:tokio-tungstenite"]
+websocket = ["dep:futures", "dep:ml-kem", "dep:rustls", "dep:tokio-rustls", "dep:tokio-tungstenite"]
 # Closes a WebTransport session with a CLOSE_WEBTRANSPORT_SESSION capsule, the only close whose code a browser
 # shows a page. Needs a wtransport that has `Connection::close_session` (its pull request 337), so it is off by
 # default.
@@ -32,9 +32,11 @@ anyhow = "1"
 bytes = "1"
 futures = { version = "0.3", optional = true }
 libc = "0.2.191"
+ml-kem = { version = "0.3.8", default-features = false, features = ["getrandom", "zeroize"], optional = true }
 # named for its version alone: wtransport takes it from 0.11.6, and `Connection::set_send_window` came with 0.11.9
 quinn = { version = "0.11.9", default-features = false, optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 socket2 = "0.5.7"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
@@ -53,6 +55,9 @@ windows-sys = { version = "0.61", features = ["Win32_Media"] }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+# a client's half of X25519MLKEM768 that shares no code with the relay's. It needs a processor with AVX2 and ADX, or
+# one of arm64 with AES
+rustls-graviola = "0.4.6"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time", "test-util"] }
 
 [[example]]

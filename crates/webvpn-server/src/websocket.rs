@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 pub use tokio_rustls::rustls;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
@@ -25,7 +26,7 @@ use tracing::{debug, warn};
 use crate::policy::{Policy, Proto};
 use crate::relay::Relay;
 use crate::session::{Setup, UdpCarrier};
-use crate::ws;
+use crate::{tls, ws};
 
 /// The most the listener reads of a request head, from the request line to the blank line that ends it.
 const MAX_REQUEST_HEAD_BYTES: usize = 8 * 1024;
@@ -57,7 +58,8 @@ pub type Handler = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 pub struct Options {
     /// The TLS settings, for `wss://`. A connection takes the value the receiver holds when it is accepted, so a new
     /// value (a renewed certificate, say) applies to the connections accepted after it and leaves open ones as they
-    /// are. The listener speaks HTTP/1.1 only: the config's ALPN protocols must be empty or `http/1.1`.
+    /// are. Make it with [`server_config`]. The listener speaks HTTP/1.1 only: the ALPN protocols of a config made
+    /// otherwise must be empty or `http/1.1`.
     ///
     /// `None` serves plain `ws://`, for tests and for a relay behind something that ends TLS for it.
     pub tls: Option<watch::Receiver<Arc<ServerConfig>>>,
@@ -68,6 +70,23 @@ pub struct Options {
     ///
     /// `None` answers every such request with a `404`.
     pub http: Option<Handler>,
+}
+
+/// The TLS settings for [`Options::tls`], with `chain` as the listener's certificate, its own first, and `key` as the
+/// private key of that one. They take TLS 1.2 and 1.3.
+///
+/// A client that sends a key for X25519MLKEM768, as Chrome, Firefox and Safari 26 do, gets that key exchange, at no
+/// round trip more: what is recorded of its session does not open to a quantum computer later. Any other gets X25519
+/// or P-256. Settings made with rustls's own builder do not offer X25519MLKEM768, which its *ring* provider does not
+/// have: a program that needs the builder, to ask for a client's certificate say, gives it this config's
+/// `crypto_provider()`, which is for a server only.
+///
+/// An error says that the key is not the certificate's, or that one of them cannot be used.
+pub fn server_config(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig, rustls::Error> {
+    tls::server_config(chain, key, rustls::ALL_VERSIONS, b"http/1.1")
 }
 
 type Upgraded = WebSocketStream<Prefixed<Either<TlsStream<TcpStream>, TcpStream>>>;
@@ -387,10 +406,7 @@ mod tests {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-        let server = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.der().clone()], key.into())
-            .unwrap();
+        let server = server_config(vec![cert.der().clone()], key.into()).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         let client = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();

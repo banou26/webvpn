@@ -8,14 +8,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
+use rustls_graviola::kx;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::crypto::ring::{self, kx_group};
+use tokio_rustls::rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::{ClientConfig, HandshakeKind, NamedGroup, RootCertStore};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -73,9 +76,16 @@ impl Pair {
 
     /// A TLS client that trusts this certificate and nothing else.
     fn trusted(&self) -> TlsConnector {
+        self.trusted_offering(ring::DEFAULT_KX_GROUPS)
+    }
+
+    /// Such a client that offers these groups for the key exchange and no other.
+    fn trusted_offering(&self, kx_groups: &[&'static dyn SupportedKxGroup]) -> TlsConnector {
         let mut roots = RootCertStore::empty();
         roots.add(self.der.clone().into()).unwrap();
-        TlsConnector::from(Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()))
+        let provider = CryptoProvider { kx_groups: kx_groups.to_vec(), ..ring::default_provider() };
+        let config = ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions();
+        TlsConnector::from(Arc::new(config.unwrap().with_root_certificates(roots).with_no_client_auth()))
     }
 }
 
@@ -289,6 +299,22 @@ async fn a_websocket_session_runs_end_to_end_and_load_counts_it() {
     assert_eq!(client.hello().await & features::AUTH, 0, "a relay without credentials takes none");
     client.connect_and_echo(1, echo().await).await;
     assert_eq!(get(tls(port, &pair.trusted()).await.unwrap(), "/load").await.1, load(1));
+}
+
+#[tokio::test]
+async fn the_websocket_gives_x25519mlkem768_to_a_client_that_offers_it_and_x25519_to_one_that_does_not() {
+    let pair = Pair::new("key-exchange");
+    let daemon = start(settings(), &pair).await;
+    let port = daemon.ports().websocket.unwrap();
+    // a browser's groups, in its order
+    let groups = [kx::X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    for (offered, used) in [(&groups[..], NamedGroup::X25519MLKEM768), (&groups[1..], NamedGroup::X25519)] {
+        let mut client = Mux::open(port, &pair.trusted_offering(offered)).await;
+        client.hello().await;
+        let (_, tls) = client.ws.get_ref().get_ref();
+        assert_eq!(tls.negotiated_key_exchange_group().unwrap().name(), used);
+        assert_eq!(tls.handshake_kind(), Some(HandshakeKind::Full), "a round trip more, for {used:?}");
+    }
 }
 
 /// The client's side of a WebTransport stream, as control frames.

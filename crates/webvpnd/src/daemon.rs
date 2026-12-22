@@ -191,12 +191,7 @@ impl Certificate {
         let hash = leaf.hash().fmt(Sha256DigestFmt::BytesArray);
         let chain = chain.iter().map(|certificate| CertificateDer::from(certificate.der().to_vec())).collect();
         let key = PrivateKeyDer::try_from(identity.private_key().secret_der().to_vec()).map_err(anyhow::Error::msg)?;
-        // only the `ring` provider is compiled in, so the default builder takes it without an install
-        let mut tls = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(chain, key)
-            .context("the certificate and its key do not go together")?;
-        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls = websocket::server_config(chain, key).context("the certificate and its key do not go together")?;
         Ok(Self { identity, tls: Arc::new(tls), hash })
     }
 }

@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::version::TLS13;
 use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 use tracing::debug;
@@ -24,6 +26,7 @@ use wtransport::endpoint::IncomingSession;
 use wtransport::error::StreamOpeningError;
 use wtransport::quinn::congestion::BbrConfig;
 use wtransport::quinn::{self, MtuDiscoveryConfig};
+use wtransport::tls::WEBTRANSPORT_ALPN;
 use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig, VarInt};
 
 pub use wtransport;
@@ -31,6 +34,7 @@ pub use wtransport;
 use crate::policy::{Policy, Proto};
 use crate::relay::{Relay, CLOSE_WAIT};
 use crate::session::{Setup, UdpCarrier};
+use crate::tls;
 use crate::transport::{Ended, NoRoom, SendHalf, Transport, UploadReceived, UploadWindows, STREAM_WAIT};
 
 /// The endpoint settings the relay's sessions are tuned for, with `identity` as the endpoint's certificate.
@@ -44,6 +48,10 @@ use crate::transport::{Ended, NoRoom, SendHalf, Transport, UploadReceived, Uploa
 /// The certificate is the caller's to load and renew: build the [`Identity`] (`Identity::load_pemfiles`, or
 /// `Identity::self_signed`, whose certificate a browser takes only by its hash and for 14 days at most), and reload the
 /// endpoint with a new config when the certificate changes. Open sessions keep theirs.
+///
+/// A client that sends a key for X25519MLKEM768, as Chrome, Firefox and Safari 26 do, gets that key exchange, at no
+/// round trip more: what is recorded of its session does not open to a quantum computer later. Any other gets X25519
+/// or P-256.
 ///
 /// A connection may send 1 MiB in all before the relay read it, until [`Relay::serve`] admitted its session, then 4
 /// MiB, and up to 64 MiB as its uploads need and the relay's budget allows
@@ -67,7 +75,11 @@ pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identit
         .mtu_discovery_config(Some(MtuDiscoveryConfig::default()))
         // inside the idle timeout, quinn's 30 s or the client's own when shorter, so a quiet session stays open
         .keep_alive_interval(Some(Duration::from_secs(5)));
-    bind.with_custom_transport(identity, transport).build()
+    let chain = identity.certificate_chain().as_slice().iter();
+    let chain = chain.map(|certificate| CertificateDer::from(certificate.der().to_vec())).collect();
+    let key = PrivateKeyDer::try_from(identity.private_key().secret_der().to_vec()).expect("a private key");
+    let tls = tls::server_config(chain, key, &[&TLS13], WEBTRANSPORT_ALPN).expect("a certificate and its key");
+    bind.with_custom_tls_and_transport(tls, transport).build()
 }
 
 /// How much of one stream a client may send before the relay read it. A page loses nothing to it: Chromium 156 has at
@@ -548,6 +560,9 @@ mod tests {
     use std::sync::OnceLock;
     use std::task::{Context, Poll, Waker};
 
+    use rustls::crypto::ring::kx_group;
+    use rustls::crypto::SupportedKxGroup;
+    use rustls_graviola::kx;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
@@ -561,6 +576,7 @@ mod tests {
     use wtransport::proto::settings::Settings;
     use wtransport::proto::stream_header::StreamHeader;
     use wtransport::quinn::congestion::Bbr;
+    use wtransport::tls::client::ServerHashVerification;
     use wtransport::tls::Sha256Digest;
     use wtransport::ClientConfig;
 
@@ -573,6 +589,7 @@ mod tests {
     use crate::tcp::tests::{answer, answers_then_resets, code};
     use crate::tcp::{DRAIN_QUIET, PEER_RESET_CLOSE_LIMIT, PEER_RESET_DISCARD_BYTES};
     use crate::testing::settled;
+    use crate::tls::tests::offering;
     use crate::transport::{with_prefix, SOCKET_STREAM_SETUP_TIMEOUT};
 
     /// How long a client waits on the relay before the test fails.
@@ -600,6 +617,15 @@ mod tests {
 
     fn client_config(hash: &Sha256Digest) -> ClientConfig {
         ClientConfig::builder().with_bind_address(loopback()).with_server_certificate_hashes([hash.clone()]).build()
+    }
+
+    /// A client that offers these groups for the key exchange and no other.
+    fn client_offering(hash: &Sha256Digest, groups: &[&'static dyn SupportedKxGroup]) -> ClientConfig {
+        let tls = rustls::ClientConfig::builder_with_provider(offering(groups)).with_protocol_versions(&[&TLS13]);
+        let verifier = Arc::new(ServerHashVerification::new([hash.clone()]));
+        let mut tls = tls.unwrap().dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth();
+        tls.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
+        ClientConfig::builder().with_bind_address(loopback()).with_custom_tls(tls).build()
     }
 
     /// A policy that lets sessions reach loopback.
@@ -639,8 +665,11 @@ mod tests {
 
     impl<P: Policy> Served<P> {
         async fn connect(&self) -> Result<Connection, ConnectingError> {
-            let client = Endpoint::client(client_config(&self.hash)).unwrap();
-            within(client.connect(format!("https://{}/", self.address))).await
+            self.connect_as(client_config(&self.hash)).await
+        }
+
+        async fn connect_as(&self, client: ClientConfig) -> Result<Connection, ConnectingError> {
+            within(Endpoint::client(client).unwrap().connect(format!("https://{}/", self.address))).await
         }
 
         /// A QUIC connection that says nothing over HTTP/3.
@@ -813,6 +842,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_that_offers_x25519mlkem768_alone_opens_a_session_and_so_does_one_without_it() {
+        let served = served(Basic::default(), Config::default());
+        for group in [kx::X25519MLKEM768, kx_group::X25519] {
+            let connection = served.connect_as(client_offering(&served.hash, &[group])).await;
+            let connection = connection.unwrap_or_else(|error| panic!("{group:?}: {error}"));
+            let (send, recv) = within(connection.accept_bi()).await.unwrap();
+            greet(send, recv).await;
+        }
+    }
+
+    #[tokio::test]
     async fn a_refused_admission_says_bye_then_closes_with_session_limit_and_the_policy_s_message() {
         let policy = Basic { max_sessions: 0, ..Basic::default() };
         let message = policy.admit(Ipv4Addr::LOCALHOST.into()).unwrap_err().message.into_owned();
@@ -970,11 +1010,11 @@ mod tests {
     }
 
     /// The first datagram of a new client's connection, which is all that a sender with a false address ever sends.
-    async fn first_packet(hash: &Sha256Digest) -> Vec<u8> {
+    async fn first_packet(client: ClientConfig) -> Vec<u8> {
         let socket = tokio::net::UdpSocket::bind(loopback()).await.unwrap();
-        let client = quinn::Endpoint::client(loopback()).unwrap();
-        let config = client_config(hash).quic_config().clone();
-        let _connecting = client.connect_with(config, socket.local_addr().unwrap(), "localhost").unwrap();
+        let endpoint = quinn::Endpoint::client(loopback()).unwrap();
+        let config = client.quic_config().clone();
+        let _connecting = endpoint.connect_with(config, socket.local_addr().unwrap(), "localhost").unwrap();
         let mut packet = [0; 2048];
         let size = within(socket.recv(&mut packet)).await.unwrap();
         packet[..size].to_vec()
@@ -982,18 +1022,29 @@ mod tests {
 
     #[tokio::test]
     async fn first_packets_nobody_answers_for_leave_half_of_the_setup_places_to_clients_that_do() {
+        first_packets_nobody_answers_for(kx_group::X25519).await;
+    }
+
+    // the hello of such a client takes two packets, so each of these connections waits for the rest of one
+    #[tokio::test]
+    async fn first_halves_of_a_hello_with_x25519mlkem768_leave_as_many_setup_places() {
+        first_packets_nobody_answers_for(kx::X25519MLKEM768).await;
+    }
+
+    async fn first_packets_nobody_answers_for(group: &'static dyn SupportedKxGroup) {
         const PLACES: usize = 16;
         let served = served(Basic::default(), Config { max_pending_sessions: PLACES, ..Config::default() });
+        let client = || client_offering(&served.hash, &[group]);
         let sender = std::net::UdpSocket::bind(loopback()).unwrap();
         for _ in 0..PLACES {
-            sender.send_to(&first_packet(&served.hash).await, served.address).unwrap();
+            sender.send_to(&first_packet(client()).await, served.address).unwrap();
         }
         let free = || std::iter::from_fn(|| served.relay.pending(loopback().ip())).collect::<Vec<_>>().len();
         settled("the first packets were not taken in", || free() == PLACES / 2).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(free(), PLACES / 2, "first packets nobody answers for take more than half of the places");
         // a client that answers what is sent to it still opens its session
-        served.open().await;
+        served.connect_as(client()).await.unwrap();
     }
 
     #[tokio::test]

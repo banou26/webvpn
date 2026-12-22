@@ -27,6 +27,8 @@ libc = "0.2.191"
 
 [dev-dependencies]
 futures = "0.3"
+# a client's half of X25519MLKEM768, as in webvpn-server's tests
+rustls-graviola = "0.4.6"
 tokio = { version = "1", features = ["io-util", "process"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
