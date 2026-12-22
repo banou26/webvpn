@@ -315,7 +315,9 @@ describe('a destroyed socket that connects again', () => {
     socket.destroy()
   })
 
-  // the logs of this and the next two are Node 26.13.1's against a real local TCP server (measured 2026-12-23)
+  // This and the next two do as Node 26.13.1 does against a real local TCP server on macOS (measured 2026-12-23), but for
+  // a second 'close' it emits here, and the own address its EALREADY and EISCONN messages end with. On Linux a second
+  // connect of a connected socket is no error in Node.
   it('is connecting from the connect on, and is destroyed by a destroy that comes before its close event', async () => {
     const { relay, socket, emitted } = twice()
     const log: string[] = []
@@ -327,7 +329,7 @@ describe('a destroyed socket that connects again', () => {
     expect([socket.connecting, socket.pending, socket.readyState]).toEqual([true, true, 'opening'])
     socket.destroy()
     await wait(30)
-    expect([socket.connecting, socket.destroyed, socket.readyState]).toEqual([false, true, 'closed'])
+    expect([socket.connecting, socket.pending, socket.destroyed, socket.readyState]).toEqual([false, true, true, 'closed'])
     expect([log, relay.calls.connects.length]).toEqual([['connect', 'close'], 1])
   })
 
@@ -360,6 +362,38 @@ describe('a destroyed socket that connects again', () => {
       await emitted('close')
       await wait(0)
       expect([errors, relay.calls.connects.length, first.teardown]).toEqual([[`connect ${code} 198.51.100.9:80`], 1, ['close']])
+    }
+  })
+
+  it('counts its idle time from the connect on, and drops a timeout when it is destroyed or set to 0, as Node', async () => {
+    vi.useFakeTimers()
+    try {
+      const { relay, socket, first, second } = twice()
+      let open!: (socket: typeof first.socket) => void
+      relay.next = new Promise((resolve) => { open = resolve })
+      const idle = vi.fn()
+      socket.setTimeout(100, idle)
+      socket.connect(443, '198.51.100.9')
+      await vi.advanceTimersByTimeAsync(80)
+      open(first.socket)
+      await vi.advanceTimersByTimeAsync(99)
+      expect(idle).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(idle).toHaveBeenCalledOnce()
+
+      socket.setTimeout(100, idle)
+      socket.destroy()
+      relay.next = second.socket
+      socket.connect(443, '198.51.100.9')
+      await vi.advanceTimersByTimeAsync(1000)
+      expect([socket.pending, idle.mock.calls.length]).toEqual([false, 1])
+
+      const listeners = socket.listenerCount('timeout')
+      socket.setTimeout(100, idle).setTimeout(0, idle)
+      expect(socket.listenerCount('timeout')).toBe(listeners)
+      socket.destroy()
+    } finally {
+      vi.useRealTimers()
     }
   })
 
@@ -414,9 +448,18 @@ describe('a destroyed socket that connects again', () => {
     socket.on('error', (error) => log.push(describeError(error)))
     socket.connect(443, '198.51.100.9')
     await emitted('connect')
-    await wait(0)
+    first.send('read')
+    await new Promise((resolve) => socket.write('written', resolve))
+    await wait(10)
+    expect([socket.bytesRead, socket.bytesWritten]).toEqual([4, 7])
+    first.stall()
+    socket.end('cut off', () => {})
     socket.resetAndDestroy()
     socket.connect(443, '198.51.100.9')
+    await emitted('close')
+    // as it waits for the relay
+    expect([socket.bytesRead, socket.bytesWritten, socket.localPort, socket.remoteAddress]).toEqual([0, 0, undefined, undefined])
+    expect((socket as unknown as { _endCallbacks: unknown[] })._endCallbacks).toEqual([])
     await emitted('connect')
     first.reset()
     await wait(10)

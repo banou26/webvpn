@@ -51,6 +51,8 @@ webpack and esbuild have the same setting, `resolve.alias` and `alias`. The pack
   `address`: the relay does not say which address of the name it tried.
 - `server.close()` emits `close` once the relay closed the listener, without waiting for the accepted sockets to end.
 - `bytesWritten` counts what the relay took, not what waits in the buffer.
+- A destroyed socket may connect again at once, as in Node, but what is written before the `close` of its old connection
+  is lost, where Node emits an `error`. Write after that `close`, or once connected.
 - A socket option the relay refuses emits `error`. `setTypeOfService` keeps the value but does not send it.
 - Over the WebSocket, a `for await` loop over a socket reads a few megabytes a second at most: in a page, the stream
   hands it each piece on a timer. A `data` listener and `pipe` have no such limit.

@@ -108,6 +108,7 @@ class Socket extends Duplex {
       if (!connected || this._connection !== connection) return
       this.connecting = false
       this._connected = true
+      this._restartTimer()
       for (const option of this._kept.values()) this._sendOption(option)
       this.emit('connect')
       this.emit('ready')
@@ -196,6 +197,7 @@ class Socket extends Duplex {
     this._destroyError = error ?? undefined
     this.connecting = false
     clearTimeout(this._timer)
+    this.timeout = undefined
     this._connection
       ?.then((connected) => connected && (this._resetRequested ? connected.socket.reset() : connected.socket.close()))
       .catch(noop)
@@ -223,11 +225,7 @@ class Socket extends Duplex {
     } catch (error) {
       queueMicrotask(() => { throw error })
     }
-    const again = event === 'close' ? this._again : undefined
-    if (again) {
-      this._again = undefined
-      this.connect(...again)
-    }
+    if (event === 'close' && this._again) this.connect(...this._again)
     return heard
   }
 
@@ -276,7 +274,7 @@ class Socket extends Duplex {
   }
 
   setTimeout(timeout: number, callback?: () => void): this {
-    if (callback) this.once('timeout', callback)
+    if (callback) this[timeout ? 'once' : 'removeListener']('timeout', callback)
     this.timeout = timeout
     this._restartTimer()
     return this
@@ -409,6 +407,7 @@ class Socket extends Duplex {
     Object.assign(this._readableState, { flowing, encoding, decoder, pipes })
     this._connected = this._resetRequested = false
     this._local = this._remote = undefined
+    this._endCallbacks = []
     this.bytesRead = this.bytesWritten = 0
   }
 
@@ -422,7 +421,7 @@ class Socket extends Duplex {
   get remoteAddress() { return this._remote?.address }
   get remotePort() { return this._remote?.port }
   get remoteFamily() { return this._remote?.family }
-  get pending() { return !this._connected || this.connecting }
+  get pending() { return !this._connection || this.connecting }
 
   get readyState() {
     if (this.connecting) return 'opening'
