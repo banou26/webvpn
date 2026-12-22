@@ -1,4 +1,5 @@
-//! Which addresses are on the public internet, from IANA's special-purpose address registries for IPv4 and IPv6.
+//! Which addresses are on the public internet, from IANA's special-purpose address registries for IPv4 and IPv6, and
+//! one more that answers only inside a cloud.
 //! The default policy lets a session reach only those, so a relay cannot be pointed at the network it runs in.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -8,6 +9,7 @@ const NOT_PUBLIC_V4: &[([u8; 4], u32)] = &[
     ([10, 0, 0, 0], 8),      // private
     ([100, 64, 0, 0], 10),   // shared address space, carrier NAT
     ([127, 0, 0, 0], 8),     // loopback
+    ([168, 63, 129, 16], 32), // Azure's own service inside each of its virtual machines
     ([169, 254, 0, 0], 16),  // link local, cloud metadata services included
     ([172, 16, 0, 0], 12),   // private
     ([192, 0, 0, 0], 24),    // IETF protocol assignments
