@@ -59,7 +59,8 @@ pub enum Counter {
     DnsAnswered,
     /// Name lookups the resolver did not answer.
     DnsFailed,
-    /// Name lookups refused because the session had too many waiting or the query was over 512 bytes.
+    /// Name lookups refused because the session had too many waiting, the query was over 512 bytes, or the answer did
+    /// not fit in the 1 MiB of a session's answers that may wait at the relay.
     DnsRefused,
     /// Sockets sessions took in: connections, listeners, UDP sockets and IP tunnels.
     SocketsOpened,

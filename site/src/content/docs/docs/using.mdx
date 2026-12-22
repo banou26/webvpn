@@ -144,7 +144,7 @@ Over WebTransport, a socket's datagrams travel as WebTransport datagrams until t
 
 <Code code={lookupExample} lang="ts" />
 
-A name with no records is an answer with no address, not an error. A name outside ASCII goes in its `xn--` form. Lookups need the relay's `DNS` feature, and a query holds at most 512 bytes. A lookup the relay could not answer within 5 seconds rejects with `LOOKUP_FAILED`. A session may have 256 lookups waiting or in flight, and one more rejects with `CAPACITY`. The resolver sees the relay's address, not the person's.
+A name with no records is an answer with no address, not an error. A name outside ASCII goes in its `xn--` form. Lookups need the relay's `DNS` feature, and a query holds at most 512 bytes. A lookup the relay could not answer within 5 seconds rejects with `LOOKUP_FAILED`. A session may have 256 lookups waiting or in flight, and 1 MiB of answers that wait at the relay. A lookup past either rejects with `CAPACITY`. The resolver sees the relay's address, not the person's.
 
 ## IP tunnels
 

@@ -130,6 +130,11 @@ pub(crate) const UPLOAD_HOLD: Duration = Duration::from_millis(25);
 /// a second from a page lost none to it at 60 and 200 ms (Chromium 156, measured 2026-12-06).
 pub(crate) const UDP_UPLOAD_QUEUED_BYTES_BUDGET: usize = 1024 * 1024;
 
+/// The bytes of lookups' answers one session holds while they wait for its policy or for room in the reply queue, so
+/// that a client that asks for long answers and reads none holds no more of them. The answers of ordinary names are a
+/// few hundred bytes, so as many as a session may ask at once fit several times.
+const WAITING_ANSWERS_BYTES: usize = 1024 * 1024;
+
 const NOT_TAKEN: &str = "the relay does not take this request";
 
 /// The reason a session closed for the relay's bound on held upload carries, for a person.
@@ -211,6 +216,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
         authenticated: false,
         register,
         lookups: JoinSet::new(),
+        answers: Arc::new(Semaphore::new(WAITING_ANSWERS_BYTES)),
     };
     let (upload_sender, mut upload_queue) = mpsc::channel(UPLOAD_CHANNEL_BUFFER);
     let accepting = AbortOnDropHandle::new(tokio::spawn(accept_upload_streams(state.handle.clone(), upload_sender)));
@@ -525,6 +531,8 @@ struct State<T: Transport, S: Session> {
     /// Given to each listener, for the connections it accepts.
     register: mpsc::Sender<RegisterSocket>,
     lookups: JoinSet<()>,
+    /// The bytes of lookups' answers that may wait to be queued.
+    answers: Arc<Semaphore>,
 }
 
 impl<T: Transport, S: Session> State<T, S> {
@@ -669,22 +677,24 @@ impl<T: Transport, S: Session> State<T, S> {
             self.handle.relay.metrics.count(Counter::DnsRefused);
             return Some(error(id, Refusal::new(ErrorCode::CAPACITY, "the session has too many lookups waiting")));
         }
-        let handle = self.handle.clone();
+        let (handle, answers) = (self.handle.clone(), self.answers.clone());
         self.lookups.spawn(async move {
             let (Some(dns), Some(slots)) = (&handle.relay.dns, &handle.lookup_slots) else { return };
-            let reply = match dns.lookup(slots, query).await {
-                Some(answer) => {
-                    // An answer is up to 64 KiB the relay delivers, so it is metered as a socket's bytes are.
-                    handle.policy.relayed(Direction::Down, answer.len()).await;
-                    handle.relay.metrics.count(Counter::DnsAnswered);
-                    RelayPacket::DnsAnswer { id, answer }
-                }
-                None => {
-                    handle.relay.metrics.count(Counter::DnsFailed);
-                    error(id, Refusal::new(ErrorCode::LOOKUP_FAILED, "the resolver did not answer"))
-                }
+            let Some(answer) = dns.lookup(slots, query).await else {
+                handle.relay.metrics.count(Counter::DnsFailed);
+                let refusal = Refusal::new(ErrorCode::LOOKUP_FAILED, "the resolver did not answer");
+                return handle.reply(error(id, refusal)).await;
             };
-            handle.reply(reply).await;
+            // Taken until the answer is queued: it may wait for the policy, and for a client that reads nothing.
+            let Ok(_waiting) = answers.try_acquire_many_owned(answer.len() as u32) else {
+                handle.relay.metrics.count(Counter::DnsRefused);
+                let refusal = Refusal::new(ErrorCode::CAPACITY, "the session leaves too many answers waiting");
+                return handle.reply(error(id, refusal)).await;
+            };
+            // An answer is up to 64 KiB the relay delivers, so it is metered as a socket's bytes are.
+            handle.policy.relayed(Direction::Down, answer.len()).await;
+            handle.relay.metrics.count(Counter::DnsAnswered);
+            handle.reply(RelayPacket::DnsAnswer { id, answer }).await;
         });
         None
     }
@@ -1138,6 +1148,8 @@ mod tests {
         stall: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
         /// When set, where the bytes a client uploads wait before they move, for a permit each time.
         up_gate: Option<Arc<Semaphore>>,
+        /// The same for the bytes it is sent.
+        down_gate: Option<Arc<Semaphore>>,
         /// Makes `relayed` panic, as a policy that fails inside a socket's task.
         fails: bool,
         /// Keeps no listener and no tunnel once the session gave its identity up.
@@ -1208,7 +1220,7 @@ mod tests {
 
         fn relayed(&self, direction: Direction, _bytes: usize) -> impl Future<Output = ()> + Send {
             assert!(!self.fails, "the test's policy fails inside a socket's task");
-            let gate = self.up_gate.clone().filter(|_| direction == Direction::Up);
+            let gate = if direction == Direction::Up { self.up_gate.clone() } else { self.down_gate.clone() };
             async move {
                 if let Some(gate) = gate {
                     gate.acquire().await.expect("the gate stays open").forget();
@@ -1703,6 +1715,43 @@ mod tests {
         server.until_received(1).await;
         let port = server.received.lock().unwrap()[0].0.port();
         assert!(std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok(), "the lookup's socket is closed");
+    }
+
+    // The answer to a lookup is up to 64 KiB, and may wait in the relay for the policy, or for a client that reads
+    // nothing.
+    #[tokio::test]
+    async fn the_answers_that_wait_for_the_policy_fit_the_session_s_budget_and_hold_up_no_other_reply() {
+        const ANSWER: usize = 8 * 1024;
+        let padded = |_: usize, query: &[u8]| {
+            let mut answer = plain::answer(query, 7);
+            answer.resize(ANSWER, 0);
+            vec![answer]
+        };
+        let server = Server::start(LOOPBACK, padded, None).await;
+        let config = Config { dns: Some(Dns::Server(server.address)), ..Config::default() };
+        let gate = Arc::new(Semaphore::new(0));
+        let policy = Probe { down_gate: Some(gate.clone()), ..Probe::default() };
+        let mut harness = Harness::start_with(policy, config, Auth::None, UdpCarrier::Bidi).await;
+        harness.control.send(client_hello()).await;
+        let (asked, fit) = (dns::MAX_LOOKUPS_PER_SESSION as u32, WAITING_ANSWERS_BYTES / ANSWER);
+        for id in 0..asked {
+            harness.control.send(ClientPacket::DnsQuery { id, query: plain::query(0, "public.example") }).await;
+        }
+        let mut answered = Vec::new();
+        for _ in fit..asked as usize {
+            let (id, why) = code(&harness.control.next().await.expect("an answer that does not fit is refused"));
+            assert_eq!(why, ErrorCode::CAPACITY);
+            answered.push(id);
+        }
+        // more answers wait for the policy than the reply queue has room for
+        assert_eq!(harness.ask(ClientPacket::AuthClear { id: asked }).await, RelayPacket::Ok { id: asked });
+        gate.add_permits(fit);
+        for _ in 0..fit {
+            let Some(RelayPacket::DnsAnswer { id, .. }) = harness.control.next().await else { panic!("not an answer") };
+            answered.push(id);
+        }
+        answered.sort();
+        assert!(answered.into_iter().eq(0..asked), "a lookup was answered twice, or not at all");
     }
 
     #[tokio::test]
