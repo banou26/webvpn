@@ -713,14 +713,20 @@ describe('the options', () => {
     socket.destroy()
   })
 
-  it('emits an error for an option set before connect, and for one the relay refuses', async () => {
+  it('sets an option asked for before connect once connected, as Node', async () => {
     const { relay, net } = setup()
-    const early = new net.Socket()
-    const errors: Error[] = []
-    early.on('error', (error) => errors.push(error))
-    early.setNoDelay()
-    expect(errors.map(({ message }) => message)).toEqual(['a socket option needs a connect first'])
+    const peer = fakeSocket()
+    relay.next = peer.socket
+    const socket = new net.Socket()
+    socket.setNoDelay().connect(443, 'example.com')
+    await wait(10)
+    expect(peer.options).toEqual([{ type: 'noDelay', value: true }])
+    socket.destroy()
+  })
 
+  it('emits an error for one the relay refuses', async () => {
+    const { relay, net } = setup()
+    const errors: Error[] = []
     const peer = fakeSocket()
     peer.socket.setOption = async () => { throw relayError(ErrorCode.UNSUPPORTED, 'the relay does not take this option') }
     relay.next = peer.socket
@@ -728,7 +734,7 @@ describe('the options', () => {
     socket.on('error', (error) => errors.push(error))
     socket.setKeepAlive(true)
     await wait(10)
-    expect(errors.map(({ message }) => message)).toEqual(['a socket option needs a connect first', 'the relay does not take this option'])
+    expect(errors.map(({ message }) => message)).toEqual(['the relay does not take this option'])
     socket.destroy()
   })
 })

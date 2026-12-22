@@ -286,7 +286,7 @@ class Socket extends Duplex {
 
   _setOption(option: TcpOption) {
     const connection = this._connection
-    if (!connection) return void this.emit('error', new Error('a socket option needs a connect first'))
+    if (!connection) return void this.once('connect', () => this._setOption(option))
     connection.then(async (connected) => {
       try {
         await connected?.socket.setOption(option)
