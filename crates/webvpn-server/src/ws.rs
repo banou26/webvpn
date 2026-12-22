@@ -124,6 +124,11 @@ const MAX_CLOSE_REASON_BYTES: usize = 123;
 const MAX_UNSENT_BYTES: usize = 256 * 1024;
 /// How long the writer is given to send what is queued ahead of the close, and the close, and the client to answer it.
 const WRITER_WAIT: Duration = Duration::from_secs(1);
+/// How often the writer pings the client.
+const PING_EVERY: Duration = Duration::from_secs(15);
+/// How long a client may send nothing, not even an answer to a ping, before its network counts as gone and the session
+/// ends. The system would take about 16 minutes to say so. Three pings and some room; QUIC's own limit is 30 seconds.
+const QUIET_LIMIT: Duration = Duration::from_secs(50);
 
 const PEER_RESET_PAYLOAD: [u8; 4] = webvpn_proto::reset::PEER_RESET.to_be_bytes();
 
@@ -1031,7 +1036,7 @@ async fn reader_task<S>(
     loop {
         let msg = tokio::select! {
             _ = cancel.cancelled() => break,
-            m = ws_stream.next() => m,
+            m = tokio::time::timeout(QUIET_LIMIT, ws_stream.next()) => m.unwrap_or(None),
         };
         let Some(msg) = msg else { break };
         let data: Bytes = match msg {
@@ -1166,7 +1171,7 @@ async fn writer_task<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut ping = tokio::time::interval(Duration::from_secs(15));
+    let mut ping = tokio::time::interval(PING_EVERY);
     ping.set_missed_tick_behavior(MissedTickBehavior::Skip);
     ping.tick().await;
 
@@ -1208,11 +1213,11 @@ async fn writer_task<S>(
                 biased;
                 Some((code, reason)) = close_rx.recv() => Next::Close(code, reason),
                 _ = cancel.cancelled() => break,
+                _ = ping.tick() => Next::Ping,
                 _ = std::future::ready(()), if has_terminal => Next::Terminal,
                 Some(frame) = bulk_rx.recv() => Next::Bulk(frame),
                 Some(frame) = priority_rx.recv() => Next::Priority(frame),
                 _ = terminals.notified() => Next::Wake,
-                _ = ping.tick() => Next::Ping,
                 else => break,
             }
         } else {
@@ -1221,11 +1226,12 @@ async fn writer_task<S>(
                 // A queued close must win over cancellation, or the client never reads its code and reason.
                 Some((code, reason)) = close_rx.recv() => Next::Close(code, reason),
                 _ = cancel.cancelled() => break,
+                // Ahead of the lanes, which a slow line may keep full for longer than the client may stay quiet.
+                _ = ping.tick() => Next::Ping,
                 _ = std::future::ready(()), if has_terminal => Next::Terminal,
                 Some(frame) = priority_rx.recv() => Next::Priority(frame),
                 Some(frame) = bulk_rx.recv(), if stash.is_none() => Next::Bulk(frame),
                 _ = terminals.notified() => Next::Wake,
-                _ = ping.tick() => Next::Ping,
                 else => break,
             }
         };
@@ -2651,6 +2657,32 @@ mod tests {
             closing.await.unwrap();
             assert_eq!(start.elapsed().as_millis() / 100, if answers { 5 } else { 10 });
         }
+    }
+
+    // What it sends is its answers to pings alone, as from a page that does not read its downloads yet.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_whose_line_is_full_for_minutes_is_pinged_and_keeps_its_session() {
+        let (server, mut client) = ws_ends_holding(16 * 1024).await;
+        let transport = spawn_session(server, LOCALHOST, Arc::default());
+        let (window, mut left) = (INITIAL_STREAM_WINDOW as usize, 8 * INITIAL_STREAM_WINDOW as usize);
+        for _ in 0..8 {
+            let (mut send, recv) = transport.open_bi().await.unwrap();
+            tokio::spawn(async move {
+                send.write_all(&vec![1; window]).await.unwrap();
+                std::future::pending::<()>().await;
+                drop((send, recv));
+            });
+        }
+        let start = tokio::time::Instant::now();
+        while left > 0 {
+            // 64 KiB a second
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let frame = next_raw(&mut client).await;
+            if let (kind::DATA, _, payload) = parts(&frame) {
+                left -= payload.len();
+            }
+        }
+        assert!(start.elapsed() > 2 * QUIET_LIMIT, "too short to tell");
     }
 
     #[tokio::test]

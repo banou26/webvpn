@@ -642,6 +642,24 @@ mod tests {
         assert_eq!(client.data(stream, 4).await, b"ping");
     }
 
+    // The system would keep the connection of a client whose network went away for about 16 minutes.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_answers_no_ping_loses_its_session_and_one_that_only_answers_them_keeps_it() {
+        let relay = relay(Config::default());
+        let (mut gone, mut quiet) = (connect_holding(&relay, 1 << 16).await, connect_holding(&relay, 1 << 16).await);
+        gone.hello().await;
+        quiet.hello().await;
+        // Reading a ping answers it.
+        tokio::spawn(async move { while let Some(Ok(_)) = quiet.ws.next().await {} });
+        sleep(Duration::from_secs(49)).await;
+        assert_eq!(relay.sessions(), 2);
+        sleep(Duration::from_secs(4)).await;
+        assert_eq!(relay.sessions(), 1);
+        sleep(Duration::from_secs(600)).await;
+        assert_eq!(relay.sessions(), 1);
+        drop(gone);
+    }
+
     #[tokio::test]
     async fn a_session_runs_end_to_end_over_plain_websocket() {
         let relay = relay(Config::default());

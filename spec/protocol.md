@@ -443,6 +443,8 @@ For a client without WebTransport, one WebSocket carries the same streams. Every
 - A message toward the relay holds at most 262149 bytes: 262144 of a stream and the five bytes before them. The relay
   closes the connection on a longer one. A client should send 16 KiB of a stream or less in one message, so that its
   streams take turns.
+- A relay may end the session of a client that sent nothing for 50 seconds, not even an answer to the WebSocket pings
+  the relay sent meanwhile: its network is gone.
 
 ## Limits
 
