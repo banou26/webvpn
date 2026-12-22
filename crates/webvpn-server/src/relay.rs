@@ -66,7 +66,8 @@ pub struct Config {
     /// trip.
     pub max_pending_sessions: usize,
     /// How long a session's setup may take, from the client's arrival (for a carrier of your own, from its call to
-    /// [`Relay::serve`]) to its hello. A session past it is closed with `PROTOCOL_ERROR`.
+    /// [`Relay::serve`]) to its hello, and with [`Auth::Required`] to the first credential the policy accepts. A
+    /// session past it is closed with `PROTOCOL_ERROR`.
     pub setup_timeout: Duration,
     /// Where IP tunnels send their packets. `None` turns tunnels off: the relay's hello does not offer them, and
     /// `IpOpen` is answered `UNSUPPORTED`. With one, the relay binds no UDP socket or listener of a client on a port of
@@ -391,8 +392,9 @@ impl<P: Policy> Relay<P> {
     /// - `HELD_UPLOAD` over WebTransport when the session kept more window than its share of
     ///   [`Config::max_held_upload_bytes`] for about 3 seconds while the relay was short of it;
     /// - `PROTOCOL_ERROR` when its setup, from this call to the client's hello, takes longer than
-    ///   [`Config::setup_timeout`] or the client breaks the protocol, and `VERSION_MISMATCH` when the client's
-    ///   version does not suit;
+    ///   [`Config::setup_timeout`], when the relay requires a credential ([`Auth::Required`]) and accepted none by then
+    ///   or refused ten, or when the client breaks the protocol, and `VERSION_MISMATCH` when the client's version does
+    ///   not suit;
     /// - `NORMAL` when the client ends it.
     ///
     /// Before each close the client is told the same code and reason in a `Bye` on the control stream, whenever the

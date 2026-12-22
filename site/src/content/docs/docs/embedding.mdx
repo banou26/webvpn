@@ -164,7 +164,7 @@ A policy is two traits. The relay asks its `Policy` once for each session, and a
 
 - `Auth::None`, the default: the relay answers a credential `UNSUPPORTED` itself, and never asks the session.
 - `Auth::Optional`: a session works without a credential and may present one.
-- `Auth::Required`: the relay answers socket requests and lookups `AUTH_REQUIRED` until `Session::authenticate` returned `Ok`.
+- `Auth::Required`: the relay answers socket requests and lookups `AUTH_REQUIRED` until `Session::authenticate` returned `Ok`. It closes a session for which that did not happen within `setup_timeout`, or ten refusals before.
 
 ### `Session`
 
@@ -408,7 +408,7 @@ The send half of each stream implements `SendHalf`, an `AsyncWrite` with two way
 - `RESTARTING` once the relay is stopping, before the policy is asked;
 - `SESSION_LIMIT` when `max_pending_sessions` sessions are in setup already, or a quarter of that from the client's address, or when `admit` refuses;
 - `HELD_UPLOAD` over WebTransport when the session kept more window than its share of `max_held_upload_bytes` for about 3 seconds while the relay was short of it ([the budget for held upload](#the-budget-for-held-upload));
-- `PROTOCOL_ERROR` when the setup, from the call to the client's hello, takes longer than `setup_timeout`, or when the client breaks the protocol;
+- `PROTOCOL_ERROR` when the setup, from the call to the client's hello, takes longer than `setup_timeout`, when a relay with `Auth::Required` accepted no credential by then or refused ten, or when the client breaks the protocol;
 - `VERSION_MISMATCH` when the client's version does not suit;
 - `NORMAL` when the client ends the session.
 

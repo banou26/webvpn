@@ -84,7 +84,8 @@ pub enum Auth {
     /// A session works without a credential and may present one.
     Optional,
     /// The server answers the requests that open a socket or a tunnel, and `DnsQuery`, `AUTH_REQUIRED` until
-    /// [`Session::authenticate`] returned `Ok`.
+    /// [`Session::authenticate`] returned `Ok`. It closes a session for which that did not happen within
+    /// [`Config::setup_timeout`](crate::Config::setup_timeout), or ten refusals before.
     Required,
 }
 

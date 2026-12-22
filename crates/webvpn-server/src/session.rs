@@ -15,6 +15,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 use webvpn_proto::{close, ClientPacket, DecodeError, ErrorCode, Hello, RelayPacket, UdpPacket, MAX_RELAY_FRAME_BYTES};
@@ -140,6 +141,10 @@ const NOT_TAKEN: &str = "the relay does not take this request";
 /// The reason a session closed for the relay's bound on held upload carries, for a person.
 pub(crate) const HELD_OVER: &str = "the session kept more of the relay's budget for upload than its share";
 
+/// The credentials a client may have refused on a relay that requires one, before the first accepted one. A short one is
+/// guessed at the speed of new sessions then, not at that of one session's requests.
+const MAX_REFUSED_CREDENTIALS: u32 = 10;
+
 /// How long the relay gives its `Bye` to reach the client before it closes the session anyway. It covers the wait for
 /// room in the reply queue, the write and [`SendHalf::deliver`] together, so a client that reads nothing, or that
 /// does not end the session once it read the `Bye`, holds a closing session no longer. A client that reads ends the
@@ -215,6 +220,8 @@ pub(crate) async fn run<T: Transport, S: Session>(
         sockets,
         auth,
         authenticated: false,
+        accepted: CancellationToken::new(),
+        refused: 0,
         register,
         lookups: JoinSet::new(),
         answers: Arc::new(Semaphore::new(WAITING_ANSWERS_BYTES)),
@@ -223,6 +230,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
     let accepting = AbortOnDropHandle::new(tokio::spawn(accept_upload_streams(state.handle.clone(), upload_sender)));
     let watching = AbortOnDropHandle::new(tokio::spawn(held::watch(state.handle.clone())));
     let held_over = state.handle.uploads.over.clone();
+    let accepted = state.accepted.clone();
 
     let mut writer_done = false;
     let serving = async {
@@ -276,6 +284,9 @@ pub(crate) async fn run<T: Transport, S: Session>(
         () = held_over.cancelled() => {
             relay.metrics.count(Counter::HeldUploadCloses);
             Closing::HELD_OVER
+        }
+        Err(_) = tokio::time::timeout_at(setup.deadline, accepted.cancelled()), if auth == Auth::Required => {
+            Closing::NO_CREDENTIAL
         }
     };
     // asked before the relay closes the session, since a carrier could take that close for the client's
@@ -360,6 +371,7 @@ impl Closing {
     const SETUP_FAILED: Self = Self(close::PROTOCOL_ERROR, "the session setup failed");
     const UNREADABLE: Self = Self(close::PROTOCOL_ERROR, "a control frame could not be read");
     const HELD_OVER: Self = Self(close::HELD_UPLOAD, HELD_OVER);
+    const NO_CREDENTIAL: Self = Self(close::PROTOCOL_ERROR, "the relay needs a credential, and accepted none");
 
     fn bye(&self) -> RelayPacket {
         RelayPacket::Bye { code: self.0, reason: self.1.to_owned() }
@@ -528,6 +540,10 @@ struct State<T: Transport, S: Session> {
     handle: Arc<SessionHandle<T, S>>,
     auth: Auth,
     authenticated: bool,
+    /// Cancelled once a credential was accepted, for good.
+    accepted: CancellationToken,
+    /// The credentials refused before that.
+    refused: u32,
     sockets: Registry<S::Permit>,
     /// Given to each listener, for the connections it accepts.
     register: mpsc::Sender<RegisterSocket>,
@@ -594,6 +610,9 @@ impl<T: Transport, S: Session> State<T, S> {
         if let Some(reply) = reply {
             self.handle.reply(reply).await;
         }
+        if self.auth == Auth::Required && self.refused == MAX_REFUSED_CREDENTIALS {
+            return Err(Closing::NO_CREDENTIAL);
+        }
         Ok(())
     }
 
@@ -605,10 +624,12 @@ impl<T: Transport, S: Session> State<T, S> {
         match self.handle.policy.authenticate(credential) {
             Ok(()) => {
                 self.authenticated = true;
+                self.accepted.cancel();
                 metrics.count(Counter::AuthAccepted);
                 RelayPacket::Ok { id }
             }
             Err(refusal) => {
+                self.refused += u32::from(!self.accepted.is_cancelled());
                 metrics.count(Counter::AuthRefused);
                 error(id, refusal)
             }
@@ -1596,6 +1617,53 @@ mod tests {
 
         assert_eq!(harness.ask(ClientPacket::AuthClear { id: 30 }).await, RelayPacket::Ok { id: 30 });
         assert_eq!(harness.codes(openers(40)).await, [40, 41, 42].map(|id| (id, ErrorCode::AUTH_REQUIRED)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_requires_a_credential_closes_a_session_with_none_accepted_in_its_setup_s_time() {
+        let past = SETUP_TIME + Duration::from_secs(1);
+        let asked = |id| ClientPacket::TcpConnect { id, remote: address(SITE) };
+        let mut harness = Harness::open(Config::default(), Auth::Required).await;
+        assert_eq!(harness.codes([asked(1)]).await, [(1, ErrorCode::AUTH_REQUIRED)]);
+        tokio::time::advance(past).await;
+        assert_eq!(testing::bye(&mut harness.control, &mut harness.client).await.0, close::PROTOCOL_ERROR);
+
+        // nor does a client stay that asks on and reads no answer, for which the session's loop waits
+        let mut harness = Harness::open(Config::default(), Auth::Required).await;
+        for id in 0..4000 {
+            harness.control.send(asked(id)).await;
+        }
+        tokio::time::advance(past).await;
+        assert_eq!(harness.client.closed().await.0, close::PROTOCOL_ERROR);
+
+        // one accepted in time keeps the session, also once it is given up
+        for auth in [Auth::Required, Auth::Optional] {
+            let mut harness = Harness::open(Config::default(), auth).await;
+            if auth == Auth::Required {
+                harness.ask(ClientPacket::Auth { id: 1, credential: ACCEPTED.to_vec() }).await;
+                harness.ask(ClientPacket::AuthClear { id: 2 }).await;
+            }
+            tokio::time::advance(past).await;
+            assert_eq!(harness.ask(ClientPacket::TcpClose { id: 3, socket: 9 }).await, RelayPacket::Ok { id: 3 });
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_requires_a_credential_closes_a_session_at_the_tenth_refused_before_one_is_accepted() {
+        let refused = |id| ClientPacket::Auth { id, credential: b"another".to_vec() };
+        let mut harness = Harness::open(Config::default(), Auth::Required).await;
+        assert_eq!(harness.codes((1..=10).map(refused)).await.len(), 10, "each is answered");
+        assert_eq!(testing::bye(&mut harness.control, &mut harness.client).await.0, close::PROTOCOL_ERROR);
+
+        for auth in [Auth::Required, Auth::Optional] {
+            let mut harness = Harness::open(Config::default(), auth).await;
+            harness.codes((1..=9).map(refused)).await;
+            if auth == Auth::Required {
+                harness.ask(ClientPacket::Auth { id: 10, credential: ACCEPTED.to_vec() }).await;
+            }
+            assert_eq!(harness.codes((11..=30).map(refused)).await.len(), 20, "each is answered");
+            assert_eq!(harness.ask(ClientPacket::TcpClose { id: 31, socket: 9 }).await, RelayPacket::Ok { id: 31 });
+        }
     }
 
     #[tokio::test]

@@ -126,7 +126,7 @@ A UDP socket of `webvpnd` holds no memory for the addresses it sent to, since it
 
 A UDP socket holds up to 64 KiB of datagrams for as long as it takes to write them to the client together, whenever more than one waits, and keeps that buffer between its reads while it receives 4,000 datagrams a second or more. A client that stops reading a UDP socket's stream holds back up to 64 KiB that the relay already read from the system and counted. An IP tunnel writes up to 16 KiB of packets together in the same way. Its packets keep their places in its 64 KiB queue, which drops the newest, until the stream took them, so a client that stops reading a tunnel's stream holds back 64 KiB at the most beyond that stream, at any rate. Over the WebSocket, the stream of a tunnel holds less than 112 KiB of the session's frames toward the client, and the connection what it holds unsent.
 
-Some limits have no setting. The relay holds 256 sessions in setup at once, 64 of them at most from one address or one IPv6 /64, and a client that arrives while that many are in setup is turned away at once. A loopback address may take them all. Behind a proxy that ends TLS for the relay and dials it from any other address, as one in a container does, every client comes from that address, so 64 are in setup at once. Over WebTransport, 16 more may come from an address before they showed that it is theirs. While 16 such clients of one address or 128 clients in all are in setup, one more over WebTransport is first asked to show it, which takes it a round trip. A session has 15 seconds from its client's arrival to the client's hello, and is closed past that. A session whose client lost its network ends 30 seconds later over WebTransport and 50 over the WebSocket. The relay asks `WEBVPN_DNS_UPSTREAM` at most 64 lookups at a time, and 16 for the sessions of one client address, or of one IPv6 /64, and answers a lookup that has no answer within 5 seconds, its wait for its turn included, with `LOOKUP_FAILED`.
+Some limits have no setting. The relay holds 256 sessions in setup at once, 64 of them at most from one address or one IPv6 /64, and a client that arrives while that many are in setup is turned away at once. A loopback address may take them all. Behind a proxy that ends TLS for the relay and dials it from any other address, as one in a container does, every client comes from that address, so 64 are in setup at once. Over WebTransport, 16 more may come from an address before they showed that it is theirs. While 16 such clients of one address or 128 clients in all are in setup, one more over WebTransport is first asked to show it, which takes it a round trip. A session has 15 seconds from its client's arrival to the client's hello, on a relay with credentials to the first accepted one, and is closed past that. A session whose client lost its network ends 30 seconds later over WebTransport and 50 over the WebSocket. The relay asks `WEBVPN_DNS_UPSTREAM` at most 64 lookups at a time, and 16 for the sessions of one client address, or of one IPv6 /64, and answers a lookup that has no answer within 5 seconds, its wait for its turn included, with `LOOKUP_FAILED`.
 
 ### Credentials
 
@@ -134,7 +134,11 @@ Some limits have no setting. The relay holds 256 sessions in setup at once, 64 o
 | --- | --- | --- |
 | `WEBVPN_CREDENTIALS` | none | A list of credentials. When it holds one or more, a client presents one of them before it opens a socket or looks a name up. Unset, empty or only white space, the relay is open to every client. |
 
-Each credential in the list is trimmed, so none can hold a comma or begin or end with white space. An empty item stops the program at start.
+Each credential in the list is trimmed, so none can hold a comma or begin or end with white space. An empty item stops the program at start. Whoever guesses one is in, so make each at random:
+
+```sh
+openssl rand -hex 16
+```
 
 ### Stopping
 
@@ -154,7 +158,7 @@ Each credential in the list is trimmed, so none can hold a comma or begin or end
 
 `WEBVPN_ALLOW_PRIVATE_TARGETS=true` lifts the first rule: clients also reach private, local and reserved addresses, such as the other machines on the relay's network. It is for a relay on a network you trust.
 
-`WEBVPN_CREDENTIALS` lifts the last rule. The relay's hello tells each client that a credential is required. Until the client presents one from the list, the relay answers its socket requests and its lookups with `AUTH_REQUIRED`. A credential not on the list is answered `AUTH_FAILED`, and the session stays as it was. The other rules still apply.
+`WEBVPN_CREDENTIALS` lifts the last rule. The relay's hello tells each client that a credential is required. Until the client presents one from the list, the relay answers its socket requests and its lookups with `AUTH_REQUIRED`. A credential not on the list is answered `AUTH_FAILED`, and the session stays as it was. A session with none accepted within 15 seconds of its client's arrival, or with ten refused before the first accepted one, is closed. The other rules still apply.
 
 ### Own addresses
 

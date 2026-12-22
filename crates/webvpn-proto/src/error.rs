@@ -63,7 +63,7 @@ impl ErrorCode {
 /// The code a session is closed with.
 pub mod close {
     pub const NORMAL: u32 = 0;
-    /// A frame could not be read, or setup did not finish in time.
+    /// A frame could not be read, setup did not finish in time, or no credential was accepted where one is required.
     pub const PROTOCOL_ERROR: u32 = 1;
     pub const VERSION_MISMATCH: u32 = 2;
     pub const SESSION_LIMIT: u32 = 3;

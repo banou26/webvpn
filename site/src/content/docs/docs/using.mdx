@@ -59,7 +59,7 @@ The hash applies to WebTransport only, so the example asks for WebTransport alon
 
 A relay may require a credential. Until the client presents one, the relay answers its socket requests and its lookups with `AUTH_REQUIRED`. The `credential` option presents one right after the hello, as bytes. For `webvpnd`, a credential is one entry of [`WEBVPN_CREDENTIALS`](/docs/running-a-relay/#credentials), and the page presents its UTF-8 bytes, `new TextEncoder().encode(text)`. When the relay refuses the credential, `connect` closes the session and rejects with `AUTH_FAILED`.
 
-`session.authenticate(credential)` presents a credential later, for example a renewed one, and `session.clearAuth()` gives it up. A refused credential leaves the session as it was.
+`session.authenticate(credential)` presents a credential later, for example a renewed one, and `session.clearAuth()` gives it up. A refused credential leaves the session as it was. A relay that requires a credential closes a session that shows none it accepts within 15 seconds, or has ten refused before, so a page asks a person for theirs before it connects.
 
 A relay may close, once the credential is given up, what the session could not open without it: a listener, a UDP socket or an IP tunnel. Each ends as when the relay closes it: its `closed` resolves with `{ by: 'relay', code: ErrorCode.AUTH_REQUIRED }`. `webvpnd` closes nothing. A relay built on the `webvpn-server` library closes only listeners and tunnels, and only those its rules keep from a session without a credential. They end after `clearAuth()` resolved. A connection the page already took from a listener's `connections` stays open; as at any end of a listener, the client closes those it had not handed out. A page that needs a listener or a tunnel again presents a credential and opens it again.
 
@@ -200,7 +200,7 @@ The codes a page reads in `closed`:
 | Code | Name | When |
 | --- | --- | --- |
 | 0 | `NORMAL` | The page closed the session with `session.close()`. |
-| 1 | `PROTOCOL_ERROR` | A side could not read a frame, or the relay answered nothing, as over a WebSocket whose network is gone. |
+| 1 | `PROTOCOL_ERROR` | A side could not read a frame, the relay accepted no credential where it requires one, or the relay answered nothing, as over a WebSocket whose network is gone. |
 | 4 | `RESTARTING` | The relay stopped. A new session may open at once. |
 | 5 | `LOST` | The connection ended with no code, as a lost network does. |
 | 6 | `HELD_UPLOAD` | Over WebTransport, the session kept more room for its unread upload than its share for about 3 seconds, while the relay was short of it. A new session may open at once. |

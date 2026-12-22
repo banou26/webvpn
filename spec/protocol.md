@@ -178,6 +178,9 @@ A credential is opaque to the protocol: the relay's operator defines its bytes a
 `Auth` at any time and again later, for example with a renewed credential. `Ok` means the session now carries that
 identity. `Error` leaves the session exactly as it was. `AuthClear` returns the session to no identity.
 
+A relay that requires a credential may close a session with `PROTOCOL_ERROR` when it accepted none within the session's
+setup time, or refused several before the first one it accepted.
+
 A relay may then close what the session could not open without its identity: a listener, a UDP socket or a tunnel.
 It tells each one with `Closed` and `AUTH_REQUIRED`, after the `Ok` that answers `AuthClear`.
 
@@ -379,7 +382,7 @@ closes it with `RESTARTING`. The client opens new sockets on a new session.
 | Code | Name | Meaning |
 | --- | --- | --- |
 | 0 | `NORMAL` | the side that closed was done |
-| 1 | `PROTOCOL_ERROR` | a frame could not be read, or setup did not finish in time |
+| 1 | `PROTOCOL_ERROR` | a frame could not be read, setup did not finish in time, or no credential was accepted where one is required |
 | 2 | `VERSION_MISMATCH` | the peer's version does not suit |
 | 3 | `SESSION_LIMIT` | the relay holds as many sessions as it allows for this client or in all |
 | 4 | `RESTARTING` | the relay is stopping; another session may be opened at once |
