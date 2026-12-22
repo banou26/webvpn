@@ -3,6 +3,8 @@
 import type { Address, Session, UdpSocket } from '@webvpn/client'
 import type * as NodeDgram from 'node:dgram'
 
+import { openOnce } from '@webvpn/client'
+
 import { build } from './dgram.js'
 
 /**
@@ -13,11 +15,14 @@ import { build } from './dgram.js'
  */
 export type Provider = Pick<Session, 'lookup'> & {
   udpBind: (local: Address, options?: { private?: boolean }) => Promise<UdpSocket>,
+  closed?: Promise<unknown>,
+  draining?: Promise<unknown>,
 }
 
 /**
- * A provider, or a function that makes one, so that an app can open its session at the first socket. The function is
- * called once, at the first call that needs a provider, and again only after the promise it returned rejected.
+ * A provider, or a function that makes one, so that an app can open its session at the first socket. The function goes
+ * to `openOnce` of `@webvpn/client`: it is called at the first call that needs a provider, and again once the session it
+ * gave closed or its relay is about to stop. `net` and `dgram` share the session of a function given to both.
  */
 export type ProviderSource = Provider | (() => Promise<Provider>)
 
@@ -45,17 +50,8 @@ export type Dgram = {
   createSocket: typeof NodeDgram.createSocket,
 }
 
-const lazy = (source: ProviderSource): (() => Promise<Provider>) => {
-  if (typeof source !== 'function') {
-    const ready = Promise.resolve(source)
-    return () => ready
-  }
-  let made: Promise<Provider> | undefined
-  return () => made ??= new Promise<Provider>((resolve) => resolve(source())).catch((error: unknown) => {
-    made = undefined
-    throw error
-  })
-}
+const lazy = (source: ProviderSource): (() => Promise<Provider>) =>
+  typeof source === 'function' ? () => openOnce(source) : () => Promise.resolve(source)
 
 /** Builds the module for one provider, apart from the module-level one `setProvider` sets. */
 export const createDgram = (provider: ProviderSource): Dgram => build(lazy(provider)) as unknown as Dgram

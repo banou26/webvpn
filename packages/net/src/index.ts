@@ -3,17 +3,23 @@
 import type { Session } from '@webvpn/client'
 import type * as NodeNet from 'node:net'
 
+import { openOnce } from '@webvpn/client'
+
 import { build } from './net.js'
 
 /**
  * What the module needs of a relay. A `@webvpn/client` `Session` is one as it is. A host name given to `connect` goes
  * to the relay with the connect (the relay's `DNS` feature); a name given to `listen` is looked up with `lookup` first.
  */
-export type Provider = Pick<Session, 'tcpConnect' | 'tcpListen' | 'lookup'>
+export type Provider = Pick<Session, 'tcpConnect' | 'tcpListen' | 'lookup'> & {
+  closed?: Promise<unknown>,
+  draining?: Promise<unknown>,
+}
 
 /**
- * A provider, or a function that makes one, so that an app can open its session at the first socket. The function is
- * called once, at the first call that needs a provider, and again only after the promise it returned rejected.
+ * A provider, or a function that makes one, so that an app can open its session at the first socket. The function goes
+ * to `openOnce` of `@webvpn/client`: it is called at the first call that needs a provider, and again once the session it
+ * gave closed or its relay is about to stop. `net` and `dgram` share the session of a function given to both.
  */
 export type ProviderSource = Provider | (() => Promise<Provider>)
 
@@ -57,17 +63,8 @@ export type Net = {
   isIPv6: typeof NodeNet.isIPv6,
 }
 
-const lazy = (source: ProviderSource): (() => Promise<Provider>) => {
-  if (typeof source !== 'function') {
-    const ready = Promise.resolve(source)
-    return () => ready
-  }
-  let made: Promise<Provider> | undefined
-  return () => made ??= new Promise<Provider>((resolve) => resolve(source())).catch((error: unknown) => {
-    made = undefined
-    throw error
-  })
-}
+const lazy = (source: ProviderSource): (() => Promise<Provider>) =>
+  typeof source === 'function' ? () => openOnce(source) : () => Promise.resolve(source)
 
 /** Builds the module for one provider, apart from the module-level one `setProvider` sets. */
 export const createNet = (provider: ProviderSource): Net => build(lazy(provider)) as unknown as Net

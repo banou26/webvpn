@@ -1,6 +1,6 @@
 export * from './protocol/index.js'
 export { formatIp, parseIp } from './address.js'
-export { connect } from './connect.js'
+export { connect, openOnce } from './connect.js'
 export type { ConnectOptions } from './connect.js'
 export { WebVpnError } from './context.js'
 export type { CloseInfo, ClosedBy } from './context.js'

@@ -4,6 +4,7 @@ import { ErrorCode, WebVpnError } from '@webvpn/client'
 import { describe, expect, it } from 'vite-plus/test'
 
 import { WebVpnError as SourceWebVpnError } from '../../client/src'
+import { createDgram } from '../../dgram/src'
 import net, { connect, createNet, createServer, isIP, isIPv4, isIPv6, Server, setProvider, Socket } from '../src'
 import { fakeProvider, fakeSocket, relayError, wait } from './fake'
 
@@ -59,6 +60,32 @@ describe('the module-level exports', () => {
     await Promise.all(sockets.map((socket) => new Promise((resolve) => socket.once('connect', resolve))))
     expect(made).toBe(2)
     expect(relay.calls.connects).toHaveLength(2)
+    for (const socket of sockets) socket.destroy()
+  })
+
+  it('share the session of one function with dgram, and take a new one once it closed', async () => {
+    const ends: (() => void)[] = []
+    const relay = fakeProvider()
+    relay.next = () => fakeSocket().socket
+    let binds = 0
+    const open = async () => ({
+      ...relay.provider,
+      udpBind: async () => {
+        binds++
+        throw new Error('no UDP here')
+      },
+      closed: new Promise<void>((resolve) => ends.push(resolve)),
+    })
+    setProvider(open)
+    const sockets = [connect(443, '198.51.100.9')]
+    createDgram(open).createSocket('udp4').on('error', () => {}).bind()
+    await wait(10)
+    expect([ends.length, relay.calls.connects.length, binds]).toEqual([1, 1, 1])
+    ends[0]!()
+    await wait(0)
+    sockets.push(connect(443, '198.51.100.9'))
+    await wait(10)
+    expect([ends.length, relay.calls.connects.length]).toEqual([2, 2])
     for (const socket of sockets) socket.destroy()
   })
 })

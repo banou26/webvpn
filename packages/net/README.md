@@ -14,7 +14,7 @@ npm install @webvpn/client @webvpn/net
 import { connect as openSession } from '@webvpn/client'
 import net, { setProvider } from '@webvpn/net'
 
-// the session opens at the first socket; a session already open is taken too
+// the session opens at the first socket, and again once it ended; a session already open is taken too
 setProvider(() => openSession({ url: 'https://relay.example:4433', webSocketUrl: 'wss://relay.example:8443' }))
 
 const socket = net.connect(6667, 'irc.example')
@@ -22,7 +22,8 @@ socket.on('data', (data) => console.log(data.toString()))
 socket.write('NICK page\r\n')
 ```
 
-`createNet(session)` builds a copy of the module of its own, on that session alone.
+`createNet(session)` builds a copy of the module of its own, on that session alone. `@webvpn/dgram` given the same
+function shares its session.
 
 ## Alias `net` to it
 

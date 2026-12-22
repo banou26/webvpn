@@ -193,6 +193,8 @@ The stack reads the tunnel and sends on it from then on, so nothing else may. `s
 
 <Code code={sessionEndExample} lang="ts" />
 
+`openOnce(open)`, with a function such as `const open = () => connect(options)`, gives the session of an earlier call with that function, or calls it again once that session closed or its relay is about to stop. A page that asks for its session this way before each socket always has a live one.
+
 The codes a page reads in `closed`:
 
 | Code | Name | When |
@@ -215,11 +217,11 @@ A refusal from the relay comes as Node's own error, such as `ECONNREFUSED`, or `
 
 ### One session for the module
 
-The module-level exports, such as `connect` and `createServer` of `@webvpn/net` and `createSocket` of `@webvpn/dgram`, use the session given to `setProvider(session)`. Each module has its own `setProvider`. Until it is called, a connect, a listen, a bind or a send throws.
+The module-level exports, such as `connect` and `createServer` of `@webvpn/net` and `createSocket` of `@webvpn/dgram`, use the session `setProvider` gave their module. Each module has its own `setProvider`. Until it is called, a connect, a listen, a bind or a send throws.
 
 <Code code={providerExample} lang="ts" />
 
-`setProvider` also takes a function that returns a promise of a session, such as `() => connect(options)`. The module calls it at the first socket, and again only after its promise rejected. Each module calls its own function, so a page that wants one session for both modules opens it first, as above. A module keeps its session after that session ended: to go on, the page calls `setProvider` again with a new session.
+The function is called at the first socket, and again once the session it gave closed or its relay is about to stop, so the sockets made after a relay's restart work. Modules given the same function share its session. `setProvider` also takes a session that is already open, which the module keeps after it ended.
 
 ### Alias `net` and `dgram`
 
@@ -232,8 +234,8 @@ webpack and esbuild have the same setting, `resolve.alias` and `alias`. The pack
 ## What the client does not do
 
 - **It picks no relay.** `connect` opens a session with the relay its URLs name.
-- **It opens no session on its own.** A session that ended stays closed, and the page calls `connect` again.
+- **It opens no session on its own.** A session that ended stays closed, until the page calls `connect` or `openOnce` again.
 - **It keeps nothing between sessions.** A new session holds no socket and no credential of an earlier one.
-- **It shares no session.** Each page or worker that calls `connect` holds a session of its own.
+- **It shares no session between pages.** Each page or worker holds sessions of its own.
 - **It retries no request.** A request the relay does not answer in 10 seconds, or 12 for a connection, rejects with `TIMED_OUT`. Only a stack's lookup asks again, as [Sockets over a tunnel](#sockets-over-a-tunnel) says.
 - **It caches no lookup.** Each lookup, and each connection to a name, asks the relay, or on a stack the resolver the stack asks.

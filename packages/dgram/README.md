@@ -13,7 +13,7 @@ npm install @webvpn/client @webvpn/dgram
 import { connect as openSession } from '@webvpn/client'
 import dgram, { setProvider } from '@webvpn/dgram'
 
-// the session opens at the first socket; a session already open is taken too
+// the session opens at the first socket, and again once it ended; a session already open is taken too
 setProvider(() => openSession({ url: 'https://relay.example:4433', webSocketUrl: 'wss://relay.example:8443' }))
 
 const socket = dgram.createSocket('udp4')
@@ -21,7 +21,8 @@ socket.on('message', (message, remote) => console.log(remote.address, message.to
 socket.send('ping', 6881, 'router.example')
 ```
 
-`createDgram(session)` builds a copy of the module of its own, on that session alone.
+`createDgram(session)` builds a copy of the module of its own, on that session alone. `@webvpn/net` given the same
+function shares its session.
 
 ## Alias `dgram` to it
 

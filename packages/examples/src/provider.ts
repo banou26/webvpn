@@ -2,9 +2,9 @@ import { connect } from '@webvpn/client'
 import dgram, { setProvider as setDgram } from '@webvpn/dgram'
 import { setProvider as setNet } from '@webvpn/net'
 
-const session = await connect({ webSocketUrl: 'wss://relay.example:8443' })
-setNet(session)
-setDgram(session)
+const open = () => connect({ webSocketUrl: 'wss://relay.example:8443' })
+setNet(open)
+setDgram(open)
 
 const socket = dgram.createSocket('udp4')
 socket.on('message', (message) => console.log(message.toString()))

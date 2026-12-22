@@ -52,6 +52,31 @@ export type ConnectOptions = {
   agent?: string,
 }
 
+type Ending = { closed?: Promise<unknown>, draining?: Promise<unknown> }
+
+const opened = new WeakMap<() => Promise<Ending>, Promise<Ending>>()
+
+/**
+ * What `source` gives, such as `() => connect(options)`: made at the first call, and the same for every call with the
+ * same function, until the promise rejects or the session closes or says that its relay is about to stop. The next
+ * call then calls `source` again.
+ */
+export const openOnce = <T extends Ending>(source: () => Promise<T>): Promise<T> => {
+  const held = opened.get(source) as Promise<T> | undefined
+  if (held) return held
+  // a `source` that throws rejects too
+  const opening = new Promise<T>((resolve) => resolve(source()))
+  opened.set(source, opening)
+  const forget = () => {
+    if (opened.get(source) === opening) opened.delete(source)
+  }
+  opening.then(({ closed, draining }) => {
+    closed?.then(forget, forget)
+    draining?.then(forget, forget)
+  }, forget)
+  return opening
+}
+
 /**
  * Opens a session with a relay. Rejects with `RangeError` when `sockets` is not a whole number of at least 1, with
  * `TypeError` when the options name no URL for the carrier to take, both before anything goes to the network, and
