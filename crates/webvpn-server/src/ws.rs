@@ -1299,7 +1299,8 @@ async fn writer_task<S>(
             }
         }
     }
-    let _ = ws_sink.close().await;
+    // bounded, since a client that reads nothing never takes what is written ahead of the close
+    let _ = tokio::time::timeout(WRITER_WAIT, ws_sink.close()).await;
     cancel.cancel();
 }
 
@@ -2226,6 +2227,24 @@ mod tests {
             }
         };
         tokio::time::timeout(TEST_TIMEOUT, last).await.expect("the last ping is answered");
+    }
+
+    #[tokio::test]
+    async fn a_client_whose_unread_pongs_leave_no_room_for_a_frame_loses_its_session() {
+        let (server, mut client) = ws_ends_holding(16 * 1024).await;
+        let (transport, _tasks) = spawn_session(server, LOCALHOST, Arc::default());
+        let (mut control, mut requests) = transport.control_stream().await.unwrap();
+        for _ in 0..4096 {
+            client.send(Message::Ping(vec![0; 125].into())).await.unwrap();
+        }
+        // the relay reads in order, so it answered every ping once it read this
+        client.send(Message::Binary(mux::encode(kind::DATA, CONTROL_STREAM, b"last").into())).await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, requests.read_exact(&mut [0; 4])).await.unwrap().unwrap();
+        assert!(!transport.inner.cancel.is_cancelled(), "unread pongs alone end nothing");
+
+        control.write_all(&[0; 1024]).await.unwrap();
+        let ended = tokio::time::timeout(TEST_TIMEOUT, transport.inner.cancel.cancelled()).await;
+        assert!(ended.is_ok(), "a session that can send nothing more goes on");
     }
 
     #[tokio::test]
