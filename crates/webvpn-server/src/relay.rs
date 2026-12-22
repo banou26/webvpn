@@ -43,11 +43,18 @@ pub struct Config {
     /// Sockets one session may hold at once.
     pub max_sockets_per_session: usize,
     /// The relay's own public addresses. A connection to one of them goes to the socket another session bound on
-    /// that port, and is refused when there is none. A TCP connection to an IPv4 one on one of the host's public
-    /// ports, the forwarder's or [`other_public_ports`](Self::other_public_ports), goes to that address itself, which
-    /// the forwarder's network must send on to the IP tunnel that holds the port (see
+    /// that port, or to the host's program on one of [`host_udp_ports`](Self::host_udp_ports), and is refused when
+    /// there is neither. A TCP connection to an IPv4 one on one of the host's public ports, the forwarder's or
+    /// [`other_public_ports`](Self::other_public_ports), goes to that address itself, which the forwarder's network
+    /// must send on to the IP tunnel that holds the port (see
     /// [`Forwarder::public_ports`](crate::Forwarder::public_ports)); a UDP socket's there is refused.
     pub own_addresses: Vec<IpAddr>,
+    /// UDP ports of the host's own programs, such as a VPN server, that a client's UDP socket reaches at one of the
+    /// relay's own addresses. The relay sends to them at the host's loopback address, so the program listens on every
+    /// address. It sees the relay at loopback, or at the address of the host the client bound its socket to. No client
+    /// binds a UDP socket on such a port: that is answered `ADDRESS_IN_USE`. TCP connections and IP tunnels reach none
+    /// of them. Empty by default.
+    pub host_udp_ports: Vec<u16>,
     /// Sessions the relay holds in setup at once, from the client's arrival to its hello. A client that arrives while
     /// that many are setting up is turned away at once: the WebSocket listener drops its connection before reading
     /// anything, the WebTransport acceptor refuses it at the QUIC level, and [`Relay::serve`] closes the session with
@@ -177,6 +184,7 @@ impl fmt::Debug for Config {
             .field("dns", &self.dns)
             .field("max_sockets_per_session", &self.max_sockets_per_session)
             .field("own_addresses", &self.own_addresses)
+            .field("host_udp_ports", &self.host_udp_ports)
             .field("max_pending_sessions", &self.max_pending_sessions)
             .field("setup_timeout", &self.setup_timeout)
             .field("forwarder", &self.forwarder.is_some())
@@ -196,6 +204,7 @@ impl Default for Config {
             dns: None,
             max_sockets_per_session: 4096,
             own_addresses: Vec::new(),
+            host_udp_ports: Vec::new(),
             max_pending_sessions: 256,
             setup_timeout: Duration::from_secs(15),
             forwarder: None,
@@ -227,7 +236,7 @@ impl Shared {
         let public = config.forwarder.as_ref().and_then(|forwarder| forwarder.public_ports());
         let public = public.into_iter().chain(config.other_public_ports.iter().cloned()).collect();
         Arc::new(Self {
-            hairpin: Hairpin::new(config.own_addresses.clone(), public),
+            hairpin: Hairpin::new(config.own_addresses.clone(), public).with_host_udp(&config.host_udp_ports),
             dns: config.dns.as_ref().map(Resolver::new),
             metrics: Arc::default(),
             stopping: CancellationToken::new(),
@@ -319,11 +328,10 @@ impl<P: Policy> Relay<P> {
     }
 
     /// Reads the relay's own global IPv6 addresses from the system now, then again every second, and treats each as
-    /// one of [`Config::own_addresses`]: a connection to one of them is routed to the socket a session bound on that
-    /// port, or refused, and so is a connection to another address on the same link. It reads `/proc/net/if_inet6` on
-    /// Linux, the list `getifaddrs` gives on macOS, and the one `GetAdaptersAddresses` gives on Windows. On another
-    /// system nothing is read and nothing is added, and this returns `Ok`. Call it once, before the relay takes
-    /// sessions. The reading ends within a second of the relay, its clones and its sessions being dropped.
+    /// one of [`Config::own_addresses`]. A connection to another address on the same link is refused. It reads
+    /// `/proc/net/if_inet6` on Linux, the list `getifaddrs` gives on macOS, and the one `GetAdaptersAddresses` gives on
+    /// Windows. On another system nothing is read and nothing is added, and this returns `Ok`. Call it once, before the
+    /// relay takes sessions. The reading ends within a second of the relay, its clones and its sessions being dropped.
     ///
     /// An error means the system's list exists but could not be read or parsed, and nothing was started; it names no
     /// address. A later read that fails keeps the addresses read before.

@@ -1978,6 +1978,46 @@ mod tests {
         assert_eq!(a.metric(Counter::UdpDroppedUnasked), 1);
     }
 
+    // Sent to with each datagram and connected to, by a socket that takes answers only.
+    #[tokio::test]
+    async fn a_program_of_the_host_on_a_named_port_is_reached_at_an_own_address_and_answers_from_there() {
+        let program = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let port = program.local_addr().unwrap().port();
+        let named = Config { own_addresses: vec![ip(OWN)], host_udp_ports: vec![port], ..Config::default() };
+        let opening = |config| Opening { relay: Shared::new(config), ..Opening::new(Probe::answers_only()) };
+        let (mut harness, _, mut stream) = opening(named.clone()).bind().await;
+        let program_address = sa(&format!("{OWN}:{port}"));
+
+        for remote in [Some(program_address), None] {
+            if remote.is_none() {
+                let connect = ClientPacket::UdpConnect { id: 2, socket: SOCKET, remote: program_address };
+                assert_eq!(harness.ask(connect).await, RelayPacket::Ok { id: 2 });
+            }
+            stream.send(remote, b"up").await;
+            let (data, from) = receive(&program).await;
+            assert_eq!(data, b"up");
+            assert!(from.ip().is_loopback());
+            program.send_to(b"down", from).await.unwrap();
+            assert_eq!(stream.next().await, (Some(program_address), b"down".to_vec()));
+        }
+
+        // The program is bound on every address, so it answers a socket bound to the host's address from that address.
+        // On Windows nothing passes between that one and loopback, where the program is dialed.
+        if let Some(host) = host_address(ip("0.0.0.0"), "192.0.2.1:9").filter(|_| cfg!(not(windows))) {
+            let bound = Opening { local: SocketAddr::new(host, 0), ..opening(named.clone()) };
+            let (_harness, _, mut stream) = bound.bind().await;
+            stream.send(Some(program_address), b"up").await;
+            let (_, from) = receive(&program).await;
+            assert_eq!(from.ip(), host);
+            program.send_to(b"down", from).await.unwrap();
+            assert_eq!(stream.next().await.1, b"down");
+        }
+
+        let (mut harness, ..) = opening(Config { host_udp_ports: Vec::new(), ..named }).bind().await;
+        let connect = ClientPacket::UdpConnect { id: 2, socket: SOCKET, remote: program_address };
+        assert_eq!(code(&harness.ask(connect).await), (2, ErrorCode::REFUSED), "a port no setting names");
+    }
+
     /// The address the host sends from toward `out`, from a socket bound to `every`, when it has a route there.
     fn host_address(every: IpAddr, out: &str) -> Option<IpAddr> {
         let probe = std::net::UdpSocket::bind(SocketAddr::new(every, 0)).ok()?;

@@ -1232,8 +1232,9 @@ mod tests {
     #[tokio::test]
     async fn a_tunnel_reaches_no_socket_of_the_host_at_the_own_address_and_nothing_there_but_a_public_port() {
         let own_v6 = "2001:db8::7".parse::<Ipv6Addr>().unwrap();
-        let config = Config { own_addresses: vec![OWN.into(), own_v6.into()], ..Config::default() };
-        let mut harness = with_ports(config).await;
+        // port 53 is a program's of the host that UDP sockets reach
+        let own_addresses = vec![OWN.into(), own_v6.into()];
+        let mut harness = with_ports(Config { own_addresses, host_udp_ports: vec![53], ..Config::default() }).await;
         let mut tunnel = harness.open(1, 0).await;
         // a session's UDP socket and listener on every address of the host
         let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));

@@ -28,6 +28,8 @@ pub(crate) struct Hairpin {
     own: Arc<RwLock<Own>>,
     ports: Arc<Mutex<Ports>>,
     public: Vec<RangeInclusive<u16>>,
+    // held for as long as the relay lives, see with_host_udp
+    _host_udp: Vec<BoundPort>,
 }
 
 /// A port a session bound, on record until this is dropped.
@@ -55,15 +57,15 @@ pub(crate) struct Lease {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Route {
     /// The destination itself, the IPv4 spelling of an own address on a public port, or the loopback address of a
-    /// socket bound on this relay.
+    /// socket bound on this relay or of a program of the host.
     pub dial: SocketAddr,
-    /// Set when `dial` is a socket bound on this relay.
+    /// Set when `dial` is a socket bound on this relay or a program of the host.
     pub lease: Option<Lease>,
 }
 
-// Public, so the policy would let a dial to one through, yet it reaches this host: only a port a session bound is
-// routed there, onto that socket, and a TCP connection on one of the host's public ports, which the host sends on to
-// a tunnel.
+// Public, so the policy would let a dial to one through, yet it reaches this host: only a port on record is routed
+// there, onto the socket that holds it, and a TCP connection on one of the host's public ports, which the host sends on
+// to a tunnel.
 struct Own {
     addresses: Vec<IpAddr>,
     // each kernel address's on-link prefix, widened to its /64 when longer: the relay may hold or gain any address in it
@@ -86,7 +88,15 @@ impl Hairpin {
     /// sends the ports of `public_ports` to IP tunnels: the forwarder's public ports and the other relays'.
     pub fn new(own_addresses: Vec<IpAddr>, public_ports: Vec<RangeInclusive<u16>>) -> Self {
         let own = Arc::new(RwLock::new(Own::new(&own_addresses, &[])));
-        Self { own, given: own_addresses, ports: Arc::default(), public: public_ports }
+        Self { own, given: own_addresses, ports: Arc::default(), public: public_ports, _host_udp: Vec::new() }
+    }
+
+    /// The same on a host whose own programs listen on `ports` over UDP, for sessions to reach. Each port is on record
+    /// as one a socket bound on every address holds, so a datagram to an own address there goes to loopback, and no
+    /// session binds it.
+    pub fn with_host_udp(self, ports: &[u16]) -> Self {
+        let hold = |&port| self.register(Proto::Udp, SocketAddr::from((Ipv6Addr::UNSPECIFIED, port))).ok();
+        Self { _host_udp: ports.iter().filter_map(hold).collect(), ..self }
     }
 
     /// Whether the host sends what reaches its own addresses on `port` to an IP tunnel, of this relay or another.
@@ -148,8 +158,9 @@ impl Hairpin {
     }
 
     /// `None` when `target` is not one of the relay's own addresses, which leaves it to the policy. Otherwise the
-    /// route to the socket bound on that port; for a TCP connection to an own IPv4 address, in any spelling, on one of
-    /// the host's public ports, the route to that address itself with no lease, which the host sends on to the IP
+    /// route to the socket bound on that port, or to the host's program there (see
+    /// [`with_host_udp`](Self::with_host_udp)); for a TCP connection to an own IPv4 address, in any spelling, on one
+    /// of the host's public ports, the route to that address itself with no lease, which the host sends on to the IP
     /// tunnel that holds the port; or a refusal, for UDP on a public port too. An address on one of the relay's own
     /// IPv6 links that is not its own is refused too: another host there, the router included, or an address the
     /// relay may take next.
@@ -732,6 +743,36 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41001")).unwrap();
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41001"), Some(Ok(sa("127.0.0.1:41001"))));
         assert_eq!(dial(&relay(&["203.0.113.7"], ""), Proto::Tcp, "203.0.113.7:30000"), REFUSED, "no public ports");
+    }
+
+    #[test]
+    fn a_datagram_to_an_own_address_on_a_named_udp_port_of_the_host_goes_to_loopback_and_nothing_else_does() {
+        let hairpin = relay(&["203.0.113.7", "2001:db8::1"], IF_INET6).with_host_udp(&[51820]);
+        for (target, dialed) in [
+            ("203.0.113.7:51820", "127.0.0.1:51820"),
+            ("[::ffff:203.0.113.7]:51820", "[::ffff:127.0.0.1]:51820"),
+            ("[2001:db8::1]:51820", "[::1]:51820"),
+            ("[3000:1:2::5]:51820", "[::1]:51820"),
+        ] {
+            assert_eq!(dial(&hairpin, Proto::Udp, target), Some(Ok(sa(dialed))), "{target}");
+        }
+        for (proto, target) in [
+            (Proto::Tcp, "203.0.113.7:51820"),
+            (Proto::Other(17), "203.0.113.7:51820"),
+            (Proto::Udp, "203.0.113.7:51821"),
+            (Proto::Udp, "203.0.113.7:22"),
+            (Proto::Udp, "[3000:1:2::6]:51820"), // another host on the relay's own link
+        ] {
+            assert_eq!(dial(&hairpin, proto, target), REFUSED, "{proto:?} {target}");
+        }
+        assert_eq!(dial(&hairpin, Proto::Udp, "198.51.100.1:51820"), None, "not an own address");
+        // the port stays the program's, also while the program is away
+        for bound in ["0.0.0.0:51820", "[::]:51820", "203.0.113.7:51820", "127.0.0.1:51820"] {
+            let refused = hairpin.register(Proto::Udp, sa(bound)).err().map(|refusal| refusal.code);
+            assert_eq!(refused, Some(ErrorCode::ADDRESS_IN_USE), "{bound}");
+        }
+        assert!(hairpin.register(Proto::Tcp, sa("0.0.0.0:51820")).is_ok());
+        assert_eq!(dial(&relay(&["203.0.113.7"], ""), Proto::Udp, "203.0.113.7:51820"), REFUSED, "no port named");
     }
 
     #[test]
