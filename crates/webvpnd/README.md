@@ -5,7 +5,7 @@ its settings from environment variables only. It runs on Linux and macOS. On Win
 `webvpn-server` library in a program of your own.
 
 ```sh
-cargo install webvpnd
+cargo install --locked webvpnd
 webvpnd
 ```
 

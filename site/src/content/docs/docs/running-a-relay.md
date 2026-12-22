@@ -10,11 +10,13 @@ description: Host a WebVPN relay with webvpnd, installed with cargo or built wit
 With cargo:
 
 ```sh
-cargo install webvpnd
+cargo install --locked webvpnd
 webvpnd
 ```
 
-With no setting, the relay listens on every IPv4 address and serves a self-signed certificate. It writes its logs to stdout, and `RUST_LOG` sets their level, `info` by default.
+`--locked` takes the versions of the libraries that the release was tested with.
+
+With no setting, the relay listens on every IPv4 address, serves a self-signed certificate and is open to every client. It writes its logs to stdout, and `RUST_LOG` sets their level, `info` by default.
 
 With the `Dockerfile` at the root of a checkout of [the source](https://github.com/banou26/webvpn):
 
@@ -23,7 +25,7 @@ docker build -t webvpnd .
 docker run --rm -p 4433:4433/udp -p 8443:8443/tcp webvpnd
 ```
 
-The image runs `webvpnd` and exposes the two carrier ports. It takes the same settings, with `docker run -e`. The HTTP listener binds `127.0.0.1` by default, so to reach it from outside the container, set `WEBVPN_HTTP_ADDRESS=0.0.0.0` and publish its port:
+The image runs `webvpnd` as a user with no rights, 65534, and exposes the two carrier ports. It takes the same settings, with `docker run -e`. Set `WEBVPN_OWN_ADDRESSES` there: inside the container the relay can't tell the host's public address. A mounted private key must be one that user may read, or `docker run --user` names another. The HTTP listener binds `127.0.0.1` by default, so to reach it from outside the container, set `WEBVPN_HTTP_ADDRESS=0.0.0.0` and publish its port:
 
 ```sh
 docker run --rm -p 4433:4433/udp -p 8443:8443/tcp -p 127.0.0.1:8080:8080/tcp -e WEBVPN_HTTP_ADDRESS=0.0.0.0 webvpnd
