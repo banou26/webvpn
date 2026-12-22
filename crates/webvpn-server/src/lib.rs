@@ -4,6 +4,8 @@
 //! also carries IP tunnels.
 
 mod batch;
+#[cfg(feature = "webtransport")]
+mod congestion;
 mod dns;
 #[cfg(test)]
 mod e2e;

@@ -12,7 +12,7 @@ categories = ["network-programming", "web-programming"]
 [features]
 default = ["webtransport", "websocket"]
 # The WebTransport carrier.
-webtransport = ["dep:ml-kem", "dep:quinn", "dep:rustls", "dep:wtransport"]
+webtransport = ["dep:ml-kem", "dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:wtransport"]
 # The WebSocket carrier, for clients without WebTransport.
 websocket = ["dep:futures", "dep:ml-kem", "dep:rustls", "dep:tokio-rustls", "dep:tokio-tungstenite"]
 # Closes a WebTransport session with a CLOSE_WEBTRANSPORT_SESSION capsule, the only close whose code a browser
@@ -35,6 +35,8 @@ libc = "0.2.191"
 ml-kem = { version = "0.3.8", default-features = false, features = ["getrandom"], optional = true }
 # named for its version alone: wtransport takes it from 0.11.6, and `Connection::set_send_window` came with 0.11.9
 quinn = { version = "0.11.9", default-features = false, optional = true }
+# for `RttEstimator`, which a congestion controller names and quinn does not hand on
+quinn-proto = { version = "0.11", default-features = false, optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 socket2 = "0.5.7"

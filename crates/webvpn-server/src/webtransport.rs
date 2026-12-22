@@ -24,13 +24,13 @@ use wtransport::config::{QuicTransportConfig, ServerConfigBuilder};
 use wtransport::endpoint::endpoint_side::Server;
 use wtransport::endpoint::IncomingSession;
 use wtransport::error::StreamOpeningError;
-use wtransport::quinn::congestion::BbrConfig;
 use wtransport::quinn::{self, MtuDiscoveryConfig};
 use wtransport::tls::WEBTRANSPORT_ALPN;
 use wtransport::{Connection, Endpoint, Identity, RecvStream, SendStream, ServerConfig, VarInt};
 
 pub use wtransport;
 
+use crate::congestion::MeasuredConfig;
 use crate::policy::{Policy, Proto};
 use crate::relay::{Relay, CLOSE_WAIT};
 use crate::session::{Setup, UdpCarrier};
@@ -60,7 +60,7 @@ use crate::transport::{Ended, NoRoom, SendHalf, Transport, UploadReceived, Uploa
 pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identity) -> ServerConfig {
     let mut transport = QuicTransportConfig::default();
     transport
-        .congestion_controller_factory(Arc::new(BbrConfig::default()))
+        .congestion_controller_factory(Arc::new(MeasuredConfig))
         .stream_receive_window(quinn::VarInt::from_u32(STREAM_WINDOW))
         .receive_window(quinn::VarInt::from_u32(SMALL_WINDOW))
         .send_window(SEND_WINDOW)
@@ -203,8 +203,7 @@ impl Look {
     /// The look after this one, at a path that has carried `carried` bytes and has the round trip `rtt`. Its window is
     /// three times what the path carried at once since this one, room for a lost packet to be sent again, past which
     /// quinn gives none back: with twice, downloads over 300 Mbit/s and 100 ms that lost 1 packet in 200 were 8 to 15%
-    /// slower. quinn's congestion window does not say what the path carries: its BBR came to 130 MiB where that was 1.2
-    /// MiB at once (Chrome 158, measured 2026-12-22). The window falls by at most half of what was carried, since quinn
+    /// slower (Chrome 158, measured 2026-12-22). The window falls by at most half of what was carried, since quinn
     /// takes nothing more of a download while it holds more than the window.
     fn next(&self, at: Instant, carried: u64, rtt: Duration) -> Self {
         // less than before when losses are found later than the look that counted their bytes
@@ -575,12 +574,12 @@ mod tests {
     use wtransport::proto::session::SessionRequest;
     use wtransport::proto::settings::Settings;
     use wtransport::proto::stream_header::StreamHeader;
-    use wtransport::quinn::congestion::Bbr;
     use wtransport::tls::client::ServerHashVerification;
     use wtransport::tls::Sha256Digest;
     use wtransport::ClientConfig;
 
     use super::*;
+    use crate::congestion::Measured;
     use crate::held::{LOWER_AFTER, OVER_PERIODS, PERIOD};
     use crate::metrics::{Counter, Metrics};
     use crate::policy::{Basic, BasicSession, Direction, Proto, Refusal, Session, Slot, SocketKind};
@@ -1339,7 +1338,7 @@ mod tests {
             within(client.connect(url)),
         );
         let controller = accepted.unwrap().quic_connection().congestion_state();
-        assert!(controller.into_any().downcast::<Bbr>().is_ok());
+        assert!(controller.into_any().downcast::<Measured>().is_ok());
     }
 
     fn encoded(frame: Frame<'_>) -> Vec<u8> {
