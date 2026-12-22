@@ -249,6 +249,11 @@ where
         // an inbound connection reset before its announcement is never announced
         owed.retain(|packet| !matches!(packet, RelayPacket::Accepted { .. }));
         owed.extend(close.map(|id| RelayPacket::Ok { id }));
+        // answered with the rest, so that the socket keeps its place until then: one reset before its announcement
+        // owes nothing else, and a client may ask of it by the id its stream starts with
+        while let Ok(request) = requests.try_recv() {
+            owed.extend(answer_as_gone(request));
+        }
         session.tell_last(socket, owed).await;
         session.answer_left(&mut requests).await;
     }
@@ -1494,6 +1499,39 @@ pub(crate) mod tests {
             assert!(!session.watched(), "{waits}: the client was told before the socket's place was free");
             ends(task, WAIT).await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_inbound_socket_reset_before_its_announcement_keeps_its_place_until_a_request_for_it_is_answered() {
+        let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
+        session.places.lock().unwrap().insert(7, (SocketKind::Tcp, ()));
+        let mut filled = 0;
+        while session.replies.try_send(RelayPacket::Draining).is_ok() {
+            filled += 1;
+        }
+        let (requests, queue) = mpsc::channel(10);
+        let option = TcpOption::NoDelay(true);
+        requests.try_send(ClientPacket::TcpSetOption { id: 5, socket: 7, option }).unwrap();
+        let (connection, _peer) = pair(false).await;
+        let ((relay_download, _download), (_upload, relay_upload)) = (duplex(1024), duplex(1024));
+        let (held, streams) = (session.clone(), (relay_download, relay_upload));
+        let task = tokio::spawn(async move { run(&held, 7, Origin::Listener(99), queue, connection, streams).await });
+        within(async {
+            while session.uploads.watching() == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        session.uploads.shed_all();
+        sleep(Duration::from_millis(100)).await;
+        assert!(session.watched() && !task.is_finished(), "no ceiling counts the socket while a request for it waits");
+
+        for _ in 0..filled {
+            assert_eq!(within(replies.recv()).await, Some(RelayPacket::Draining));
+        }
+        assert_eq!(code(&within(replies.recv()).await.unwrap()), (5, ErrorCode::UNKNOWN_SOCKET));
+        assert!(!session.watched());
+        ends(task, WAIT).await;
     }
 
     // A stream its carrier reset reads as ended, as one its client finished does, and the upload's pump may read that
