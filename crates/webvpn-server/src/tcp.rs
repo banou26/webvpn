@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use socket2::{SockRef, Socket, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
@@ -40,8 +40,8 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const TCP_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 // After a close (not a reset) the relay keeps writing to the peer what the client sent before it, as Node's destroy()
-// leaves the kernel to send what was written, and then closes. Once the peer takes nothing for this long it is reset,
-// so a cut upload never reads as whole. What the policy makes the bytes wait does not count.
+// leaves the kernel to send what was written, and then closes. A peer that makes the relay wait this long in all is
+// reset, so a cut upload never reads as whole. What the policy makes the bytes wait does not count.
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 // A client library's plain destroy() never ends its stream, and a drain holds the stream's credit: draining until the
@@ -171,7 +171,7 @@ async fn run<T, S, W, R>(
     socket: u32,
     origin: Origin,
     mut requests: mpsc::Receiver<ClientPacket>,
-    connection: TcpStream,
+    mut connection: TcpStream,
     (mut download, upload): (W, R),
 ) -> Result<()>
 where
@@ -184,8 +184,7 @@ where
     let (shed, cut) = (upload.shed(), download.carrier_reset());
     let metrics = &session.relay.metrics;
     // A peer reset after the connect fails getpeername (ENOTCONN), and a connect is still owed its reply. The second
-    // descriptor of the connection's kernel socket is taken before the split, so options set on it apply to the
-    // connection, and it is the last one to close, so that its close with SO_LINGER 0 sends a reset.
+    // descriptor of the connection's kernel socket, for the options set on it, is taken before the split.
     let addresses = connection.local_addr().and_then(|local| Ok((local, connection.peer_addr()?)));
     let ((local, peer), options) = match addresses.and_then(|at| Ok((at, SockRef::from(&connection).try_clone()?))) {
         Ok(((local, peer), options)) => {
@@ -204,7 +203,7 @@ where
             bail!("the socket could not be announced: {failure}");
         }
     };
-    let (mut peer_read, mut peer_write) = connection.into_split();
+    let (mut peer_read, mut peer_write) = connection.split();
     // What the client is owed and has not been told yet, in order, and the id of the client's TcpClose or TcpReset
     // until its Ok is owed: both stay here, where a reset that cuts a wait short cannot drop them.
     let mut owed = VecDeque::from([match origin {
@@ -236,14 +235,9 @@ where
     }
     drop(upload);
     if abort {
-        // No shutdown of the write side first, which would put a FIN ahead of the RST and read as a clean end to the
-        // peer. `options` stays the last descriptor of the kernel socket, so its close with SO_LINGER 0 sends the RST.
-        if let Err(failure) = options.set_linger(Some(Duration::ZERO)) {
-            debug!(socket, "a reset's linger was not applied: {failure}");
-        }
-        peer_write.forget();
+        reset_on_close(&options, true);
     }
-    drop(peer_read);
+    drop(connection);
     drop(options);
     if moved.is_none() {
         // an inbound connection reset before its announcement is never announced
@@ -268,7 +262,7 @@ async fn move_bytes<T, S, W, R>(
     session: &SessionHandle<T, S>,
     (socket, origin): (u32, Origin),
     requests: &mut mpsc::Receiver<ClientPacket>,
-    (peer_read, peer_write): (&mut OwnedReadHalf, &mut OwnedWriteHalf),
+    (peer_read, peer_write): (&mut ReadHalf<'_>, &mut WriteHalf<'_>),
     options: &Socket,
     (download, upload): (&mut W, &mut Watched<R>),
     (owed, close): (&mut VecDeque<RelayPacket>, &mut Option<u32>),
@@ -289,8 +283,8 @@ where
     // that met it first tells the read side that the end is a reset.
     let peer_failed = &AtomicBool::new(false);
     // Set when the upload's end was its carrier's reset of the stream, which resolves ahead of that end and also cuts
-    // this short in `run`, whichever comes first, or when a peer took nothing of it for DRAIN_LIMIT after the client's
-    // close: the peer is then reset, and never told that the upload ended.
+    // this short in `run`, whichever comes first, or when a drain waited DRAIN_LIMIT for the peer: the peer is then
+    // reset, and never told that the upload ended.
     let (cut, upload_cut) = (download.carrier_reset(), &AtomicBool::new(false));
     let grace = || (PEER_RESET_GRACE + 2 * session.transport.rtt()).min(DRAIN_QUIET);
     let held_wait = || if session.transport.rtt().is_zero() { PEER_RESET_MUX_WAIT } else { grace() };
@@ -356,6 +350,8 @@ where
         let mut buf = vec![0; 64 * 1024];
         // set once draining: how long a read may wait with nothing arriving before the drain ends
         let mut quiet: Option<Duration> = None;
+        // how much longer a drain may wait for the peer
+        let mut patience = DRAIN_LIMIT;
         loop {
             // biased, so bytes already there always come ahead of the quiet limit
             let read = tokio::select! {
@@ -375,6 +371,7 @@ where
             session.policy.relayed(Direction::Up, n).await;
             let mut written = 0;
             while written < n {
+                let asked = Instant::now();
                 let write = tokio::select! {
                     biased;
                     write = to_peer.write(&buf[written..n]) => write,
@@ -382,11 +379,14 @@ where
                         quiet = Some(first_quiet.unwrap_or(DRAIN_FIRST_QUIET));
                         continue;
                     }
-                    _ = sleep(DRAIN_LIMIT), if quiet.is_some() => {
+                    _ = sleep(patience), if quiet.is_some() => {
                         upload_cut.store(true, Ordering::Relaxed);
                         return upload;
                     }
                 };
+                if quiet.is_some() {
+                    patience = patience.saturating_sub(asked.elapsed());
+                }
                 let Ok(taken @ 1..) = write else {
                     peer_failed.store(true, Ordering::Relaxed);
                     return upload;
@@ -499,9 +499,20 @@ where
     if drains {
         let first_quiet = (DRAIN_FIRST_QUIET + 2 * session.transport.rtt()).min(DRAIN_QUIET);
         let _ = start_drain.send(first_quiet);
+        // The end of the session drops this task, and with it a drain that is not done.
+        reset_on_close(options, true);
         up.await;
+        reset_on_close(options, false);
     }
     (closed, abort || upload_cut.load(Ordering::Relaxed))
+}
+
+/// Whether the close of the connection's last descriptor resets the peer, with no FIN ahead of the RST that the peer
+/// would read as a clean end.
+fn reset_on_close(connection: &Socket, reset: bool) {
+    if let Err(failure) = connection.set_linger(reset.then_some(Duration::ZERO)) {
+        debug!("a reset's linger was not applied: {failure}");
+    }
 }
 
 /// Whether `future` is done, polled once without waiting.
@@ -1384,32 +1395,74 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_drain_resets_a_peer_that_stopped_reading_at_its_limit() {
-        let Relayed { mut control, upload, peer, task, .. } = relayed(Probe::open(), pair(true).await, NO_RTT).await;
-        // far more than the relay and the tiny buffers hold, so only the limit ends the drain
-        let writer = flood(upload, 64);
-        sleep(Duration::from_millis(200)).await;
+    async fn a_drain_resets_a_peer_that_reads_nothing_or_little_at_its_limit() {
+        let drained = async |little: bool| {
+            let Relayed { mut control, upload, mut peer, task, .. } =
+                relayed(Probe::open(), pair(true).await, NO_RTT).await;
+            // far more than the relay and the tiny buffers hold, so only the limit ends the drain
+            let writer = flood(upload, 64);
+            sleep(Duration::from_millis(200)).await;
 
-        let started = Instant::now();
+            let started = Instant::now();
+            control.end(false).await;
+            let mut ended = std::pin::pin!(ends(task, DRAIN_LIMIT + WAIT));
+            loop {
+                tokio::select! {
+                    () = &mut ended => break,
+                    () = sleep(Duration::from_millis(100)), if little => {
+                        within(peer.read(&mut [0; 4096])).await.unwrap();
+                    }
+                }
+            }
+            let held = started.elapsed();
+            assert!(held >= DRAIN_LIMIT && held < DRAIN_LIMIT + Duration::from_secs(3), "{little}: held for {held:?}");
+            // a reset, so a cut upload never reads as whole
+            let end = within(count_until_end(peer)).await;
+            assert_eq!(end.expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset);
+            within(writer).await.unwrap();
+        };
+        tokio::join!(drained(false), drained(true));
+    }
+
+    // The session drops the task of each of its sockets as it ends.
+    #[tokio::test]
+    async fn a_session_that_ends_during_a_drain_resets_the_peer() {
+        // paced to 1 MiB a second, so that the peer has read all it got
+        let paced = Probe { pace: Some(MIB as f64), ..Probe::open() };
+        let Relayed { mut control, upload, peer, task, .. } = relayed(paced, pair(false).await, NO_RTT).await;
+        let (peer, mut toward_relay) = peer.into_split();
+        let mut peer = tokio::spawn(count_until_end(peer));
+        let writer = flood(upload, 64);
         control.end(false).await;
-        ends(task, DRAIN_LIMIT + WAIT).await;
-        let held = started.elapsed();
-        assert!(held >= DRAIN_LIMIT && held < DRAIN_LIMIT + Duration::from_secs(3), "the drain held for {held:?}");
-        // a reset, so a cut upload never reads as whole
-        let end = within(count_until_end(peer)).await;
-        assert_eq!(end.expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset);
+        sleep(Duration::from_millis(500)).await;
+
+        task.abort();
+        let end = match timeout(WAIT, &mut peer).await {
+            Ok(end) => end,
+            // A loaded macOS loses a reset on its loopback now and then, 14 times in 960 runs beside 24 others, and
+            // nothing sends it again. A byte toward the socket the relay closed brings another. A socket the relay
+            // left open would take the byte and answer nothing, and a clean end would have come within the first wait.
+            Err(_) => {
+                let _ = toward_relay.write_all(b"x").await;
+                within(&mut peer).await
+            }
+        };
+        assert_eq!(end.unwrap().expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset);
         within(writer).await.unwrap();
     }
 
-    // What a policy that paces it, or a slow peer, leaves of an upload when the client closes arrives whole, however
-    // long that takes.
     #[tokio::test]
-    async fn a_drain_goes_on_past_its_limit_while_the_peer_takes_the_upload() {
+    async fn a_drain_lasts_as_long_as_the_policy_makes_the_upload_wait() {
         let paced = Probe { pace: Some(MIB as f64), ..Probe::open() };
-        let Relayed { mut control, mut upload, peer, task, .. } = relayed(paced, pair(false).await, NO_RTT).await;
-        let peer = tokio::spawn(count_until_end(peer));
+        let Relayed { mut control, mut upload, mut peer, task, .. } = relayed(paced, pair(true).await, NO_RTT).await;
+        // The peer makes the relay wait for a second too, once the pace alone took longer than the limit.
+        let peer = tokio::spawn(async move {
+            let mut first = vec![0; 5 * MIB + MIB / 2];
+            peer.read_exact(&mut first).await?;
+            sleep(Duration::from_secs(1)).await;
+            Ok::<_, std::io::Error>(first.len() + count_until_end(peer).await?)
+        });
         let writer = tokio::spawn(async move {
-            // a second more than the limit at that pace
             upload.write_all(&vec![1; 6 * MIB]).await.unwrap();
             upload.shutdown().await.unwrap();
         });
