@@ -112,6 +112,8 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
       const socket = await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })
       const writer = socket.writable.getWriter()
       await writer.write(encoder.encode('pause'))
+      // a peer that is slow to read would take that word and the rest as one
+      await limited(socket.readable.getReader().read())
       let written = 0
       const failed = outcome((async () => {
         for (;; written++) await writer.write(new Uint8Array(1024 * 1024))
