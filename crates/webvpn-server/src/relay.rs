@@ -330,8 +330,9 @@ impl<P: Policy> Relay<P> {
     }
 
     /// Reads the relay's own global IPv6 addresses from the system now, then again every second, and treats each as
-    /// one of [`Config::own_addresses`]. A connection to another address on the same link is refused. It reads
-    /// `/proc/net/if_inet6` on Linux, the list `getifaddrs` gives on macOS, iOS and Android, and the one
+    /// one of [`Config::own_addresses`]. A connection to another address on the same link is refused, and a link on
+    /// which the system holds no such address stays unknown. It reads `/proc/net/if_inet6` on Linux, the list
+    /// `getifaddrs` gives on macOS, iOS and Android (from Android 7, API level 24, on), and the one
     /// `GetAdaptersAddresses` gives on Windows. On another system nothing is read and nothing is added, and this returns
     /// `Ok`. Call it once, before the relay takes sessions. The reading ends within a second of the relay, its clones
     /// and its sessions being dropped.

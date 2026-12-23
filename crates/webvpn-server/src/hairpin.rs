@@ -414,7 +414,7 @@ mod ifaddrs {
             if entry.ifa_addr.is_null() || entry.ifa_netmask.is_null() {
                 continue;
             }
-            // SAFETY: a non-null ifa_addr points at a sockaddr of the list, which holds at least its length and family.
+            // SAFETY: a non-null ifa_addr points at a sockaddr of the list, which holds at least its family.
             let family = unsafe { (&raw const (*entry.ifa_addr).sa_family).read() };
             if libc::c_int::from(family) != libc::AF_INET6 {
                 continue;
