@@ -41,7 +41,7 @@ const TCP_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 // After a close (not a reset) the relay keeps writing to the peer what the client sent before it, as Node's destroy()
 // leaves the kernel to send what was written, and then closes. A peer that makes the relay wait this long in all is
-// reset, so a cut upload never reads as whole. What the policy makes the bytes wait does not count.
+// reset, so that the upload cut there does not read as whole. What the policy makes the bytes wait does not count.
 const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 // A client library's plain destroy() never ends its stream, and a drain holds the stream's credit: draining until the
@@ -235,7 +235,10 @@ where
     }
     drop(upload);
     if abort {
-        reset_on_close(&options, true);
+        // the close of the last descriptor is then a reset, with no FIN ahead of it that would read as a clean end
+        if let Err(failure) = options.set_linger(Some(Duration::ZERO)) {
+            debug!(socket, "a reset's linger was not applied: {failure}");
+        }
     }
     drop(connection);
     drop(options);
@@ -499,20 +502,12 @@ where
     if drains {
         let first_quiet = (DRAIN_FIRST_QUIET + 2 * session.transport.rtt()).min(DRAIN_QUIET);
         let _ = start_drain.send(first_quiet);
-        // The end of the session drops this task, and with it a drain that is not done.
-        reset_on_close(options, true);
+        // The end of the session cuts this short, and the peer reads a clean end after what it got. Most clients never
+        // end their stream before a close, so the relay cannot tell whether that was all: a reset here also took 18 of
+        // 96 whole uploads of 4 MiB from a peer (Chromium 156 and Firefox 157, measured 2026-12-23).
         up.await;
-        reset_on_close(options, false);
     }
     (closed, abort || upload_cut.load(Ordering::Relaxed))
-}
-
-/// Whether the close of the connection's last descriptor resets the peer, with no FIN ahead of the RST that the peer
-/// would read as a clean end.
-fn reset_on_close(connection: &Socket, reset: bool) {
-    if let Err(failure) = connection.set_linger(reset.then_some(Duration::ZERO)) {
-        debug!("a reset's linger was not applied: {failure}");
-    }
 }
 
 /// Whether `future` is done, polled once without waiting.
@@ -1416,7 +1411,7 @@ pub(crate) mod tests {
             }
             let held = started.elapsed();
             assert!(held >= DRAIN_LIMIT && held < DRAIN_LIMIT + Duration::from_secs(3), "{little}: held for {held:?}");
-            // a reset, so a cut upload never reads as whole
+            // a reset, so that the cut upload does not read as whole
             let end = within(count_until_end(peer)).await;
             assert_eq!(end.expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset);
             within(writer).await.unwrap();
@@ -1424,31 +1419,21 @@ pub(crate) mod tests {
         tokio::join!(drained(false), drained(true));
     }
 
-    // The session drops the task of each of its sockets as it ends.
+    // A page closes its session right behind its last socket, whose stream it did not end.
     #[tokio::test]
-    async fn a_session_that_ends_during_a_drain_resets_the_peer() {
-        // paced to 1 MiB a second, so that the peer has read all it got
-        let paced = Probe { pace: Some(MIB as f64), ..Probe::open() };
-        let Relayed { mut control, upload, peer, task, .. } = relayed(paced, pair(false).await, NO_RTT).await;
-        let (peer, mut toward_relay) = peer.into_split();
-        let mut peer = tokio::spawn(count_until_end(peer));
-        let writer = flood(upload, 64);
+    async fn an_upload_that_arrived_ends_clean_when_the_session_ends_during_its_drain() {
+        let Relayed { mut control, mut upload, mut peer, task, .. } =
+            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+        upload.write_all(b"all of it").await.unwrap();
         control.end(false).await;
-        sleep(Duration::from_millis(500)).await;
+        let mut arrived = [0; 9];
+        within(peer.read_exact(&mut arrived)).await.unwrap();
+        assert!(!task.is_finished(), "the drain ended first");
 
+        // the session drops the task of each of its sockets as it ends
         task.abort();
-        let end = match timeout(WAIT, &mut peer).await {
-            Ok(end) => end,
-            // A loaded macOS loses a reset on its loopback now and then, 14 times in 960 runs beside 24 others, and
-            // nothing sends it again. A byte toward the socket the relay closed brings another. A socket the relay
-            // left open would take the byte and answer nothing, and a clean end would have come within the first wait.
-            Err(_) => {
-                let _ = toward_relay.write_all(b"x").await;
-                within(&mut peer).await
-            }
-        };
-        assert_eq!(end.unwrap().expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset);
-        within(writer).await.unwrap();
+        assert_eq!(within(count_until_end(peer)).await.expect("a clean end"), 0);
+        assert_eq!(&arrived, b"all of it");
     }
 
     #[tokio::test]

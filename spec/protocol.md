@@ -220,6 +220,8 @@ socket id is complete; a client discards such a stream.
 - `TcpClose` ends the socket in order. `TcpReset` ends it with a reset toward the peer and drops what was not sent.
   Both are answered `Ok`, and the relay then ends its side of the stream: over WebTransport with a reset of code 0,
   over the mux with `FIN`. For a socket that is closed already, or gone, they are answered `Ok` and do nothing.
+- When the session ends, the relay closes its connections in order, also those it still delivers to after a
+  `TcpClose`: a peer reads a clean end, though what the relay had not delivered by then never reaches it.
 
 | `TcpOption` tag | Name | Value |
 | --- | --- | --- |
