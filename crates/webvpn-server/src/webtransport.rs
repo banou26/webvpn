@@ -100,9 +100,8 @@ const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 /// [`MOST_SEND_WINDOW`]. quinn takes what it holds off the client's connection window before it sends it, and Chromium
 /// gives that credit back only once half of its 15 MiB was read. So with more than that half held, there comes a time
 /// after each update when no stream has credit, the control stream included, for as long as the link takes to send the
-/// rest. Most of what is held is also in flight at once, and what the link's queue has no room for is lost: beside 4
-/// downloads at 100 Mbit/s and 100 ms, a small exchange took 0.9 to 1.4 s with 64 MiB and 0.2 s so, and the link
-/// dropped half as much (Chrome 158, measured 2026-12-22).
+/// rest: beside 4 downloads at 100 Mbit/s and 100 ms, a small exchange took 0.9 to 1.4 s with 64 MiB and 0.2 s so
+/// (Chrome 158, with quinn's BBR, measured 2026-12-22).
 const SEND_WINDOW: u64 = 4 * 1024 * 1024;
 
 /// The most the window is, whatever the path carries: 1 Gbit/s at a round trip of 100 ms.
@@ -1333,12 +1332,25 @@ mod tests {
         let server = Endpoint::server(config).unwrap();
         let client = Endpoint::client(client_config(&hash)).unwrap();
         let url = format!("https://{}/", server.local_addr().unwrap());
-        let (accepted, _client) = tokio::join!(
+        let (accepted, client) = tokio::join!(
             within(async { server.accept().await.await?.accept().await }),
             within(client.connect(url)),
         );
-        let controller = accepted.unwrap().quic_connection().congestion_state();
+        let (accepted, client) = (accepted.unwrap(), client.unwrap());
+        let controller = accepted.quic_connection().congestion_state();
+        let first = controller.window();
         assert!(controller.into_any().downcast::<Measured>().is_ok());
+
+        // quinn tells it what arrived, packet by packet, and when a batch of them ended: without the first its window
+        // stays, and without the second it grows by twice every byte
+        let mut send = within(accepted.open_uni()).await.unwrap().await.unwrap();
+        let mut recv = within(client.accept_uni()).await.unwrap();
+        let download = async { send.write_all(&[7; 4 << 20]).await.unwrap() };
+        let mut received = vec![0; 4 << 20];
+        let ((), read) = tokio::join!(within(download), within(recv.read_exact(&mut received)));
+        read.unwrap();
+        let window = accepted.quic_connection().congestion_state().window();
+        assert!(window != first && window < first + (4 << 20), "{window} after {first}");
     }
 
     fn encoded(frame: Frame<'_>) -> Vec<u8> {
