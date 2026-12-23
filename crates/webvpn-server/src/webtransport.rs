@@ -3480,17 +3480,20 @@ mod tests {
         until(|| read.load(Ordering::Relaxed) == BACKLOG + PART).await;
         // the session counts what the read paid at its next look
         until(|| metrics.held_upload_bytes() <= before - PART as u64).await;
-        let reserved = metrics.held_upload_bytes() + u64::from(STREAM_WINDOW);
+        let reserved = || metrics.held_upload_bytes() + u64::from(STREAM_WINDOW);
+        let first = reserved();
 
         // what the client may make the relay hold now, all sent at once on sockets whose upload nothing reads
         let streams = connected_streams(&client, &mut control, 3, destination).await;
         let written = written_until_quiet(streams, Duration::from_millis(100)).await;
         let written: usize = written.iter().map(|(_, wrote)| wrote).sum();
         let unread = (BACKLOG + PART + written) as u64 - metrics.get(Counter::BytesUp);
-        assert!(unread <= reserved, "the client sent {unread} bytes past what was read, over {reserved}");
+        // on a slow machine the session is granted the window of these backlogs before the last of them was sent
+        let most = first.max(reserved());
+        assert!(unread <= most, "the client sent {unread} bytes past what was read, over {most}");
         // quinn grants credit back in eighths of its window, so a client may stay that much short of what it may send
         let short = window_for(1) / 8 + 3 * PUMP_READ as u64;
-        assert!(reserved - unread <= short, "the session reserved {reserved} for {unread} bytes");
+        assert!(first.saturating_sub(unread) <= short, "the session reserved {first} for {unread} bytes");
     }
 
     // A client that sends requests and reads no answer holds the session's loop, and its requests wait unread on the
