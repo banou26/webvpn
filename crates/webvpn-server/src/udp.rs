@@ -25,7 +25,7 @@ use crate::transport::{open_udp_bi_with_prefix, open_uni_with_prefix, SendHalf, 
 
 /// Tries at locking the port of a port-0 bind: another socket on the host can take the port between the disconnect
 /// that frees it and the bind that locks it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const UDP_PORT_LOCK_ATTEMPTS: usize = 3;
 
 /// The addresses and ports one socket remembers sending to: the most a hash table of 2048 slots holds. One and the
@@ -310,7 +310,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                 }
                 Some(ClientPacket::UdpConnect { id, remote, .. }) => {
                     staged = Some(answer(id, connect(&udp, hairpin, &*session.policy, &connected, remote).await));
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
                     if !address_kept(&udp, bound) {
                         session.reply(staged.take().expect("a reply is staged")).await;
                         ended_alone = Some(ErrorCode::ADDRESS_NOT_AVAILABLE);
@@ -445,7 +445,7 @@ impl Batch {
 /// Binds as BSD does: port 0 takes a free port, any other port is bound exactly or refused. A named port is never
 /// swapped for a free one: the policy decides which ports a client may bind, and the system refuses one that is
 /// taken. The port stays the socket's through a later disconnect.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 async fn bind_port_locked(local: SocketAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
     let mut attempt = 1;
     loop {
@@ -467,7 +467,7 @@ async fn bind_port_locked(local: SocketAddr) -> std::io::Result<(UdpSocket, Sock
 
 // macOS 27.2.1, measured 2026-11-28: a port-0 bind keeps its port through a disconnect, connected or not, and a
 // second bind of a bound socket fails with EINVAL.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 async fn bind_port_locked(local: SocketAddr) -> std::io::Result<(UdpSocket, SocketAddr)> {
     let udp = UdpSocket::bind(local).await?;
     let bound = udp.local_addr()?;
@@ -492,7 +492,7 @@ async fn bind_port_locked(local: SocketAddr) -> std::io::Result<(UdpSocket, Sock
 fn kernel_disconnect(udp: &UdpSocket) -> std::io::Result<()> {
     // SAFETY: `try_init` zeroes the storage, so it holds a whole address whose family is AF_UNSPEC.
     let (_, unspecified) = unsafe { SockAddr::try_init(|_, _| Ok(())) }?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     match SockRef::from(udp).connect(&unspecified) {
         // some systems report EAFNOSUPPORT once they have dropped the peer already
         Err(failure) if failure.raw_os_error() == Some(libc::EAFNOSUPPORT) => Ok(()),
@@ -501,7 +501,7 @@ fn kernel_disconnect(udp: &UdpSocket) -> std::io::Result<()> {
     // macOS 27.2.1, measured 2026-11-28: the call drops the peer, then fails with EINVAL (EADDRNOTAVAIL for an IPv6
     // socket with an IPv4 peer), and fails with EINVAL on a socket with no peer. Windows Server 2025, measured
     // 2026-12-11: the call drops the peer and succeeds, and fails with WSAEAFNOSUPPORT on a socket with no peer.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     match SockRef::from(udp).connect(&unspecified) {
         Err(_) if udp.peer_addr().is_err() => Ok(()),
         done => done,
@@ -524,7 +524,7 @@ fn disconnect(udp: &UdpSocket, bound: SocketAddr, connected: &Connected) -> (Res
     }
     // the peer and its lease go only once the system dropped the peer
     *connected.lock().unwrap() = None;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if udp.local_addr().is_ok_and(|local| local.port() == bound.port()) {
             return (Ok(()), false);
@@ -534,13 +534,13 @@ fn disconnect(udp: &UdpSocket, bound: SocketAddr, connected: &Connected) -> (Res
             Err(failure) => (Err(Refusal::from_io(&failure)), true),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     (Ok(()), !address_kept(udp, bound))
 }
 
 /// `target` in the spelling the socket's family takes. macOS 27.2.1, measured 2026-11-28: an IPv6 socket refuses an
 /// IPv4 address with EINVAL, in sendto and connect alike, and takes its IPv4-mapped spelling.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn in_family(udp: &UdpSocket, target: SocketAddr) -> SocketAddr {
     match target {
         SocketAddr::V4(v4) if udp.local_addr().is_ok_and(|local| local.is_ipv6()) => {
@@ -553,7 +553,7 @@ fn in_family(udp: &UdpSocket, target: SocketAddr) -> SocketAddr {
 /// Whether the socket still has the address and port it was bound to. macOS 27.2.1, measured 2026-11-28: a
 /// disconnect keeps the port and puts back the unspecified address, and a connect of a connected socket first
 /// disconnects it, so a socket bound to one address can come out of either on another address.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn address_kept(udp: &UdpSocket, bound: SocketAddr) -> bool {
     udp.local_addr().is_ok_and(|local| {
         local.port() == bound.port() && (bound.ip().is_unspecified() || local.ip() == bound.ip())
@@ -568,7 +568,7 @@ async fn connect<S: Session>(
     remote: SocketAddr,
 ) -> Result<(), Refusal> {
     let route = crate::hairpin::route(hairpin, policy, Proto::Udp, remote)?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let route = crate::hairpin::Route { dial: in_family(udp, route.dial), ..route };
     udp.connect(route.dial).await.map_err(|failure| Refusal::from_io(&failure))?;
     *connected.lock().unwrap() = Some((route.dial, route.lease));
@@ -634,7 +634,7 @@ async fn send_revalidated(
     hairpin: &Hairpin,
     data: &[u8],
 ) -> LeaseSend {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let target = target.map(|target| in_family(udp, target));
     loop {
         if let Err(failure) = udp.writable().await {
@@ -1232,7 +1232,7 @@ mod tests {
 
         assert_eq!(harness.ask(ClientPacket::UdpDisconnect { id: 3, socket: SOCKET }).await, RelayPacket::Ok { id: 3 });
         // macOS puts the unspecified address back on a disconnect, so a socket bound to one address ends and says so
-        if cfg!(not(any(target_os = "linux", windows))) {
+        if cfg!(not(any(target_os = "linux", target_os = "android", windows))) {
             let closed = RelayPacket::Closed { socket: SOCKET, code: ErrorCode::ADDRESS_NOT_AVAILABLE };
             assert_eq!(harness.reply().await, closed);
             assert!(harness.ended().await.is_ok());
@@ -1418,7 +1418,7 @@ mod tests {
         udp.connect(peer_address).await.unwrap();
         // macOS puts the unspecified address back, which a socket bound to one address cannot keep. Windows keeps
         // the address the socket was bound to.
-        let lost = cfg!(not(any(target_os = "linux", windows)));
+        let lost = cfg!(not(any(target_os = "linux", target_os = "android", windows)));
         assert_eq!(disconnect(&udp, bound, &connected), (Ok(()), lost));
         assert!(connected.lock().unwrap().is_none());
         assert!(udp.peer_addr().is_err());
@@ -1438,7 +1438,7 @@ mod tests {
                 unlocked.connect(peer_address).await.unwrap();
             }
             kernel_disconnect(&unlocked).unwrap();
-            let kept = if cfg!(target_os = "linux") { 0 } else { given };
+            let kept = if cfg!(any(target_os = "linux", target_os = "android")) { 0 } else { given };
             assert_eq!(unlocked.local_addr().unwrap().port(), kept, "connected: {connected}");
         }
 
@@ -1450,7 +1450,7 @@ mod tests {
             }
             kernel_disconnect(&udp).unwrap();
             // macOS puts the unspecified address back once a peer is dropped
-            let local = match connected && cfg!(not(any(target_os = "linux", windows))) {
+            let local = match connected && cfg!(not(any(target_os = "linux", target_os = "android", windows))) {
                 true => SocketAddr::from((Ipv4Addr::UNSPECIFIED, bound.port())),
                 false => bound,
             };
@@ -1475,7 +1475,7 @@ mod tests {
         // Linux cuts the size it is given to the system's ceiling, then doubles it and reports that; macOS 27.2.1
         // reports the size given (2026-11-28).
         let sizes = [SockRef::from(&udp).send_buffer_size().unwrap(), SockRef::from(&udp).recv_buffer_size().unwrap()];
-        let expected = |ceiling: &str| match cfg!(target_os = "linux") {
+        let expected = |ceiling: &str| match cfg!(any(target_os = "linux", target_os = "android")) {
             true => {
                 let ceiling = std::fs::read_to_string(format!("/proc/sys/net/core/{ceiling}")).unwrap();
                 2 * MAX_CLIENT_SOCKET_BUFFER_BYTES.min(ceiling.trim().parse().unwrap())

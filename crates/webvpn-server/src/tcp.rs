@@ -867,9 +867,9 @@ pub(crate) mod tests {
 
     /// More than a [`pair`] with tiny buffers takes in while its peer does not read. macOS 27.2.1 takes in about 132
     /// KiB whatever sizes are asked, the receive window its handshake advertised (measured 2026-11-28).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     const UNREAD: usize = 60 * 1024;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     const UNREAD: usize = 200 * 1024;
 
     /// Relays `connection` over a carrier with this round trip.
@@ -1250,7 +1250,7 @@ pub(crate) mod tests {
 
     // A listener with no room left in its accept queue drops a further connection's handshake, which then waits.
     // macOS answers it with a reset instead (27.2.1, measured 2026-11-28).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test(start_paused = true)]
     async fn a_connect_past_its_limit_answers_timed_out() {
         let full = TcpSocket::new_v4().unwrap();
@@ -1966,7 +1966,7 @@ pub(crate) mod tests {
     }
 
     // Linux getpeername fails with ENOTCONN once a peer's reset closed the socket.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn a_reset_before_the_announcement_answers_a_connect_with_the_error_and_announces_no_accept() {
         for origin in [Origin::Connect(3), Origin::Listener(99)] {
@@ -1991,7 +1991,7 @@ pub(crate) mod tests {
     // A connect whose peer reset before its announcement lets its stream go before its answer, which waits here on a
     // client that reads nothing on its control stream: the stream holds nothing of the client's upload meanwhile, and
     // the socket keeps its place.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn a_reset_before_the_announcement_lets_the_stream_go_before_the_answer_waits_on_the_client() {
         let (mut connection, peer) = pair(false).await;

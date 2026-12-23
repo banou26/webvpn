@@ -108,15 +108,15 @@ impl Hairpin {
     /// second on a thread of its own, so an address a router advertisement adds later is the relay's own within a
     /// second. Call it once, before the relay takes sessions. The thread ends within a second of `self` being dropped.
     ///
-    /// The list is `/proc/net/if_inet6` on Linux, what `getifaddrs` gives on macOS, and what `GetAdaptersAddresses`
-    /// gives on Windows. An error means the system's list exists but could not be read or parsed; it names no
-    /// address. A Linux kernel with IPv6 off has no list, which reads as no IPv6. A failed later read keeps the
+    /// The list is `/proc/net/if_inet6` on Linux, what `getifaddrs` gives on macOS, iOS and Android, and what
+    /// `GetAdaptersAddresses` gives on Windows. An error means the system's list exists but could not be read or
+    /// parsed; it names no address. A Linux kernel with IPv6 off has no list, which reads as no IPv6. A failed later read keeps the
     /// addresses read before. On another system it reads nothing, starts no thread and adds no address.
     pub fn watch_kernel_ipv6(&self) -> std::io::Result<()> {
         if cfg!(target_os = "linux") {
             self.watch(KERNEL_IPV6.into())?;
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_vendor = "apple", target_os = "android"))]
         self.watch_with(ifaddrs::read)?;
         #[cfg(windows)]
         self.watch_with(adapters::read)?;
@@ -377,13 +377,14 @@ fn parse_if_inet6(text: &str) -> std::io::Result<Vec<(Ipv6Addr, u8)>> {
 // Linux gives scope 00 to every address but loopback, link local (fe80::/10) and site local (fec0::/10) ones, whatever
 // its flags: a unique local address, a temporary one and one still in duplicate address detection are in. getifaddrs
 // and GetAdaptersAddresses list those too, flags aside.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_vendor = "apple", target_os = "android", windows))]
 fn in_global_scope(address: Ipv6Addr) -> bool {
     !address.is_loopback() && !matches!(address.segments()[0] & 0xffc0, 0xfe80 | 0xfec0)
 }
 
-/// The kernel's IPv6 addresses as `getifaddrs` lists them, on macOS.
-#[cfg(target_os = "macos")]
+/// The kernel's IPv6 addresses as `getifaddrs` lists them, on Apple's systems and on Android, which gives no app
+/// `/proc/net` since Android 10.
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 mod ifaddrs {
     use std::io::Error;
     use std::net::Ipv6Addr;
@@ -427,12 +428,24 @@ mod ifaddrs {
         Ok(addresses)
     }
 
+    /// The sockaddr at `address`, which Android gives whole.
+    ///
+    /// # Safety
+    ///
+    /// `address` points at a readable sockaddr_in6.
+    #[cfg(target_os = "android")]
+    unsafe fn sockaddr_in6(address: *const libc::sockaddr) -> libc::sockaddr_in6 {
+        // SAFETY: the caller's promise. The list aligns its entries for any sockaddr, and a copy needs none.
+        unsafe { address.cast::<libc::sockaddr_in6>().read_unaligned() }
+    }
+
     /// The sockaddr at `address` as a sockaddr_in6, its bytes past its length zero: a netmask may stop after its last
     /// nonzero byte.
     ///
     /// # Safety
     ///
     /// `address` points at a readable sockaddr: its first byte, its length, and as many bytes as that length.
+    #[cfg(target_vendor = "apple")]
     pub(super) unsafe fn sockaddr_in6(address: *const libc::sockaddr) -> libc::sockaddr_in6 {
         // SAFETY: an all-zero sockaddr_in6 is valid.
         let mut whole: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
@@ -1301,15 +1314,25 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     }
 
     #[test]
-    fn the_system_s_list_is_watched_on_linux_macos_and_windows() {
+    fn the_system_s_list_is_watched() {
         let hairpin = Hairpin::new(vec![ip("203.0.113.7")], Vec::new());
         hairpin.watch_kernel_ipv6().unwrap();
         // the reader's thread holds the only weak reference to the addresses
-        let watched = cfg!(any(target_os = "linux", target_os = "macos", windows));
+        let watched = cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows));
         assert_eq!(Arc::weak_count(&hairpin.own), usize::from(watched), "a reader is running");
         let own = hairpin.own_addresses();
         assert_eq!(own[0], ip("203.0.113.7"));
         assert!(own[1..].iter().all(|&address| address.is_ipv6() && is_public(address)), "{own:?}");
+    }
+
+    // Every Android holds ::1 alone on its loopback interface.
+    #[cfg(target_os = "android")]
+    #[test]
+    fn the_system_s_list_holds_loopback_and_the_reader_leaves_it_and_link_local_out() {
+        let list = ifaddrs::list().unwrap();
+        assert!(list.contains(&(Ipv6Addr::LOCALHOST, 128)), "{list:?}");
+        let global: Vec<_> = list.into_iter().filter(|&(address, _)| in_global_scope(address)).collect();
+        assert_eq!(ifaddrs::read().unwrap(), global);
     }
 
     // Every Mac holds ::1 alone and a link local address with a /64 on its loopback interface.
@@ -1338,7 +1361,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         assert_eq!(read, global);
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_vendor = "apple", target_os = "android", windows))]
     #[test]
     fn the_system_reader_keeps_what_linux_lists_with_scope_00() {
         for kept in ["3000:1:2::5", "2001:db8::1", "fd00::1", "2002:b00:7::1"] {
@@ -1350,7 +1373,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
     #[test]
     fn a_netmask_spells_its_prefix_length() {
         for (netmask, length) in [
