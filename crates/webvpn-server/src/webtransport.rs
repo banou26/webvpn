@@ -1338,9 +1338,8 @@ mod tests {
             within(client.connect(url)),
         );
         let (accepted, client) = (accepted.unwrap(), client.unwrap());
-        let controller = accepted.quic_connection().congestion_state();
-        let first = controller.window();
-        assert!(controller.into_any().downcast::<Measured>().is_ok());
+        let controller = || accepted.quic_connection().congestion_state().into_any().downcast::<Measured>().unwrap();
+        let first = controller().window;
 
         // quinn tells it what arrived, packet by packet, and when a batch of them ended: without the first its window
         // stays, and without the second it grows by twice every byte
@@ -1350,8 +1349,9 @@ mod tests {
         let mut received = vec![0; 4 << 20];
         let ((), read) = tokio::join!(within(download), within(recv.read_exact(&mut received)));
         read.unwrap();
-        let window = accepted.quic_connection().congestion_state().window();
-        assert!(window != first && window < first + (4 << 20), "{window} after {first}");
+        let Measured { window, smoothed, .. } = *controller();
+        assert!(window != first && window < first + f64::from(4 << 20), "{window} after {first}");
+        assert!(smoothed > 0.0, "quinn says how long it takes a round trip to be");
     }
 
     fn encoded(frame: Frame<'_>) -> Vec<u8> {

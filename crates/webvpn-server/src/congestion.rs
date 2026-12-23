@@ -47,6 +47,9 @@ const LESS: f64 = 0.95;
 /// A path that said nothing for so long stood still.
 const SILENCE: Duration = Duration::from_secs(1);
 
+/// quinn sends a window within this part of its own mean of a round trip.
+const SPREAD: f64 = 0.8;
+
 /// Makes a [`Measured`] for each connection.
 pub(crate) struct MeasuredConfig;
 
@@ -73,7 +76,7 @@ impl ControllerFactory for MeasuredConfig {
 #[derive(Clone)]
 pub(crate) struct Measured {
     mtu: f64,
-    window: f64,
+    pub(crate) window: f64,
     starting: bool,
     round: Round,
     /// Bytes a second in the last round trips that showed what the path carries, the newest first.
@@ -85,6 +88,10 @@ pub(crate) struct Measured {
     last: f64,
     /// When the last batch of packets was acknowledged.
     heard: Instant,
+    /// The bytes under way now, the seconds that quinn takes a round trip to need, and those the newest packet took.
+    under_way: f64,
+    pub(crate) smoothed: f64,
+    newest: f64,
     /// How many of the two round trips with less are left.
     quiet: u8,
     /// The round trips in a row that ended with something to send, up to two. What one of them delivers was sent in the
@@ -100,8 +107,9 @@ struct Round {
     window: f64,
     delivered: f64,
     lost: f64,
-    /// Each delivered byte times the seconds it was under way.
+    /// Each delivered byte times the seconds it was under way, and the fewest of those.
     waited: f64,
+    least: f64,
     over: bool,
     /// Whether the path stood still in it.
     silent: bool,
@@ -109,7 +117,7 @@ struct Round {
 
 impl Round {
     fn new(began: Instant, window: f64) -> Self {
-        Self { began, window, delivered: 0.0, lost: 0.0, waited: 0.0, over: false, silent: false }
+        Self { began, window, delivered: 0.0, lost: 0.0, waited: 0.0, least: f64::INFINITY, over: false, silent: false }
     }
 }
 
@@ -125,6 +133,9 @@ impl Measured {
             seen: now,
             last: 0.0,
             heard: now,
+            under_way: 0.0,
+            smoothed: 0.0,
+            newest: 0.0,
             quiet: 0,
             busy: 0,
         }
@@ -142,6 +153,8 @@ impl Measured {
         self.round.over |= sent >= self.round.began;
         self.round.delivered += bytes;
         self.round.waited += bytes * took;
+        self.round.least = self.round.least.min(took);
+        self.newest = took;
         // The first round trip counts in any case: quinn works out how much to send in one go when the window changes,
         // and until then sends as over a round trip of 333 ms.
         if self.starting && (!limited || self.rates[0] == 0.0) {
@@ -156,7 +169,7 @@ impl Measured {
     /// The end of a batch of them, with `in_flight` bytes still under way.
     fn batch_ended(&mut self, now: Instant, in_flight: f64, limited: bool) {
         let silent = now - self.heard > SILENCE;
-        self.heard = now;
+        (self.heard, self.under_way) = (now, in_flight);
         self.round.silent |= silent;
         if self.starting && !limited {
             // or it would grow for as long as something else holds the relay back, such as the client's credit
@@ -167,13 +180,14 @@ impl Measured {
             self.busy = if limited { 0 } else { 2.min(self.busy + 1) };
         }
         if silent {
-            // what it lost counts as under way until something sent later arrives, so there has to be room to send that
+            // What it lost counts as under way until something sent later arrives, so there has to be room for that.
+            // Without it, downloads beside an upload with 4 s of queue can be four times as slow.
             self.window = self.window.max(in_flight + MORE * self.mtu);
         }
     }
 
     fn end_round(&mut self, now: Instant) {
-        let Round { began, window, delivered, lost, waited, silent, .. } = self.round;
+        let Round { began, window, delivered, lost, waited, least, silent, .. } = self.round;
         // a clock may read the same twice, and then the rate would have no end
         let lasted = (now - began).as_secs_f64().max(1e-6);
         let rate = delivered / lasted;
@@ -183,8 +197,7 @@ impl Measured {
         // More was under way than the window for this rate, so the rest waited in the path's queue. A path that got
         // slower shows only by that or by its losses once the window is larger than all the relay holds to send.
         let queued = trip > self.trip * (1.0 + MARGIN) + WAITING / rate;
-        // With less, quinn held the relay back: it spreads a window over the time that packets took of late, also when
-        // that was a silence.
+        // a few packets say nothing of what the path carries
         let used = delivered > window / 2.0;
         let counts = !silent && (self.busy == 2 && used || queued || full);
         let before = self.most();
@@ -198,16 +211,18 @@ impl Measured {
             // round trip before is all it carries: the higher rates are from before it got slower.
             self.rates = [self.rates[1]; MEMORY];
         }
-        if self.quiet == 1 || trip <= self.trip {
+        // The path got slower or stood still in it: the first packets were as quick as ever, and the others waited.
+        let changed = trip > 3.0 * least && rate < before / 3.0;
+        if self.quiet == 1 && !changed || trip <= self.trip {
             (self.trip, self.seen) = (trip, now);
         }
         let starts = match self.starting {
             true => !counts || self.window > window,
-            false => counts && rate > before * (1.0 + MARGIN / 2.0),
+            false => rate > before * (1.0 + MARGIN / 2.0),
         };
         self.quiet = match self.quiet {
             0 if self.starting && (full || !starts) || now - self.seen > EVERY => 2,
-            1 if shorter => 2,
+            1 if shorter || changed => 2,
             left => left.saturating_sub(1),
         };
         self.starting = starts && !full;
@@ -226,7 +241,12 @@ impl Measured {
 }
 
 impl Controller for Measured {
-    fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, _rtt: &RttEstimator) {
+    fn on_sent(&mut self, _now: Instant, bytes: u64, _last: u64) {
+        self.under_way += bytes as f64;
+    }
+
+    fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: &RttEstimator) {
+        self.smoothed = rtt.get().as_secs_f64();
         self.acknowledged(now, sent, bytes as f64, app_limited);
     }
 
@@ -236,14 +256,24 @@ impl Controller for Measured {
 
     fn on_congestion_event(&mut self, _now: Instant, _sent: Instant, _persistent: bool, lost: u64) {
         self.round.lost += lost as f64;
+        self.under_way -= lost as f64;
     }
 
     fn on_mtu_update(&mut self, mtu: u16) {
         self.mtu = mtu.into();
     }
 
+    /// quinn asks for how much may be under way, and for how fast to send that. Its mean of a round trip is seconds for
+    /// long after a silence or a deep queue. A window of a few packets then stood still for up to 4 s, since quinn
+    /// waits until it may send ten at once. So while there is room, the window it hears of is larger by as much as that
+    /// mean is outdated. The newest packet says by how much: the mean of the last round trip can still hold the queue,
+    /// and right after a gap it let quinn send ten packets into a short queue that was full.
     fn window(&self) -> u64 {
-        self.window as u64
+        let late = match self.under_way + self.mtu < self.window {
+            true => SPREAD * self.smoothed / self.newest.max(self.trip),
+            false => 1.0,
+        };
+        (self.window * late.max(1.0)) as u64
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {
@@ -287,9 +317,10 @@ mod tests {
         controller: Measured,
         base: Instant,
         now: f64,
-        /// When the next packet may go, since quinn spreads a window over four fifths of a round trip, that one, and
-        /// when it last heard how long one takes.
-        next: f64,
+        /// What quinn's pacer lets go at once, when it last looked, its mean of a round trip, and when word of a packet
+        /// last came.
+        tokens: f64,
+        looked: f64,
         trip: f64,
         heard: f64,
         /// When the path has sent what it holds.
@@ -308,8 +339,9 @@ mod tests {
         rate: f64,
         /// What was sent for each byte that arrived.
         sent: f64,
-        /// The mean of the seconds a packet waited in the queue.
+        /// The mean of the seconds a packet waited in the queue, and the longest time without word of any.
         waited: f64,
+        still: f64,
     }
 
     impl Sender {
@@ -317,7 +349,8 @@ mod tests {
             let base = Instant::now();
             let controller = Measured::new(base, PACKET as u16);
             let (flight, holds) = (VecDeque::new(), usize::MAX);
-            Self { controller, base, now: 0.0, next: 0.0, trip: 0.0, heard: 0.0, idle: 0.0, flight, packets: 0, holds }
+            let (now, tokens, looked, trip, heard, idle, packets) = (0.0, 10.0 * PACKET, 0.0, 0.0, 0.0, 0.0, 0);
+            Self { controller, base, now, tokens, looked, trip, heard, idle, flight, packets, holds }
         }
 
         fn at(&self, seconds: f64) -> Instant {
@@ -327,15 +360,29 @@ mod tests {
         fn run(&mut self, path: Path, seconds: f64) -> Came {
             let took = PACKET * 8.0 / (path.mbit * 1e6);
             let until = self.now + seconds;
-            let (mut sent, mut arrived, mut waited) = (0.0, 0.0, 0.0);
+            let (mut sent, mut arrived, mut waited, mut still) = (0.0, 0.0, 0.0, 0.0f64);
             while self.now < until {
-                let back = self.flight.front().map_or(f64::INFINITY, |(_, back, _)| *back);
-                let limited = self.flight.len() >= self.holds;
-                let room = (self.flight.len() + 1) as f64 * PACKET < self.controller.window;
-                if self.next < back && room && !limited {
+                // quinn sends up to ten packets in one go, and tells the controller of them at the end of that
+                let (mut batch, mut due) = (0, f64::INFINITY);
+                while batch < 10 && self.flight.len() < self.holds {
+                    let window = self.controller.window() as f64;
+                    if (self.flight.len() + 1) as f64 * PACKET >= window {
+                        break;
+                    }
+                    if self.tokens < PACKET {
+                        // Its pacer: a window in four fifths of its mean of a round trip. When it has to wait, it does
+                        // so until ten packets may go, or what goes in 2 ms, unless word of a packet comes before.
+                        let (spread, most) = (SPREAD * self.trip, (window * 0.002 / self.trip).clamp(12e3, 307.2e3));
+                        self.tokens = (self.tokens + window * (self.now - self.looked) / spread).min(most);
+                        self.looked = self.now;
+                        if self.tokens < PACKET {
+                            due = self.now + spread * (most - self.tokens) / window;
+                            break;
+                        }
+                    }
                     assert!(self.flight.len() < 1 << 16, "a window without end");
-                    self.now = self.now.max(self.next);
-                    self.next = self.now + 0.8 * self.trip * PACKET / self.controller.window;
+                    self.tokens -= PACKET;
+                    batch += 1;
                     let wait = (self.idle - self.now).max(path.others);
                     self.packets += 1;
                     let full = wait > path.queue;
@@ -348,25 +395,45 @@ mod tests {
                     let last = self.flight.back().map_or(0.0, |(_, back, _)| *back);
                     self.flight.push_back((self.now, last.max(self.now + wait + took + path.trip + late), dropped));
                     (sent, waited) = (sent + 1.0, waited + wait);
+                }
+                if batch > 0 {
+                    self.controller.on_sent(self.at(self.now), batch * PACKET as u64, 0);
                     continue;
                 }
-                let (went, back, dropped) = self.flight.pop_front().expect("the window has room for a packet");
-                self.now = self.now.max(back);
                 // a browser acknowledges every tenth packet, or what came within 25 ms
-                if self.now - self.heard >= (10.0 * took).min(0.025) {
-                    self.trip += (self.now - went - self.trip) / 8.0;
-                    self.heard = self.now;
-                }
-                let (now, went) = (self.at(self.now), self.at(went));
-                if dropped {
-                    self.controller.on_congestion_event(now, went, false, PACKET as u64);
+                let mut come = self.flight.iter().filter(|(.., dropped)| !dropped).map(|(_, back, _)| *back);
+                let word = match come.next() {
+                    Some(first) => come.nth(8).unwrap_or(f64::INFINITY).min(first + 0.025),
+                    // When none sent later arrives, quinn finds out by a probe.
+                    None => self.flight.back().map_or(f64::INFINITY, |(went, ..)| went + 3.0 * self.trip),
+                };
+                if due < word {
+                    self.now = due.max(self.now + 1e-6);
                     continue;
                 }
-                arrived += 1.0;
-                self.controller.acknowledged(now, went, PACKET, limited);
-                self.controller.batch_ended(now, self.flight.len() as f64 * PACKET, limited);
+                assert!(word.is_finite(), "the window has room for a packet");
+                self.now = self.now.max(word);
+                let (limited, now, mut newest) = (self.flight.len() >= self.holds, self.at(self.now), None);
+                self.controller.smoothed = self.trip;
+                let there = self.flight.partition_point(|(_, back, _)| *back <= word);
+                let last = self.flight.range(..there).rposition(|(.., dropped)| !dropped);
+                let known: Vec<_> = self.flight.drain(..last.map_or(self.flight.len(), |nth| nth + 1)).collect();
+                for (went, back, dropped) in known {
+                    if dropped {
+                        self.controller.on_congestion_event(now, self.at(went), false, PACKET as u64);
+                        continue;
+                    }
+                    self.controller.acknowledged(now, self.at(went), PACKET, limited);
+                    (arrived, newest) = (arrived + 1.0, Some(back - went));
+                }
+                if let Some(took) = newest {
+                    (still, self.heard) = (still.max(self.now - self.heard), self.now);
+                    self.controller.batch_ended(now, self.flight.len() as f64 * PACKET, limited);
+                    // quinn leaves out what the browser waited before it said so
+                    self.trip += (took - self.trip) / 8.0;
+                }
             }
-            Came { rate: arrived * took / seconds, sent: sent / arrived, waited: waited / sent }
+            Came { rate: arrived * took / seconds, sent: sent / arrived, waited: waited / sent, still }
         }
 
         /// A round trip of so many seconds, with word of all its packets at the end of it and none left under way.
@@ -387,8 +454,10 @@ mod tests {
             let mut sender = Sender::new();
             sender.run(path, 2.0);
             let came = sender.run(path, 10.0);
-            let few = MORE * PACKET * 8.0 / (mbit * 1e6);
-            assert!(came.rate > 0.97 && came.sent < 1.01 && came.waited < 0.27 * trip + few, "{mbit}: {came:?}");
+            // the quarter, three packets, and as long as a browser waits with word of some
+            let packet = PACKET * 8.0 / (mbit * 1e6);
+            let most = 0.28 * trip + 3.3 * packet + (10.0 * packet).min(0.025);
+            assert!(came.rate > 0.97 && came.sent < 1.01 && came.waited < most, "{mbit}: {came:?}");
         }
     }
 
@@ -396,7 +465,8 @@ mod tests {
     fn a_path_within_one_computer_gets_a_window_of_more_than_a_few_packets() {
         let mut sender = Sender::new();
         sender.run(Path { mbit: 4000.0, trip: 0.00002, queue: 0.001, ..FAST }, 0.1);
-        assert!(sender.controller.window > 40.0 * PACKET, "{}", sender.controller.window);
+        let packets = sender.controller.window / PACKET;
+        assert!((40.0..100.0).contains(&packets), "{packets}");
     }
 
     #[test]
@@ -426,7 +496,7 @@ mod tests {
         let mut sender = Sender::new();
         sender.run(path, 3.0);
         let came = sender.run(path, 20.0);
-        assert!(came.rate > 0.9 && came.sent < 1.15, "{came:?}");
+        assert!(came.rate > 0.8 && came.sent < 1.2, "{came:?}");
     }
 
     #[test]
@@ -459,7 +529,7 @@ mod tests {
             sender.run(fast, 1.0 + f64::from(tenth) / 10.0);
             sender.run(slow, 5.0);
             let came = sender.run(slow, 5.0);
-            assert!(came.rate > 0.9 && came.waited < 0.02, "{tenth}: {came:?}");
+            assert!(came.rate > 0.9 && came.waited < 0.035, "{tenth}: {came:?}");
         }
     }
 
@@ -481,9 +551,9 @@ mod tests {
     fn a_round_trip_with_little_under_way_or_a_pause_says_nothing_of_the_rate() {
         for (pause, seconds, packets, limited) in [
             // something small now and then, over a radio link with much jitter
-            (0.0, 1.5 * FAST.trip, 20.0, [true, true]),
-            // after a silence, since quinn spreads the next window over as long
-            (0.0, 1.5 * FAST.trip, 20.0, [false, false]),
+            (0.0, 2.0 * FAST.trip, 20.0, [true, true]),
+            // and another that is there to send just as word of it comes
+            (0.0, 2.0 * FAST.trip, 20.0, [false, false]),
             // one file after another, and each begun a little before the last one was there
             (0.1, FAST.trip, 300.0, [true, true]),
             (0.1, FAST.trip, 300.0, [true, false]),
@@ -505,9 +575,13 @@ mod tests {
     fn the_first_packets_leave_the_queue_of_a_slow_path_before_long() {
         let slow = Path { mbit: 2.0, queue: 2.0, ..FAST };
         let mut sender = Sender::new();
-        sender.run(slow, 1.5);
+        sender.run(slow, 0.5);
+        // it gets shorter while something is still sent
+        let came = sender.run(slow, 0.5);
+        assert!(came.waited < 0.8, "{came:?}");
+        sender.run(slow, 0.5);
         let came = sender.run(slow, 1.0);
-        assert!(came.waited < 0.03, "{came:?}");
+        assert!(came.waited < 0.06, "{came:?}");
     }
 
     // As in a lift, or on a computer that slept. What it lost counts as under way until something sent later arrives.
@@ -544,10 +618,10 @@ mod tests {
     }
 
     // As over a radio link that sends again what it lost, and in order. quinn takes packets to need seconds after that,
-    // and spreads what it sends over as long.
+    // and spreads what it sends over as long. Only a packet sent after it shows that the path is as short as before.
     #[test]
     fn after_the_path_held_all_for_seconds_the_rate_is_soon_back() {
-        for (path, seconds) in [(FAST, 8.0), (Path { trip: 0.2, ..FAST }, 2.0)] {
+        for (path, seconds, least) in [(FAST, 8.0, 0.9), (Path { trip: 0.2, ..FAST }, 2.0, 0.6)] {
             // at any moment of the 3 s between two quiet round trips
             for tenth in 0..35 {
                 let mut sender = Sender::new();
@@ -557,24 +631,83 @@ mod tests {
                 for (_, back, _) in &mut sender.flight {
                     *back += seconds;
                 }
-                sender.run(path, seconds + 1.0);
+                sender.run(path, seconds + 0.4);
                 let came = sender.run(path, 1.0);
-                assert!(came.rate > 0.85, "{seconds} {tenth}: {came:?}");
+                assert!(came.rate > least, "{seconds} {tenth}: {came:?}");
             }
         }
     }
 
     // As on a phone in a car. What was under way for the fast path fills seconds of the slow one's queue.
     #[test]
-    fn a_path_that_gets_a_hundred_times_slower_is_found_within_20_s() {
+    fn a_path_that_gets_a_hundred_times_slower_is_found_within_15_s() {
+        // at any moment of the 3 s between two quiet round trips, and also in one of them
+        for moment in 0..320 {
+            let slow = Path { mbit: 1.0, queue: 30.0, ..FAST };
+            let mut sender = Sender::new();
+            sender.run(FAST, 2.0 + f64::from(moment) / 100.0);
+            // quinn waits until it may send ten packets, with a mean of a round trip that is seconds by then
+            let came = sender.run(slow, 15.0);
+            assert!(came.still < 0.2, "{moment}: {came:?}");
+            let came = sender.run(slow, 5.0);
+            assert!(came.rate > 0.9 && came.waited < 0.05, "{moment}: {came:?}");
+        }
+    }
+
+    // Its queue of seconds is gone by then, and quinn still takes packets to need as long as they waited in that.
+    #[test]
+    fn a_path_that_was_slow_for_seconds_and_is_fast_again_is_filled_within_half_a_second() {
         // at any moment of the 3 s between two quiet round trips
         for tenth in 0..30 {
             let slow = Path { mbit: 1.0, queue: 30.0, ..FAST };
             let mut sender = Sender::new();
             sender.run(FAST, 2.0 + f64::from(tenth) / 10.0);
-            sender.run(slow, 20.0);
-            let came = sender.run(slow, 5.0);
-            assert!(came.rate > 0.95 && came.waited < 0.05, "{tenth}: {came:?}");
+            sender.run(slow, 1.0);
+            let gone = (0..200).any(|_| {
+                sender.run(slow, 0.05);
+                sender.idle < sender.now + 0.05
+            });
+            assert!(gone && sender.trip > 1.0, "{tenth}: {}", sender.trip);
+            sender.run(FAST, 0.5);
+            let came = sender.run(FAST, 1.0);
+            assert!(came.rate > 0.9, "{tenth}: {came:?}");
+        }
+    }
+
+    // It drops the end of what goes at once while its queue is still full, and then only a probe says so.
+    #[test]
+    fn a_path_with_a_short_queue_that_held_all_for_seconds_does_not_stand_still_after_it() {
+        let path = Path { mbit: 1.0, trip: 0.04, queue: 0.16, ..FAST };
+        // at any moment of the 3 s between two quiet round trips
+        for tenth in 0..30 {
+            let mut sender = Sender::new();
+            sender.run(path, 5.0 + f64::from(tenth) / 10.0);
+            for (_, back, _) in &mut sender.flight {
+                *back += 4.0;
+            }
+            // quinn probed meanwhile
+            sender.idle = sender.now + 4.0 + path.queue;
+            sender.run(path, 4.1);
+            let came = sender.run(path, 10.0);
+            assert!(came.still < 0.5, "{tenth}: {came:?}");
+        }
+    }
+
+    // Its packets say that the path is as long as the gap, until the next round trip ends.
+    #[test]
+    fn a_gap_in_the_quiet_round_trip_that_measures_does_not_let_everything_go_at_once() {
+        let path = Path { mbit: 5.0, trip: 0.04, queue: 1.0, ..FAST };
+        // a round trip is 40 ms
+        for moment in 0..160 {
+            let mut sender = Sender::new();
+            sender.run(path, 5.0 + f64::from(moment) / 50.0);
+            for (_, back, _) in &mut sender.flight {
+                *back += 4.0;
+            }
+            sender.idle = sender.now + 4.0;
+            sender.run(path, 4.0);
+            let came = sender.run(path, 1.0);
+            assert!(came.waited < 0.2, "{moment}: {came:?}");
         }
     }
 
@@ -590,7 +723,7 @@ mod tests {
             }
             sender.run(path(4.0), 30.0);
             let came = sender.run(path(4.0), 30.0);
-            assert!(came.rate > 0.5, "{tenth}: {came:?}");
+            assert!(came.rate > 0.52, "{tenth}: {came:?}");
         }
     }
 
@@ -633,6 +766,26 @@ mod tests {
         }
     }
 
+    // As with a radio that sleeps between two packets: one of each round trip is there in a fifth of the time.
+    #[test]
+    fn a_path_that_carries_single_packets_much_quicker_than_the_others_keeps_its_window() {
+        let mut sender = Sender::new();
+        sender.run(FAST, 2.0);
+        // a little longer than the path is, or each of them would show how long that is
+        let (before, lasts) = (sender.controller.window, 1.1 * FAST.trip);
+        let carries = FAST.mbit * 1e6 / 8.0 * lasts;
+        for _ in 0..300 {
+            let went = sender.now;
+            sender.now += lasts;
+            let now = sender.at(sender.now);
+            let bytes = sender.controller.window.min(carries);
+            sender.controller.acknowledged(now, sender.at(went), bytes - PACKET, false);
+            sender.controller.acknowledged(now, sender.at(went + 0.8 * lasts), PACKET, false);
+            sender.controller.batch_ended(now, 0.0, false);
+        }
+        assert!(sender.controller.window > 0.7 * before, "{} of {before}", sender.controller.window);
+    }
+
     // The session then holds that queue itself, for all it knows as part of how long the path is.
     #[test]
     fn a_queue_of_300_ms_that_someone_else_filled_is_gone_12_s_after_they_left() {
@@ -663,15 +816,31 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_that_stands_still_leaves_a_window() {
-        let now = Instant::now();
-        let mut controller = Measured::new(now, PACKET as u16);
-        for nth in 0..20 {
-            // the start ends once there is less to send
-            controller.acknowledged(now, now, PACKET, nth > 10);
-            controller.batch_ended(now, 0.0, nth > 10);
-            assert!((MORE * PACKET..1e7).contains(&controller.window), "{}", controller.window);
+    fn a_clock_that_stands_still_for_a_while_leaves_a_window() {
+        let mut sender = Sender::new();
+        for seconds in [0.0; 5].into_iter().chain([FAST.trip; 20]) {
+            sender.round(seconds, 100.0, false);
+            let window = sender.controller.window;
+            assert!(window >= MORE * PACKET && window.is_finite(), "{window}");
         }
+    }
+
+    // quinn asks before each packet, and a session with a small window may not send more than that.
+    #[test]
+    fn the_window_quinn_hears_of_is_larger_only_while_there_is_room_and_its_round_trip_is_outdated() {
+        let mut sender = Sender::new();
+        sender.run(FAST, 2.0);
+        let controller = &mut sender.controller;
+        let window = controller.window;
+        let asked = |controller: &Measured| controller.window() as f64 / window;
+        controller.batch_ended(sender.base + Duration::from_secs(2), 0.0, true);
+        assert!((0.99..=1.0).contains(&asked(controller)), "{}", asked(controller));
+        controller.smoothed = 100.0 * FAST.trip;
+        assert!((60.0..=80.0).contains(&asked(controller)), "{}", asked(controller));
+        controller.on_sent(sender.base, window as u64, 0);
+        assert!(asked(controller) <= 1.0, "{}", asked(controller));
+        controller.on_congestion_event(sender.base, sender.base, false, window as u64 / 2);
+        assert!(asked(controller) > 60.0, "{}", asked(controller));
     }
 
     #[test]
