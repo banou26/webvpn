@@ -74,6 +74,8 @@ await session.pace({ bytesPerSecond: 3_000_000 })
 await session.pace({ group: 1, bytesPerSecond: 2_000_000, sockets: [download.id, tunnel.id] })
 ```
 
+Sockets under one number take turns, so beside busy downloads a small answer waits for a turn of each of them, and a busy UDP socket loses datagrams. A page that has both keeps the downloads in a group a little under the session's number, as above: what is left goes to the rest at once.
+
 What the page sends is its own to hold back. On a relay that does not set `Feature.PACE` the call rejects with `UNSUPPORTED`, and what comes is held by the relay's own policy alone.
 
 ### Many sockets on one session

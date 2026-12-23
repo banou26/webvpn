@@ -317,9 +317,10 @@ lets it.
 - Those under one number take turns. A turn should carry several small datagrams or writes of one socket, or a few busy
   downloads would hold each of them for a round of its own.
 
-What the relay gave the carrier before the request still arrives, and a socket's own stream may be ahead of the request
-that lists it. A relay may let through at once what a group or a session left unused over the last tenth of a second.
-One frame lists 1021 sockets at most. A client with more sends several, each with the number.
+What the relay gave the carrier before the request still arrives, as may what it had read from a peer by then, and a
+socket's own stream may be ahead of the request that lists it. A relay may let through at once what a group or a session
+left unused over the last tenth of a second. One frame lists 1021 sockets at most. A client with more sends several,
+each with the number.
 
 ## IP tunnels
 
