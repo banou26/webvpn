@@ -1057,15 +1057,14 @@ mod tests {
             assert_eq!(code(&harness.ask(listen).await), (1, ErrorCode::ADDRESS_IN_USE));
             let bind = ClientPacket::UdpBind { id: 2, local: local(65535) };
             assert_eq!(code(&harness.ask(bind).await), (2, ErrorCode::ADDRESS_IN_USE));
-            // under the span, and port 0, which the system takes from its local port range
-            let bind = ClientPacket::TcpListen { id: 3, local: local(60999) };
+            // under the span, asked for without a bind, since another test's socket may hold any port of the system's
+            // local range, and port 0, which the system takes from that range
+            assert!(check_bind(&harness.relay, local(60999)).is_ok());
+            let bind = ClientPacket::UdpBind { id: 3, local: local(0) };
             assert!(matches!(harness.ask(bind).await, RelayPacket::Socket { id: 3, .. }));
-            let bind = ClientPacket::UdpBind { id: 4, local: local(0) };
-            assert!(matches!(harness.ask(bind).await, RelayPacket::Socket { id: 4, .. }));
         }
-        let mut without = start(Config::default(), None, Auth::None, false).await;
-        let bind = ClientPacket::UdpBind { id: 1, local: local(61000) };
-        assert!(matches!(without.ask(bind).await, RelayPacket::Socket { id: 1, .. }), "a relay with no tunnels binds");
+        let without = start(Config::default(), None, Auth::None, false).await;
+        assert!(check_bind(&without.relay, local(61000)).is_ok(), "a relay with no tunnels binds");
     }
 
     #[tokio::test]
