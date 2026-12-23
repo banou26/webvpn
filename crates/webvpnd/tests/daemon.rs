@@ -559,7 +559,7 @@ async fn the_program_refuses_a_value_that_does_not_parse_by_its_name() {
 async fn the_program_answers_health_and_exits_0_on_sigterm() {
     // an IPv6 address or a private one alone leaves it open where the host's public IPv4 one leads
     let warned = "no public IPv4 address of the host is known";
-    for (own, warns) in [("2001:db8::7,10.0.0.7", true), ("8.8.8.8", false)] {
+    for (own, warns) in [("2606:4700:4700::1111,10.0.0.7", true), ("8.8.8.8", false)] {
         let said = started_and_stopped(own).await;
         assert!(said.contains("no credential is set: the relay is open to every client"), "{said}");
         assert_eq!(said.contains(warned), warns, "{said}");

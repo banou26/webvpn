@@ -1,5 +1,5 @@
-//! Which addresses are on the public internet: all but those in IANA's special-purpose address registries for IPv4 and
-//! IPv6, and one that answers only inside a cloud.
+//! Which addresses are on the public internet: all but the blocks below, which are most of those in IANA's
+//! special-purpose address registries for IPv4 and IPv6, multicast, and one that answers only inside a cloud.
 //! The default policy lets a session reach public ones alone, so a relay cannot be pointed at the network it runs in.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
