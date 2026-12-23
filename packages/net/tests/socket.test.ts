@@ -365,33 +365,69 @@ describe('a destroyed socket that connects again', () => {
     }
   })
 
-  it('counts its idle time from the connect on, and drops a timeout when it is destroyed or set to 0, as Node', async () => {
+  // This and the next as Node 26.13.1 (measured 2026-12-23).
+  it('starts its idle time over at a connect, once connected, and as it writes, wrote and reads', async () => {
     vi.useFakeTimers()
     try {
-      const { relay, socket, first, second } = twice()
+      const { relay, socket, first } = twice()
       let open!: (socket: typeof first.socket) => void
       relay.next = new Promise((resolve) => { open = resolve })
       const idle = vi.fn()
-      socket.setTimeout(100, idle)
-      socket.connect(443, '198.51.100.9')
-      await vi.advanceTimersByTimeAsync(80)
-      open(first.socket)
+      socket.on('timeout', idle).setTimeout(100)
+      const steps = [
+        () => socket.connect(443, '198.51.100.9'),
+        () => open(first.socket),
+        () => {
+          first.hold()
+          socket.write('x')
+        },
+        () => first.drain(),
+        () => first.send('x'),
+      ]
+      for (const step of steps) {
+        await vi.advanceTimersByTimeAsync(80)
+        step()
+      }
       await vi.advanceTimersByTimeAsync(99)
-      expect(idle).not.toHaveBeenCalled()
+      expect([first.received(), socket.bytesRead, idle.mock.calls.length]).toEqual(['x', 1, 0])
       await vi.advanceTimersByTimeAsync(1)
       expect(idle).toHaveBeenCalledOnce()
-
-      socket.setTimeout(100, idle)
       socket.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('has no idle time once destroyed or set to 0, and takes one again with its next connect', async () => {
+    vi.useFakeTimers()
+    try {
+      const { relay, socket, first, second } = twice()
+      const [idle, callback] = [vi.fn(), () => {}]
+      relay.next = first.socket
+      socket.on('timeout', idle).setTimeout(100).connect(443, '198.51.100.9')
+      await vi.advanceTimersByTimeAsync(10)
+      socket.destroy()
+      socket.setTimeout(50, callback)
+      expect([socket.timeout, socket.listenerCount('timeout')]).toEqual([100, 1])
+
       relay.next = second.socket
       socket.connect(443, '198.51.100.9')
       await vi.advanceTimersByTimeAsync(1000)
-      expect([socket.pending, idle.mock.calls.length]).toEqual([false, 1])
+      expect([socket.pending, socket.timeout, idle.mock.calls.length]).toEqual([false, 100, 0])
+      socket.setTimeout(100, callback).setTimeout(0, callback)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect([socket.timeout, socket.listenerCount('timeout'), idle.mock.calls.length]).toEqual([0, 1, 0])
 
-      const listeners = socket.listenerCount('timeout')
-      socket.setTimeout(100, idle).setTimeout(0, idle)
-      expect(socket.listenerCount('timeout')).toBe(listeners)
-      socket.destroy()
+      // a timeout set while the next connect waits for the last connection's end, which a second destroy takes back
+      for (const takenBack of [false, true]) {
+        relay.next = fakeSocket().socket
+        socket.destroy()
+        socket.connect(443, '198.51.100.9')
+        socket.setTimeout(100)
+        if (takenBack) socket.destroy()
+        await vi.advanceTimersByTimeAsync(1000)
+        expect(idle).toHaveBeenCalledOnce()
+      }
     } finally {
       vi.useRealTimers()
     }

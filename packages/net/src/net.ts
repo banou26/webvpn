@@ -94,6 +94,7 @@ class Socket extends Duplex {
 
   _open(connecting: Promise<TcpSocket>, host: string, port: number) {
     this.connecting = true
+    this._restartTimer()
     const connection: Socket['_connection'] = connecting.then((socket) => {
       if (this._connection === connection) return this._use(socket)
       // destroyed meanwhile: as Node, nothing it wrote goes out
@@ -151,6 +152,7 @@ class Socket extends Duplex {
     if (!connection) return callback(new Error('the socket is not connected'))
     connection
       .then(async (connected) => {
+        this._restartTimer()
         // the write is awaited before Node hears of it, or its count of buffered bytes never brings 'drain'
         await connected?.writer.ready
         await connected?.writer.write(chunk)
@@ -196,8 +198,6 @@ class Socket extends Duplex {
   _destroy(error: Error | null, callback: Callback): void {
     this._destroyError = error ?? undefined
     this.connecting = false
-    clearTimeout(this._timer)
-    this.timeout = undefined
     this._connection
       ?.then((connected) => connected && (this._resetRequested ? connected.socket.reset() : connected.socket.close()))
       .catch(noop)
@@ -209,6 +209,7 @@ class Socket extends Duplex {
     // it takes a connect back that still waits
     if (this._again) this.connecting = false
     this._again = undefined
+    this._restartTimer(false)
     return super.destroy(error)
   }
 
@@ -267,16 +268,17 @@ class Socket extends Duplex {
     return this.destroy()
   }
 
-  _restartTimer() {
+  /** Starts the idle time over, or stops it. As in Node, only `setTimeout` starts one again that a destroy stopped. */
+  _restartTimer(on = this._timer !== undefined) {
     clearTimeout(this._timer)
-    if (!this.timeout || this.destroyed) return
-    this._timer = setTimeout(() => this.emit('timeout'), this.timeout)
+    this._timer = on ? setTimeout(() => this.emit('timeout'), this.timeout) : undefined
   }
 
   setTimeout(timeout: number, callback?: () => void): this {
+    if (this.destroyed && !this._again) return this
     if (callback) this[timeout ? 'once' : 'removeListener']('timeout', callback)
     this.timeout = timeout
-    this._restartTimer()
+    this._restartTimer(timeout > 0)
     return this
   }
 
