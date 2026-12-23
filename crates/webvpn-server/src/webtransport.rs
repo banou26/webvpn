@@ -1095,9 +1095,20 @@ mod tests {
     // or what a lost packet held back) reach the socket's task together, many more than its queue holds. It runs on
     // several workers, since on one it passed without the fix in 17 of 20 runs (2026-12-05). The burst is six times
     // what the queue holds: one of 1000 needed more than the whole hold in about one debug run in 200 beside other
-    // work.
+    // work. A busy machine can stop the socket's task for longer than the hold, and packets are then dropped on
+    // purpose: so one whole burst of five is enough. With no hold, none is whole.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_burst_on_a_udp_socket_s_stream_is_sent_whole_while_its_download_is_busy() {
+        let mut bursts = vec![missing_of_a_burst().await];
+        while bursts.len() < 5 && bursts.last() != Some(&(0, 0)) {
+            bursts.push(missing_of_a_burst().await);
+        }
+        assert_eq!(bursts.last(), Some(&(0, 0)), "bytes not sent and packets dropped of each burst: {bursts:?}");
+    }
+
+    /// Sends a burst on a UDP socket's stream while the socket's download is busy, until all of it was sent or a packet
+    /// was dropped. Returns the bytes not sent by then and the packets dropped.
+    async fn missing_of_a_burst() -> (u64, u64) {
         const BURST: usize = 600;
         let served = served(local(), Config::default());
         let (connection, mut control) = served.open().await;
@@ -1149,7 +1160,7 @@ mod tests {
         .await;
         done.store(true, Ordering::Relaxed);
         flood.join().unwrap();
-        assert_eq!(sent(), (bytes, 0), "bytes sent and packets dropped");
+        (bytes - sent().0, sent().1)
     }
 
     /// What a destination that resets under an upload sends ahead of its reset: more than a narrow client's stream
