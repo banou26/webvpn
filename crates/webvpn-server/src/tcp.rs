@@ -1437,7 +1437,7 @@ pub(crate) mod tests {
         within(peer.read_exact(&mut arrived)).await.unwrap();
         assert_eq!(&arrived, b"all of it");
         // An answer the relay reads no more: Linux makes a close alone a reset then. macOS does so also behind a FIN.
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "android")) {
             peer.write_all(b"an answer").await.unwrap();
             sleep(Duration::from_millis(20)).await;
         }
