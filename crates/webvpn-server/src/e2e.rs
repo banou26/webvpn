@@ -228,17 +228,20 @@ impl Came {
     fn bytes(&self) -> usize {
         self.0.load(Ordering::Relaxed)
     }
+
+    async fn reaches(&self, bytes: usize) {
+        let all = async {
+            while self.bytes() < bytes {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(WAIT, all).await.unwrap_or_else(|_| panic!("{} of {bytes} bytes came in time", self.bytes()));
+    }
 }
 
 /// More comes in time than a number of the tests below lets through in twice the time.
 async fn is_free(came: &Came) {
-    let before = came.bytes();
-    let more = async {
-        while came.bytes() - before < 2 * PACED as usize * WAIT.as_secs() as usize {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    };
-    timeout(WAIT, more).await.expect("a socket held to no number");
+    came.reaches(came.bytes() + 2 * PACED as usize * WAIT.as_secs() as usize).await;
 }
 
 /// The sockets together get what `bytes_per_second` lets through, and no more once what was on its way came: there is
@@ -308,26 +311,20 @@ async fn a_group_of_sockets_and_the_whole_session_are_each_sent_what_the_client_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_new_number_reaches_what_the_relay_already_read() {
+async fn what_the_relay_read_comes_a_piece_at_a_time_and_a_new_number_reaches_the_rest() {
     let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut session = open().await;
     let (socket, came) = session.download(site.local_addr().unwrap()).await;
     let from = Instant::now();
-    session.pace(5, 1000, &[socket]).await;
+    session.pace(5, 5000, &[socket]).await;
     let (mut peer, _) = site.accept().await.unwrap();
-    // one read of the relay, and a minute at the first number
+    // one read of the relay, and twelve seconds at the first number
     peer.write_all(&[7; 60_000]).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let (bytes, most) = (came.bytes(), 1600 + from.elapsed().as_millis() as usize);
+    came.reaches(1).await;
+    let (bytes, most) = (came.bytes(), 2000 + 5 * from.elapsed().as_millis() as usize);
     assert!(bytes <= most, "{bytes} bytes came where {most} may");
     session.pace(5, 1_000_000, &[]).await;
-    timeout(WAIT, async {
-        while came.bytes() < 60_000 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the rest at the new number");
+    came.reaches(60_000).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

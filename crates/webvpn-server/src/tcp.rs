@@ -316,7 +316,7 @@ where
                     }
                     let (mut paid, mut written) = (0, 0);
                     while written < n {
-                        // a piece at a time: a new number reaches the rest, and nothing small waits behind the whole
+                        // a piece at a time, or what is small on another socket would wait behind the whole of each
                         if paid == written {
                             let piece = session.piece(socket).min(n - paid);
                             session.send_down(socket, piece, &turn).await;
