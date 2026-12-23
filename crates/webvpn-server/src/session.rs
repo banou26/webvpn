@@ -1436,21 +1436,24 @@ mod tests {
         assert!(late[142] < Duration::from_millis(100), "95% came within {:?}, half within {:?}", late[142], late[75]);
     }
 
-    /// A busy socket in a group whose own number is twice its part of the session's, beside nine in no group.
     #[tokio::test(start_paused = true)]
-    async fn a_group_s_own_number_costs_its_sockets_nothing_of_their_part_of_the_session_s() {
+    async fn a_socket_in_a_group_gets_the_group_s_whole_number_and_its_part_of_the_session_s() {
         let (transport, _client) = testing::session(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let (session, _replies) = crate::tcp::tests::handle(transport, crate::tcp::tests::local(), Config::default());
         let permit = session.policy.open_socket(SocketKind::Tcp).unwrap();
         session.places.lock().unwrap().insert(0, (SocketKind::Tcp, permit, None));
         session.set_pace(0, 10_000_000, &[]);
-        session.set_pace(1, 2_000_000, &[0]);
-        let others: Vec<_> = (1..10).map(|socket| tokio::spawn(busy(session.clone(), socket))).collect();
-        let went = busy(session, 0).await;
-        for other in others {
-            let other = other.await.unwrap();
-            assert!(went * 10 > other * 9, "{went} bytes beside {other}");
+        session.set_pace(1, 1_000_000, &[0]);
+        let went = busy(session.clone(), 0).await;
+        assert!((2_990_000..3_010_000).contains(&went), "{went} of 3,000,000 bytes");
+
+        // beside nine sockets in no group its part is half the group's number now
+        session.set_pace(1, 2_000_000, &[]);
+        for socket in 1..10 {
+            tokio::spawn(busy(session.clone(), socket));
         }
+        let went = busy(session, 0).await;
+        assert!(went > 2_700_000, "{went} of 3,000,000 bytes");
     }
 
     #[tokio::test]

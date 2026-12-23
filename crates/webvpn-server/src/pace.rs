@@ -164,10 +164,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_lower_number_makes_the_turns_shorter_that_wait_already() {
+    async fn a_lower_number_makes_the_turns_shorter_that_wait_or_are_not_used_up() {
         let pace = Arc::new(Pace::new(1));
         pace.set(50_000_000);
-        assert_eq!(pace.take(64 * 1024, &AtomicUsize::new(0)).await, MAX_TURN);
+        let begun = AtomicUsize::new(0);
+        assert_eq!(pace.take(1, &begun).await, 1);
         let waits = tokio::spawn({
             let pace = pace.clone();
             async move { pace.take(64 * 1024, &AtomicUsize::new(0)).await }
@@ -175,6 +176,7 @@ mod tests {
         tokio::task::yield_now().await;
         pace.set(100_000);
         assert_eq!(waits.await.unwrap(), MIN_TURN);
+        assert_eq!(pace.take(64 * 1024, &begun).await, MIN_TURN);
     }
 
     #[tokio::test(start_paused = true)]
@@ -215,7 +217,7 @@ mod tests {
     }
 
     /// A client may tell numbers as fast as it likes, and a session may hold thousands of sockets.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_new_number_wakes_only_the_first_in_line() {
         let pace = Pace::new(1);
         pace.set(1);
