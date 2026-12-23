@@ -110,8 +110,8 @@ impl Hairpin {
     ///
     /// The list is `/proc/net/if_inet6` on Linux, what `getifaddrs` gives on macOS, iOS and Android, and what
     /// `GetAdaptersAddresses` gives on Windows. An error means the system's list exists but could not be read or
-    /// parsed; it names no address. A Linux kernel with IPv6 off has no list, which reads as no IPv6. A failed later read keeps the
-    /// addresses read before. On another system it reads nothing, starts no thread and adds no address.
+    /// parsed; it names no address. A Linux kernel with IPv6 off has no list, which reads as no IPv6. A failed later
+    /// read keeps the addresses read before. On another system it reads nothing, starts no thread and adds no address.
     pub fn watch_kernel_ipv6(&self) -> std::io::Result<()> {
         if cfg!(target_os = "linux") {
             self.watch(KERNEL_IPV6.into())?;
