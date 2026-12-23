@@ -125,6 +125,7 @@ class Socket extends Duplex {
       if (!connected || this._connection !== connection) return
       connected.reader.read().then(({ value, done }) => {
         if (this._connection !== connection) return
+        this._restartTimer()
         if (done) {
           this.push(null)
           // as Node: 'end' is emitted once the buffer is empty, even with no reader
@@ -132,7 +133,6 @@ class Socket extends Duplex {
           return
         }
         this.bytesRead += value.byteLength
-        this._restartTimer()
         // The next read is asked for here, also after a listener that threw. The stream would ask on its next tick,
         // which is a timer in a page, 4 ms once nested and a second in a hidden tab, and never after a throw.
         try {
@@ -152,10 +152,12 @@ class Socket extends Duplex {
     if (!connection) return callback(new Error('the socket is not connected'))
     connection
       .then(async (connected) => {
+        // destroyed before it was connected, and what is there now is another connection
+        if (!connected) return
         this._restartTimer()
         // the write is awaited before Node hears of it, or its count of buffered bytes never brings 'drain'
-        await connected?.writer.ready
-        await connected?.writer.write(chunk)
+        await connected.writer.ready
+        await connected.writer.write(chunk)
       })
       // once destroyed, the stream hears no more of this write: 'close' settles its callback
       .then(() => {
