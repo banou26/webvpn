@@ -273,7 +273,9 @@ impl Default for Basic {
     fn default() -> Self {
         Self {
             max_sessions: 1024,
-            max_sockets: 65536,
+            // an app on Android may open 32768 files, and a TCP socket takes two: with a single file left, getifaddrs
+            // there leaves out addresses of the relay's own and reports no error (Android 11 to 16, 2026-12-24)
+            max_sockets: if cfg!(target_os = "android") { 8192 } else { 65536 },
             allow_private_targets: false,
             min_bind_port: 1024,
             held: BasicHeld::default(),

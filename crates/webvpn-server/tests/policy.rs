@@ -23,6 +23,16 @@ fn now<F: Future>(future: F) -> F::Output {
     }
 }
 
+// A TCP socket takes two files.
+#[cfg(target_os = "android")]
+#[test]
+fn basic_s_sockets_leave_an_app_on_android_half_of_its_files() {
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
+    let files = limits.lines().find_map(|line| line.strip_prefix("Max open files")).unwrap();
+    let files: usize = files.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(Basic::default().max_sockets * 2 <= files / 2, "{files}");
+}
+
 #[test]
 fn basic_holds_sessions_and_sockets_under_their_ceilings_and_frees_them_on_drop() {
     let relay = Basic { max_sessions: 2, max_sockets: 3, ..Basic::default() };
