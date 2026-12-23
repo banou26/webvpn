@@ -96,7 +96,7 @@ const CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
 
 /// What the relay holds of a session's downloads, at first and at the least, until its client acknowledged that and all
 /// before it on the stream.
-/// [`follow_path`](Transport::follow_path) raises it to three times what the path carries at once, up to
+/// [`follow_path`](Transport::follow_path) raises it to 2.5 times what the path carries at once, up to
 /// [`MOST_SEND_WINDOW`]. quinn takes what it holds off the client's connection window before it sends it, and Chromium
 /// gives that credit back only once half of its 15 MiB was read. So with more than that half held, there comes a time
 /// after each update when no stream has credit, the control stream included, for as long as the link takes to send the
@@ -200,17 +200,18 @@ struct Look {
 
 impl Look {
     /// The look after this one, at a path that has carried `carried` bytes and has the round trip `rtt`. Its window is
-    /// three times what the path carried at once since this one, room for a lost packet to be sent again, past which
-    /// quinn gives none back: with twice, downloads over 300 Mbit/s and 100 ms that lost 1 packet in 200 were 8 to 15%
-    /// slower (Chrome 158, measured 2026-12-22). The window falls by at most half of what was carried, since quinn
-    /// takes nothing more of a download while it holds more than the window.
+    /// 2.5 times what the path carried at once since this one, room for a lost packet to be sent again, past which
+    /// quinn gives none back. Over 300 Mbit/s and 100 ms, 4 downloads that lost 1 packet in 200 were a fifth slower
+    /// with twice, and with three times no faster, while a small exchange beside them took 142 to 169 ms and not 126 to
+    /// 130 (Chrome 158, measured 2026-12-23). The window falls by at most half of what was carried, since quinn takes
+    /// nothing more of a download while it holds more than the window.
     fn next(&self, at: Instant, carried: u64, rtt: Duration) -> Self {
         // less than before when losses are found later than the look that counted their bytes
         let (since, rtt) = (carried.saturating_sub(self.carried), rtt.min(self.rtt));
         let elapsed = (at - self.at).as_secs_f64();
         let wanted = match elapsed < 1.0 {
             // a look right behind another would take a burst for the path's rate
-            true => (3.0 * since as f64 / elapsed.max(0.1) * rtt.as_secs_f64()) as u64,
+            true => (2.5 * since as f64 / elapsed.max(0.1) * rtt.as_secs_f64()) as u64,
             // after a rest, the time since the last look says nothing of that rate
             false => self.send_window,
         };
@@ -433,8 +434,8 @@ impl Transport for WtTransport {
         with_room(self.connection.quic_connection(), &self.look, ahead, write)
     }
 
-    /// Sets the QUIC connection's send window to three times what the path carried at once since the last call, from 4
-    /// to 12 MiB.
+    /// Sets the QUIC connection's send window to 2.5 times what the path carried at once since the last call, from 4 to
+    /// 12 MiB.
     fn follow_path(&self) {
         let quic = self.connection.quic_connection();
         let (stats, mut look) = (quic.stats(), self.look.lock().unwrap());
@@ -1290,7 +1291,7 @@ mod tests {
         let after = |send_window, carried, ms, rtt| look(send_window, carried, ms, rtt).send_window;
         let (at_20, at_200, at_500) = (750_000, 7_500_000, 18_750_000);
         assert_eq!(after(SEND_WINDOW, at_20, 300, 100), SEND_WINDOW);
-        assert_eq!(after(SEND_WINDOW, at_200, 300, 100), 7_500_000, "200 Mbit/s carry 2.5 MB at once");
+        assert_eq!(after(SEND_WINDOW, at_200, 300, 100), 6_250_000, "200 Mbit/s carry 2.5 MB at once");
         assert_eq!(after(SEND_WINDOW, at_500, 300, 200), MOST_SEND_WINDOW);
         assert_eq!(after(MOST_SEND_WINDOW, at_20, 300, 100), MOST_SEND_WINDOW - 375_000);
         assert_eq!(after(SEND_WINDOW + 1000, at_20, 300, 100), SEND_WINDOW);
