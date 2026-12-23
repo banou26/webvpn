@@ -13,6 +13,8 @@ export const Feature = {
   AUTH_REQUIRED: 1 << 3,
   /** `ipOpen` and `ipClose`. */
   IP: 1 << 4,
+  /** `pace`. */
+  PACE: 1 << 5,
 } as const
 
 /** Why a request failed, as an `error` reply carries it. A code not named here is treated as `OTHER`. */

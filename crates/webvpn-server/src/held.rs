@@ -814,7 +814,7 @@ mod tests {
         let (session, _replies) = handle(transport, local(), config);
         session.upload_budget.add_permits(UDP_UPLOAD_QUEUED_BYTES_BUDGET);
         let taken = Arc::new(AtomicUsize::new(0));
-        session.places.lock().unwrap().insert(1, (SocketKind::Tcp, Slot::take(&taken, 1).unwrap()));
+        session.places.lock().unwrap().insert(1, (SocketKind::Tcp, Slot::take(&taken, 1).unwrap(), None));
         session
     }
 
@@ -1085,7 +1085,7 @@ mod tests {
         assert_eq!(looks(), 0);
 
         let taken = Arc::new(AtomicUsize::new(0));
-        session.places.lock().unwrap().insert(1, (SocketKind::Tcp, Slot::take(&taken, 1).unwrap()));
+        session.places.lock().unwrap().insert(1, (SocketKind::Tcp, Slot::take(&taken, 1).unwrap(), None));
         session.uploads.wake();
         tokio::time::sleep(10 * PERIOD + PERIOD / 2).await;
         assert_eq!(looks(), 10);

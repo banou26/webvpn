@@ -53,6 +53,7 @@ const clientPackets: Record<string, ClientPacket> = {
   'hello': hello(0, 'example'),
   'auth': { type: 'auth', id: 6, credential: Uint8Array.of(0xde, 0xad, 0xbe, 0xef) },
   'auth-clear': { type: 'authClear', id: 6 },
+  'pace': { type: 'pace', id: 17, group: 2, bytesPerSecond: 1_000_000, sockets: [5, 9] },
   'tcp-connect': { type: 'tcpConnect', id: 1, remote: SITE },
   'tcp-connect-name': { type: 'tcpConnectName', id: 9, port: 443, query: Uint8Array.of(1, 2) },
   'tcp-close': { type: 'tcpClose', id: 11, socket: 5 },
@@ -118,7 +119,7 @@ const relayPackets: Record<string, RelayPacket> = {
 
 it('client frames match the vectors both ways', () => {
   const group = vectors('client')
-  expect(group).toHaveLength(18)
+  expect(group).toHaveLength(19)
   for (const { name, bytes } of group) {
     const packet = clientPackets[name]
     expect(packet, name).toBeDefined()

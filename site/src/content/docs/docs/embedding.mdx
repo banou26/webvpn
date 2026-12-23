@@ -193,7 +193,7 @@ A refusal is `Refusal::new(code, message)`. The code is a `webvpn_proto::ErrorCo
 
 ### Pacing and counting
 
-Both go in `relayed`. A policy that meters adds `bytes` to its count and resolves at once. A policy that paces waits in the returned future until the bytes may move, for example on a budget for each session or each credential. `Direction::Up` is from the client toward its peer, and `Direction::Down` from the peer toward the client. A policy that paces with a wait on each datagram or tunnel packet gets one write for each one, as before. One that only counts lets the relay write the datagrams or packets that wait together in one write.
+Both go in `relayed`. A policy that meters adds `bytes` to its count and resolves at once. A policy that paces waits in the returned future until the bytes may move, for example on a budget for each session or each credential. `Direction::Up` is from the client toward its peer, and `Direction::Down` from the peer toward the client. A policy that paces with a wait on each datagram or tunnel packet gets one write for each one, as before. One that only counts lets the relay write the datagrams or packets that wait together in one write. A client may hold its own downloads to a speed, with the [`Pace`](/docs/protocol/#pace) request: they wait for that first, so `relayed` hears of them once they may go.
 
 ### Unasked datagrams
 

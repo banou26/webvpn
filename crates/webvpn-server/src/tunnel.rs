@@ -1,6 +1,7 @@
 //! An IP tunnel: the end a forwarder gave a client, and the pumps between it and the tunnel's stream.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -305,9 +306,10 @@ async fn run<T: Transport, S: Session>(
         }
     });
 
+    let turn = AtomicUsize::new(0);
     let mut writer = Box::pin(write_downloads(
         (&mut send, &*session.transport),
-        &*session.policy,
+        |bytes| session.send_down(socket, bytes, &turn),
         metrics,
         (&budget, mtu),
         &queued_packets,
@@ -430,10 +432,11 @@ fn queue_needs_flush(queued_packets: usize, available_permits: usize, mtu: usize
     queued_packets >= BATCH_PACKETS || available_permits <= QUEUE_BYTES / 2 || available_permits < mtu
 }
 
-/// Writes a tunnel's queued packets to its stream. `budget` is the queue's room, with the tunnel's mtu.
-async fn write_downloads<W: SendHalf, T: Transport, S: Session>(
+/// Writes a tunnel's queued packets to its stream, each once `may_send` let its bytes go. `budget` is the queue's room,
+/// with the tunnel's mtu.
+async fn write_downloads<W: SendHalf, T: Transport, F: Future<Output = ()>>(
     (to_client, transport): (&mut W, &T),
-    policy: &S,
+    may_send: impl Fn(usize) -> F,
     metrics: &Metrics,
     (budget, mtu): (&Arc<Semaphore>, usize),
     queued_packets: &AtomicUsize,
@@ -476,7 +479,7 @@ async fn write_downloads<W: SendHalf, T: Transport, S: Session>(
             // policy that paces waits here, any earlier frames flush first and this packet keeps its place in the
             // queue, so the queue fills and drops the newest, and the forwarder's channel stays empty.
             metrics.add(Counter::BytesDown, packet.len() as u64);
-            let paced = policy.relayed(Direction::Down, packet.len());
+            let paced = may_send(packet.len());
             if !pace(paced, batch.write(to_client, transport, false, metrics)).await {
                 return;
             }
@@ -927,7 +930,7 @@ mod tests {
         let (transport, mut client) = testing::session(IpAddr::from([192, 0, 2, 1]));
         let (session, mut replies) = crate::tcp::tests::handle(transport, Metered::default(), config);
         let permit = session.policy.open_socket(SocketKind::IpTunnel).unwrap();
-        session.places.lock().unwrap().insert(7, (SocketKind::IpTunnel, permit));
+        session.places.lock().unwrap().insert(7, (SocketKind::IpTunnel, permit, None));
         while session.replies.try_send(RelayPacket::Draining).is_ok() {}
         let (requests, queue) = mpsc::channel(10);
         requests.try_send(ClientPacket::IpOpen { id: 1 }).unwrap();
@@ -1426,6 +1429,32 @@ mod tests {
         let site_v6 = "2001:db8::9".parse().unwrap();
         assert_eq!(asked, [(Proto::Udp, REFUSED.into()), (Proto::Other(ICMP), SITE.into()), (Proto::Udp, site_v6)]);
         assert_eq!(harness.policy.metered()[0], passed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_s_packets_wait_for_the_group_the_client_put_it_in() {
+        let mut harness = tunnelling(1).await;
+        let mut tunnel = harness.open(1, 0).await;
+        tunnel.send(&udp_to(SITE)).await;
+        harness.forwarder.sent(1).await;
+        let pace = ClientPacket::Pace { id: 2, group: 1, bytes_per_second: 10_000, sockets: vec![tunnel.socket] };
+        assert_eq!(harness.ask(pace).await, RelayPacket::Ok { id: 2 });
+        let started = Instant::now();
+        let before = harness.policy.metered()[1];
+        for index in 0..10 {
+            assert!(harness.forwarder.deliver(0, toward_client(0, index, 500)));
+        }
+        // three packets are one turn, and the policy hears of the fourth once that may go
+        for _ in 0..3 {
+            tunnel.next().await;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(harness.policy.metered()[1] - before, 1500);
+        for _ in 3..10 {
+            tunnel.next().await;
+        }
+        let took = started.elapsed().as_millis();
+        assert!((400..=520).contains(&took), "5,000 bytes at 10,000 a second took {took} ms");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2112,7 +2141,8 @@ mod tests {
 
         let (carrier, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
         let room = (&budget, MTU.into());
-        write_downloads((&mut send, &carrier), &policy, &metrics, room, &queued_packets, &flush, rx).await;
+        let metered = |bytes| policy.relayed(Direction::Down, bytes);
+        write_downloads((&mut send, &carrier), metered, &metrics, room, &queued_packets, &flush, rx).await;
         drop(send);
         for want in &expected {
             assert_eq!(read_frame(&mut recv).await.as_ref(), Some(want));
@@ -2279,7 +2309,8 @@ mod tests {
                 let (policy, metrics, room) = (Metered::default(), Metrics::default(), (&budget, MTU.into()));
                 let (carrier, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
                 let to_client = (&mut stream, &carrier);
-                write_downloads(to_client, &policy, &metrics, room, &queued_packets, &flush, queued).await;
+                let metered = |bytes| policy.relayed(Direction::Down, bytes);
+                write_downloads(to_client, metered, &metrics, room, &queued_packets, &flush, queued).await;
             });
             writer
         }
@@ -2520,7 +2551,8 @@ mod tests {
         let fl = flush.clone();
         let writer = tokio::spawn(async move {
             let (carrier, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
-            write_downloads((&mut send, &carrier), &policy, &metrics, (&b, MTU.into()), &qp, &fl, rx).await;
+            let metered = |bytes| policy.relayed(Direction::Down, bytes);
+            write_downloads((&mut send, &carrier), metered, &metrics, (&b, MTU.into()), &qp, &fl, rx).await;
         });
 
         let push = |seq: u16, len: usize| {

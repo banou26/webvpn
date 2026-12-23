@@ -5,7 +5,8 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use webvpn_proto::{close, ClientPacket, DecodeError, ErrorCode, Hello, RelayPack
 use crate::dns::{self, MAX_LOOKUPS_PER_SESSION};
 use crate::held::{self, Uploads, Watched};
 use crate::metrics::{Counter, Metrics};
+use crate::pace::Pace;
 use crate::policy::{Auth, Direction, Refusal, Session, SocketKind};
 use crate::relay::{Shared, STOPPING};
 use crate::transport::{Ended, SendHalf, Transport, SOCKET_STREAM_SETUP_TIMEOUT};
@@ -68,11 +70,14 @@ pub(crate) struct SessionHandle<T: Transport, S: Session> {
     pub places: Places<S::Permit>,
     /// What the session's estimate of the client upload it holds reads.
     pub uploads: Uploads,
+    /// What the client asked to be sent at most, over everything the session holds. Empty until it first asks for a
+    /// pace, a group's too, so that a session that never does pays nothing for it.
+    pub pace: OnceLock<Pace>,
 }
 
 /// The places a session's sockets hold toward its ceilings, by socket id: each socket's kind, which the ceiling on
-/// tunnels counts, and the permit the policy gave it.
-pub(crate) type Places<P> = Arc<Mutex<HashMap<u32, (SocketKind, P)>>>;
+/// tunnels counts, the permit the policy gave it, and the pace of the group the client put it in.
+pub(crate) type Places<P> = Arc<Mutex<HashMap<u32, (SocketKind, P, Option<Arc<Pace>>)>>>;
 
 /// Gives back the place `socket` holds, and its permit with it, when it still holds one, and says whether it did.
 fn give_back<P>(places: &Places<P>, socket: u32) -> bool {
@@ -212,6 +217,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
             lookup_slots,
             places: sockets.places.clone(),
             uploads,
+            pace: OnceLock::new(),
         }),
         sockets,
         auth,
@@ -458,6 +464,54 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
         let _ = self.replies.send(packet).await;
     }
 
+    /// Sets what the client is sent at most: over everything the session holds for `group` 0, and for any other over
+    /// the group's sockets, which `sockets` join. A group is no more than the pace its sockets hold in common, so it
+    /// goes with the last of them.
+    fn set_pace(&self, group: u32, bytes_per_second: u32, sockets: &[u32]) {
+        let whole = self.pace.get_or_init(|| Pace::new(0));
+        if group == 0 {
+            return whole.set(bytes_per_second);
+        }
+        let mut places = self.places.lock().unwrap();
+        let held = places.values().find_map(|(_, _, pace)| pace.as_ref().filter(|pace| pace.group == group).cloned());
+        let pace = held.unwrap_or_else(|| Arc::new(Pace::new(group)));
+        pace.set(bytes_per_second);
+        for socket in sockets {
+            if let Some((_, _, joined)) = places.get_mut(socket) {
+                *joined = Some(pace.clone());
+            }
+        }
+    }
+
+    /// The pace of `socket`'s group, that of the session, and the most of the socket that goes to the client at once.
+    fn held(&self, socket: u32) -> Option<(Option<Arc<Pace>>, &Pace, usize)> {
+        let whole = self.pace.get()?;
+        let group = self.places.lock().unwrap().get(&socket).and_then(|(_, _, group)| group.clone());
+        let piece = group.as_ref().map_or(usize::MAX, |group| group.piece()).min(whole.piece());
+        Some((group, whole, piece))
+    }
+
+    pub(crate) fn piece(&self, socket: u32) -> usize {
+        self.held(socket).map_or(usize::MAX, |(.., piece)| piece)
+    }
+
+    /// Waits until `bytes` of `socket` may go to the client: for what the client asked for, over the socket's group and
+    /// over the session, then for the policy, which so hears of nothing that still waits here. `turn` is the socket's
+    /// own, 0 at first: what is left of the last turn it waited for. A turn is good for a piece, or each small datagram
+    /// would wait for one of its own.
+    pub(crate) async fn send_down(&self, socket: u32, bytes: usize, turn: &AtomicUsize) {
+        if let Some((group, whole, piece)) = self.held(socket) {
+            let left = turn.load(Ordering::Relaxed).min(piece);
+            let waits = bytes > left;
+            if let Some(group) = group {
+                group.take(bytes, waits).await;
+            }
+            whole.take(bytes, waits).await;
+            turn.store(if waits { piece } else { left }.saturating_sub(bytes), Ordering::Relaxed);
+        }
+        self.policy.relayed(Direction::Down, bytes).await;
+    }
+
     /// Queues the frames `owed` holds, in order, each of which leaves it only once it is queued: a wait cut short, as
     /// when the relay resets a socket whose task waits here, loses nothing.
     pub(crate) async fn tell(&self, owed: &mut VecDeque<RelayPacket>) {
@@ -551,6 +605,10 @@ impl<T: Transport, S: Session> State<T, S> {
         let reply = match packet {
             ClientPacket::Hello(_) => return Err(Closing(close::PROTOCOL_ERROR, "the client sent a second hello")),
             ClientPacket::Auth { id, credential } => Some(self.authenticate(id, &credential)),
+            ClientPacket::Pace { id, group, bytes_per_second, sockets } => {
+                self.handle.set_pace(group, bytes_per_second, &sockets);
+                Some(RelayPacket::Ok { id })
+            }
             ClientPacket::AuthClear { id } => {
                 let policy = &self.handle.policy;
                 policy.clear_auth();
@@ -781,7 +839,7 @@ impl<P> Registry<P> {
         let (held, tunnels) = {
             let places = self.places.lock().unwrap();
             let tunnels = if kind == SocketKind::IpTunnel {
-                places.values().filter(|(placed, _)| *placed == SocketKind::IpTunnel).count()
+                places.values().filter(|(placed, ..)| *placed == SocketKind::IpTunnel).count()
             } else {
                 0
             };
@@ -806,7 +864,7 @@ impl<P> Registry<P> {
             }
         };
         // before the task starts, which may give the place back
-        self.places.lock().unwrap().insert(socket, (kind, permit));
+        self.places.lock().unwrap().insert(socket, (kind, permit, None));
         let abort = self.tasks.spawn(run(socket));
         self.task_sockets.insert(abort.id(), socket);
         self.sockets.insert(socket, Entry { kind, requests, datagrams, end, abort });
@@ -998,7 +1056,7 @@ async fn accept_upload_streams<T: Transport, S: Session>(
                 handle.relay.metrics.count(Counter::ClientStreamsStopped);
             }
             Some(Ok(Some((socket, stream)))) = naming.join_next(), if !naming.is_empty() => {
-                let udp = matches!(handle.places.lock().unwrap().get(&socket), Some((SocketKind::Udp, _)));
+                let udp = matches!(handle.places.lock().unwrap().get(&socket), Some((SocketKind::Udp, ..)));
                 if !udp || read_for.values().any(|&read| read == socket) {
                     handle.relay.metrics.count(Counter::ClientStreamsStopped);
                     continue;
@@ -1352,12 +1410,39 @@ mod tests {
         ]
     }
 
+    /// Fifty datagrams of 160 bytes a second, as a call or a game has, beside 20 downloads under one number.
+    #[tokio::test(start_paused = true)]
+    async fn small_datagrams_come_in_time_beside_busy_downloads() {
+        let (transport, _client) = testing::session(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (session, _replies) = crate::tcp::tests::handle(transport, crate::tcp::tests::local(), Config::default());
+        session.set_pace(0, 2_000_000, &[]);
+        for socket in 0..20 {
+            let session = session.clone();
+            tokio::spawn(async move {
+                let turn = AtomicUsize::new(0);
+                loop {
+                    session.send_down(socket, session.piece(socket), &turn).await;
+                }
+            });
+        }
+        let (begun, turn) = (Instant::now(), AtomicUsize::new(0));
+        let mut late = Vec::new();
+        for sent in (0..3000).step_by(20).map(Duration::from_millis) {
+            tokio::time::sleep_until(begun + sent).await;
+            session.send_down(20, 160, &turn).await;
+            late.push(begun.elapsed() - sent);
+        }
+        late.sort();
+        // with a turn for each datagram they come later and later
+        assert!(late[142] < Duration::from_millis(100), "95% came within {:?}, half within {:?}", late[142], late[75]);
+    }
+
     #[tokio::test]
     async fn the_relay_s_hello_offers_what_its_config_and_auth_mode_allow() {
         let offers = [
-            (true, Auth::None, features::LISTEN),
-            (true, Auth::Optional, features::LISTEN | features::AUTH),
-            (false, Auth::Required, features::AUTH | features::AUTH_REQUIRED),
+            (true, Auth::None, features::PACE | features::LISTEN),
+            (true, Auth::Optional, features::PACE | features::LISTEN | features::AUTH),
+            (false, Auth::Required, features::PACE | features::AUTH | features::AUTH_REQUIRED),
         ];
         for (listen, auth, offered) in offers {
             let config = Config { agent: "relay under test".into(), listen, ..Config::default() };
@@ -1459,7 +1544,7 @@ mod tests {
             // the carrier on which a UDP socket needs its stream
             Arc::get_mut(&mut session).expect("held once").udp_carrier = UdpCarrier::UniStreamRequired;
             let permit = policy.open_socket(SocketKind::Tcp).unwrap();
-            session.places.lock().unwrap().insert(7, (SocketKind::Tcp, permit));
+            session.places.lock().unwrap().insert(7, (SocketKind::Tcp, permit, None));
             while session.replies.try_send(RelayPacket::Draining).is_ok() {}
 
             let (requests, queue) = mpsc::channel(1);
@@ -2276,9 +2361,10 @@ mod tests {
             lookup_slots: None,
             places: Places::default(),
             uploads: Uploads::default(),
+            pace: OnceLock::new(),
         });
         let taken = Arc::new(AtomicUsize::new(0));
-        handle.places.lock().unwrap().insert(SOCKET, (SocketKind::Udp, Slot::take(&taken, 1).unwrap()));
+        handle.places.lock().unwrap().insert(SOCKET, (SocketKind::Udp, Slot::take(&taken, 1).unwrap(), None));
         let (queue, mut queued) = mpsc::channel(8);
         let _accepting = AbortOnDropHandle::new(tokio::spawn(accept_upload_streams(handle, queue)));
 

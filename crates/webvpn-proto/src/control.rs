@@ -30,6 +30,8 @@ pub mod features {
     pub const AUTH_REQUIRED: u32 = 1 << 3;
     /// `IpOpen` and `IpClose`.
     pub const IP: u32 = 1 << 4;
+    /// `Pace`.
+    pub const PACE: u32 = 1 << 5;
 }
 
 /// The first frame each side writes: the relay first, then the client.
@@ -81,6 +83,7 @@ mod client {
     pub const HELLO: u8 = 0x00;
     pub const AUTH: u8 = 0x01;
     pub const AUTH_CLEAR: u8 = 0x02;
+    pub const PACE: u8 = 0x03;
     pub const TCP_CONNECT: u8 = 0x10;
     pub const TCP_CONNECT_NAME: u8 = 0x11;
     pub const TCP_CLOSE: u8 = 0x12;
@@ -120,6 +123,9 @@ pub enum ClientPacket {
     Auth { id: u32, credential: Vec<u8> },
     /// Returns the session to no identity. Answered `Ok`.
     AuthClear { id: u32 },
+    /// The most the relay sends the client a second from now on, 0 for no limit: over everything the session holds for
+    /// `group` 0, which takes no `sockets`, and over the sockets of any other group, which `sockets` join. Answered `Ok`.
+    Pace { id: u32, group: u32, bytes_per_second: u32, sockets: Vec<u32> },
     /// Answered `Socket`.
     TcpConnect { id: u32, remote: SocketAddr },
     /// Connects to the first A record the relay's resolver answers for `query`, a whole DNS message. Answered `Socket`.
@@ -165,6 +171,12 @@ impl ClientPacket {
             Self::AuthClear { id } => {
                 put_u32(out, *id);
                 client::AUTH_CLEAR
+            }
+            Self::Pace { id, group, bytes_per_second, sockets } => {
+                for value in [id, group, bytes_per_second].into_iter().chain(sockets) {
+                    put_u32(out, *value);
+                }
+                client::PACE
             }
             Self::TcpConnect { id, remote } => {
                 put_u32(out, *id);
@@ -238,6 +250,11 @@ impl ClientPacket {
             client::HELLO => Self::Hello(Hello::read(&mut r)?),
             client::AUTH => Self::Auth { id: r.u32()?, credential: r.rest().to_vec() },
             client::AUTH_CLEAR => Self::AuthClear { id: r.u32()? },
+            client::PACE => {
+                let (id, group, bytes_per_second) = (r.u32()?, r.u32()?, r.u32()?);
+                let sockets = std::iter::from_fn(|| r.u32().ok()).collect();
+                Self::Pace { id, group, bytes_per_second, sockets }
+            }
             client::TCP_CONNECT => Self::TcpConnect { id: r.u32()?, remote: r.address()? },
             client::TCP_CONNECT_NAME => {
                 Self::TcpConnectName { id: r.u32()?, port: r.u16()?, query: r.rest().to_vec() }

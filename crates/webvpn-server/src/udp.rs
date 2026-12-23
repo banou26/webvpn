@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, bail, Result};
@@ -105,7 +106,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
     let mut download = Box::pin(async {
         let mut buffer = vec![0; MAX_UDP_PAYLOAD_BYTES];
         let mut batch = Batch::default();
-        let mut busy = Busy::new(Instant::now());
+        let (mut busy, turn) = (Busy::new(Instant::now()), AtomicUsize::new(0));
         loop {
             // Release a retained batch buffer before parking idle: busy sockets that went quiet and sockets that
             // stopped on BATCH_DATAGRAMS probe once without waiting and free it on WouldBlock.
@@ -147,7 +148,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                         return;
                     }
                     metrics.add(Counter::BytesDown, size as u64);
-                    let paced = session.policy.relayed(Direction::Down, size);
+                    let paced = session.send_down(socket, size, &turn);
                     if !pace(paced, batch.write(stream.as_mut(), transport, false, metrics, socket)).await {
                         metrics.count(Counter::UdpDeliverFailed);
                         return;
@@ -854,6 +855,7 @@ mod tests {
                 lookup_slots: None,
                 places: Arc::default(),
                 uploads: Default::default(),
+                pace: Default::default(),
             });
             let (requests, request_queue) = mpsc::channel(16);
             let (datagrams, datagram_queue) = mpsc::channel(16);

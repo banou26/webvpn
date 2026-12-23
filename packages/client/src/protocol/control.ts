@@ -43,6 +43,11 @@ export type ClientPacket =
   | { type: 'auth', id: number, credential: Uint8Array }
   /** Returns the session to no identity. Answered `ok`. */
   | { type: 'authClear', id: number }
+  /**
+   * The most the relay sends the client a second from now on, 0 for no limit: over everything the session holds for
+   * `group` 0, which takes no `sockets`, and over the sockets of any other group, which `sockets` join. Answered `ok`.
+   */
+  | { type: 'pace', id: number, group: number, bytesPerSecond: number, sockets: readonly number[] }
   /** Answered `socket`. */
   | { type: 'tcpConnect', id: number, remote: Address }
   /** Connects to the first A record the relay's resolver answers for `query`, a whole DNS message. Answered `socket`. */
@@ -120,6 +125,7 @@ const CLIENT = {
   hello: 0x00,
   auth: 0x01,
   authClear: 0x02,
+  pace: 0x03,
   tcpConnect: 0x10,
   tcpConnectName: 0x11,
   tcpClose: 0x12,
@@ -205,6 +211,10 @@ export const encodeClientPacket = (packet: ClientPacket) => {
     case 'ipOpen':
       w.u32(packet.id)
       break
+    case 'pace':
+      w.u32(packet.id).u32(packet.group).u32(packet.bytesPerSecond)
+      for (const socket of packet.sockets) w.u32(socket)
+      break
     case 'tcpConnect':
       w.u32(packet.id).address(packet.remote)
       break
@@ -247,6 +257,13 @@ const readClientPacket = (kind: number, r: Reader): ClientPacket => {
     case CLIENT.hello: return readHello(r)
     case CLIENT.auth: return { type: 'auth', id: r.u32(), credential: r.rest().slice() }
     case CLIENT.authClear: return { type: 'authClear', id: r.u32() }
+    case CLIENT.pace: return {
+      type: 'pace',
+      id: r.u32(),
+      group: r.u32(),
+      bytesPerSecond: r.u32(),
+      sockets: Array.from({ length: r.left() >> 2 }, () => r.u32()),
+    }
     case CLIENT.tcpConnect: return { type: 'tcpConnect', id: r.u32(), remote: r.address() }
     case CLIENT.tcpConnectName:
       return { type: 'tcpConnectName', id: r.u32(), port: r.u16(), query: r.rest().slice() }

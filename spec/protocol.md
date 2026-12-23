@@ -105,6 +105,7 @@ Feature bits a relay sets:
 | 2 | `AUTH` | `Auth`, `AuthClear` |
 | 3 | `AUTH_REQUIRED` | no socket, tunnel or `DnsQuery` request until an `Auth` succeeded; it answers `AUTH_REQUIRED` before that |
 | 4 | `IP` | `IpOpen`, `IpClose` |
+| 5 | `PACE` | `Pace` |
 
 A client sends a request only when the relay set its bit. Unknown bits are ignored.
 
@@ -114,6 +115,7 @@ A client sends a request only when the relay set its bit. Unknown bits are ignor
 | --- | --- | --- | --- |
 | `0x01` | `Auth` | `credential`, the rest | `Ok` |
 | `0x02` | `AuthClear` | nothing | `Ok` |
+| `0x03` | `Pace` | `group u32`, `bytes_per_second u32`, `sockets`, the rest: the `u32` id of each | `Ok` |
 | `0x10` | `TcpConnect` | `remote Address` | `Socket` |
 | `0x11` | `TcpConnectName` | `port u16`, `query`, the rest: a whole DNS message asking for A records | `Socket` |
 | `0x12` | `TcpClose` | `socket u32` | `Ok` |
@@ -291,6 +293,32 @@ A stream that carries datagrams starts with the socket id and then repeats `[u32
 
 A reliable stream under UDP is deliberate: a browser paces and drops WebTransport datagrams, which a protocol on top
 reads as loss on the path.
+
+## Pace
+
+`Pace` says how much the relay may send the client from then on, in bytes a second. 0 is no limit, which is what a
+session and a group start with. A relay that sets the bit answers `Ok` and goes by the number from then on, also for
+what waits under an earlier one. Without the bit there is nothing to ask for: the relay sends as fast as its own policy
+lets it.
+
+- `group` 0 is the whole session: what the relay sends over its TCP sockets, UDP sockets and [IP tunnels](#ip-tunnels),
+  those that open later included. It takes no `sockets`, and a relay ignores the ones it is given.
+- Any other `group` is a number the client picks. The sockets and tunnels that `sockets` lists join it, also while they
+  carry bytes, and leave the group they were in. A request that lists none changes the number of those in the group.
+- What a session holds in a group is sent within both numbers, the group's and the session's.
+- A group is the number its sockets share and nothing more. It ends with the last of them, and a request for a group
+  that has no socket, and lists none the session holds, changes nothing. So a session has at most as many groups as it
+  has sockets, and there is no other limit on them.
+- A relay passes over a socket the session does not hold, since a socket may close while the request is on its way. A
+  listener is held to nothing by itself, and a socket it accepts is in no group until the client lists it.
+- A TCP socket's bytes count, a datagram's payload and a whole IP packet, without what the carrier adds. Replies,
+  notices and `DnsAnswer` are not held. What the client sends is for the client to hold back.
+- Those under one number take turns. A turn should carry several small datagrams or writes of one socket, or a few busy
+  downloads would hold each of them for a round of its own.
+
+What the relay gave the carrier before the request still arrives, and a socket's own stream may be ahead of the request
+that lists it. A relay may let through at once what a group or a session left unused over the last tenth of a second.
+One frame lists 1021 sockets at most. A client with more sends several, each with the number.
 
 ## IP tunnels
 

@@ -1106,3 +1106,47 @@ describe('two sessions', () => {
     await again
   })
 })
+
+describe('a pace', () => {
+  it('is refused with UNSUPPORTED, and not asked for, when the relay does not offer it', async () => {
+    const { relay, session } = await opened(Feature.LISTEN)
+    const asked = relay.packets.length
+    expect(await outcome(session.pace(0, 1_000_000))).toMatchObject({ code: ErrorCode.UNSUPPORTED })
+    expect(relay.packets).toHaveLength(asked)
+  })
+
+  it('says the group, the number and the sockets, and resolves once the relay answered', async () => {
+    const { relay, session } = await opened(Feature.PACE)
+    const pacing = session.pace(3, 1_000_000, [5, 9])
+    expect(await isPending(pacing)).toBe(true)
+    expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ type: 'pace', group: 3, bytesPerSecond: 1_000_000, sockets: [5, 9] })
+    await pacing
+    const lifting = session.pace(0, 0)
+    expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ group: 0, bytesPerSecond: 0, sockets: [] })
+    await lifting
+  })
+
+  it('refuses a group and a speed that the wire would carry as another number', async () => {
+    const { relay, session } = await opened(Feature.PACE)
+    const asked = relay.packets.length
+    for (const [group, speed] of [[0, 0.4], [0, NaN], [0, -1], [0, 2 ** 32], [2 ** 32, 1], [1.5, 1]] as const) {
+      expect(await outcome(session.pace(group, speed))).toBeInstanceOf(RangeError)
+    }
+    expect(relay.packets).toHaveLength(asked)
+  })
+
+  it('goes in as many frames as its sockets need, all sent before the first answer', async () => {
+    const { relay, session } = await opened(Feature.PACE)
+    const sockets = Array.from({ length: 2000 }, (_, at) => at)
+    const pacing = session.pace(3, 1_000_000, sockets)
+    const later = session.pace(3, 2_000_000)
+    const packets = [await relay.next(), await relay.next(), await relay.next()] as Extract<ClientPacket, { type: 'pace' }>[]
+    expect(packets.map((packet) => packet.sockets.length)).toEqual([1021, 979, 0])
+    expect(packets.flatMap((packet) => packet.sockets)).toEqual(sockets)
+    expect(packets.map((packet) => packet.bytesPerSecond)).toEqual([1_000_000, 1_000_000, 2_000_000])
+    relay.send({ type: 'ok', id: packets[0]!.id })
+    expect(await isPending(pacing)).toBe(true)
+    for (const { id } of packets.slice(1)) relay.send({ type: 'ok', id })
+    await Promise.all([pacing, later])
+  })
+})

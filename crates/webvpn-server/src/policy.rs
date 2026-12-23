@@ -202,7 +202,8 @@ pub trait Session: Send + Sync + 'static {
     /// tunnel with its whole length, and for a DNS answer as `Down`. On a UDP socket or an IP tunnel download it is
     /// called per packet before that packet is written; when the returned future does not resolve at once, the relay
     /// first writes any earlier batched packets so pacing holds nothing back longer than before, and keeps polling
-    /// the future while that write waits on the client.
+    /// the future while that write waits on the client. A download that the client itself holds to a speed, with a
+    /// `Pace` request, waits for that first, and is asked about here once it may go.
     ///
     /// The future is dropped before it resolved when the stream write ahead of it fails or its socket or tunnel
     /// ends, so what it holds while it waits, a lock or a place in a queue, must be given back on drop.

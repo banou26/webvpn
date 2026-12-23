@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Waker};
 use std::time::Duration;
@@ -303,7 +303,7 @@ where
     let mut down = Box::pin(async move {
         let mut buf = vec![0; 64 * 1024];
         // what the peer sent in the running second: an answer is less than the buffer takes, and a download more
-        let (mut second, mut sent) = (Instant::now(), 0);
+        let (mut second, mut sent, turn) = (Instant::now(), 0, AtomicUsize::new(0));
         // set once the upload is held: how long a write may wait for the client before the stream is reset
         let mut stall: Option<Duration> = None;
         let peer_reset = loop {
@@ -314,18 +314,23 @@ where
                     if inbound {
                         metrics.add(Counter::InboundBytes, n as u64);
                     }
-                    session.policy.relayed(Direction::Down, n).await;
-                    if second.elapsed() >= Duration::from_secs(1) {
-                        (second, sent) = (Instant::now(), 0);
-                    }
-                    sent += n;
-                    let mut written = 0;
+                    let (mut paid, mut written) = (0, 0);
                     while written < n {
-                        let ahead = (sent < buf.len()).then_some(n - written);
+                        // a piece at a time: a new number reaches the rest, and nothing small waits behind the whole
+                        if paid == written {
+                            let piece = session.piece(socket).min(n - paid);
+                            session.send_down(socket, piece, &turn).await;
+                            paid += piece;
+                            if second.elapsed() >= Duration::from_secs(1) {
+                                (second, sent) = (Instant::now(), 0);
+                            }
+                            sent += piece;
+                        }
+                        let ahead = (sent < buf.len()).then_some(paid - written);
                         // biased, so a write the client takes always comes ahead of the wait
                         let write = tokio::select! {
                             biased;
-                            write = session.transport.write(ahead, to_client.write(&buf[written..n])) => write,
+                            write = session.transport.write(ahead, to_client.write(&buf[written..paid])) => write,
                             _ = &mut upload_held, if stall.is_none() => {
                                 stall = Some(held_wait());
                                 continue;
@@ -618,6 +623,7 @@ pub(crate) mod tests {
             lookup_slots,
             places: Arc::default(),
             uploads: Default::default(),
+            pace: Default::default(),
         };
         (Arc::new(handle), replied)
     }
@@ -1495,7 +1501,7 @@ pub(crate) mod tests {
         let twice = [false, true].into_iter().flat_map(|by_carrier| cases.clone().map(|case| (by_carrier, case)));
         for (by_carrier, (waits, asked, answers)) in twice {
             let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
-            session.places.lock().unwrap().insert(7, (SocketKind::Tcp, ()));
+            session.places.lock().unwrap().insert(7, (SocketKind::Tcp, (), None));
             let (requests, queue) = mpsc::channel(10);
             let (mut upload, relay_upload) = duplex(64 * 1024);
             let (relay_download, _download) = duplex(64 * 1024);
@@ -1573,7 +1579,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_inbound_socket_reset_before_its_announcement_keeps_its_place_until_a_request_for_it_is_answered() {
         let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
-        session.places.lock().unwrap().insert(7, (SocketKind::Tcp, ()));
+        session.places.lock().unwrap().insert(7, (SocketKind::Tcp, (), None));
         let mut filled = 0;
         while session.replies.try_send(RelayPacket::Draining).is_ok() {
             filled += 1;
@@ -2001,7 +2007,7 @@ pub(crate) mod tests {
         let read = within(connection.read(&mut [0; 16])).await;
         assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionReset);
         let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
-        session.places.lock().unwrap().insert(7, (SocketKind::Tcp, ()));
+        session.places.lock().unwrap().insert(7, (SocketKind::Tcp, (), None));
         let mut filled = 0;
         while session.replies.try_send(RelayPacket::Draining).is_ok() {
             filled += 1;

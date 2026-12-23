@@ -42,6 +42,7 @@ fn client_packet(name: &str) -> ClientPacket {
         "hello" => ClientPacket::Hello(Hello::new(0, "example")),
         "auth" => ClientPacket::Auth { id: 6, credential: vec![0xde, 0xad, 0xbe, 0xef] },
         "auth-clear" => ClientPacket::AuthClear { id: 6 },
+        "pace" => ClientPacket::Pace { id: 17, group: 2, bytes_per_second: 1_000_000, sockets: vec![5, 9] },
         "tcp-connect" => ClientPacket::TcpConnect { id: 1, remote: address(SITE) },
         "tcp-connect-name" => ClientPacket::TcpConnectName { id: 9, port: 443, query: vec![1, 2] },
         "tcp-close" => ClientPacket::TcpClose { id: 11, socket: 5 },
@@ -135,7 +136,7 @@ fn relay_packet(name: &str) -> RelayPacket {
 #[test]
 fn client_frames_match_the_vectors_both_ways() {
     let vectors = vectors("client");
-    assert_eq!(vectors.len(), 18);
+    assert_eq!(vectors.len(), 19);
     for (name, bytes) in vectors {
         let packet = client_packet(name);
         let mut written = Vec::new();

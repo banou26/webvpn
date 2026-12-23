@@ -258,7 +258,7 @@ impl Shared {
 
     /// The feature bits of the relay's hello.
     pub fn features(&self, auth: Auth) -> u32 {
-        let mut bits = 0;
+        let mut bits = features::PACE;
         if self.config.listen {
             bits |= features::LISTEN;
         }

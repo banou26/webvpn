@@ -63,7 +63,18 @@ A relay may require a credential. Until the client presents one, the relay answe
 
 A relay may close, once the credential is given up, what the session could not open without it: a listener, a UDP socket or an IP tunnel. Each ends as when the relay closes it: its `closed` resolves with `{ by: 'relay', code: ErrorCode.AUTH_REQUIRED }`. `webvpnd` closes nothing. A relay built on the `webvpn-server` library closes only listeners and tunnels, and only those its rules keep from a session without a credential. They end after `clearAuth()` resolved. A connection the page already took from a listener's `connections` stays open; as at any end of a listener, the client closes those it had not handed out. A page that needs a listener or a tunnel again presents a credential and opens it again.
 
-`session.features` holds the bits of the relay's hello: `Feature.LISTEN`, `Feature.DNS`, `Feature.AUTH`, `Feature.AUTH_REQUIRED` and `Feature.IP`. A call that needs a feature the relay does not offer rejects with `UNSUPPORTED`, and the client sends nothing.
+`session.features` holds the bits of the relay's hello: `Feature.LISTEN`, `Feature.DNS`, `Feature.AUTH`, `Feature.AUTH_REQUIRED`, `Feature.IP` and `Feature.PACE`. A call that needs a feature the relay does not offer rejects with `UNSUPPORTED`, and the client sends nothing.
+
+### How fast the relay may send
+
+`session.pace(group, bytesPerSecond, sockets)` says how much the relay may send the page a second, and 0 lifts it. Group 0 is the whole session. Any other group is a number the page picks for some of its sockets, which it lists by their `id`: they share the group's number, also when they already run, and a socket is in one group at a time.
+
+```js
+await session.pace(0, 3_000_000)
+await session.pace(1, 2_000_000, [download.id, tunnel.id])
+```
+
+A page that read more slowly in place of this would not free the line, since the browser takes in megabytes ahead of the page. What the page sends is its own to hold back. On a relay that does not set `Feature.PACE` the call rejects with `UNSUPPORTED`, and what comes is held by the relay's own policy alone.
 
 ### Many sockets on one session
 

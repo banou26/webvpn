@@ -15,6 +15,7 @@ mod hairpin;
 mod held;
 mod listener;
 mod metrics;
+mod pace;
 mod packet;
 mod plain_dns;
 mod policy;

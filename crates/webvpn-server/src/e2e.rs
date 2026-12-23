@@ -1,6 +1,7 @@
 //! Whole sessions over the in-memory transport: the session, the socket modules and the default policy together.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -193,4 +194,178 @@ async fn a_listener_hands_its_connections_to_the_session_and_takes_only_its_own_
 
     session.control.send(ClientPacket::TcpUnlisten { id: 7, socket: listener }).await;
     assert_eq!(session.reply().await, RelayPacket::Ok { id: 7 });
+}
+
+/// A site that sends to each connection without end.
+async fn flooding() -> SocketAddr {
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = site.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut peer, _)) = site.accept().await {
+            tokio::spawn(async move { while peer.write_all(&[7; 64 * 1024]).await.is_ok() {} });
+        }
+    });
+    at
+}
+
+/// The bytes that came to the client on one of its streams.
+#[derive(Clone, Default)]
+struct Came(Arc<AtomicUsize>);
+
+impl Came {
+    fn on(mut stream: Stream) -> Self {
+        let came = Self::default();
+        let count = came.clone();
+        tokio::spawn(async move {
+            let mut bytes = vec![0; 64 * 1024];
+            while let Ok(read @ 1..) = stream.recv.read(&mut bytes).await {
+                count.0.fetch_add(read, Ordering::Relaxed);
+            }
+        });
+        came
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// More comes in time than a number of the tests below lets through in twice the time.
+async fn is_free(came: &Came) {
+    let before = came.bytes();
+    let more = async {
+        while came.bytes() - before < 2 * PACED as usize * WAIT.as_secs() as usize {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(WAIT, more).await.expect("a socket held to no number");
+}
+
+/// The sockets together get what `bytes_per_second` lets through, and no more once what was on its way came: there is
+/// a half second that shows it, for which a slow machine may take its time.
+async fn is_held(sockets: &[&Came], bytes_per_second: u32) {
+    let bytes = || sockets.iter().map(|came| came.bytes()).sum::<usize>();
+    let slow = async {
+        loop {
+            let (from, before) = (Instant::now(), bytes());
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let speed = (bytes() - before) as f64 / from.elapsed().as_secs_f64();
+            if (1.0..f64::from(bytes_per_second) * 1.2).contains(&speed) {
+                return;
+            }
+        }
+    };
+    timeout(WAIT, slow).await.unwrap_or_else(|_| panic!("more or less than {bytes_per_second} bytes a second came"));
+}
+
+const PACED: u32 = 300_000;
+
+impl Harness {
+    async fn ok(&mut self, request: ClientPacket) {
+        self.control.send(request).await;
+        assert!(matches!(self.reply().await, RelayPacket::Ok { .. }));
+    }
+
+    async fn pace(&mut self, group: u32, bytes_per_second: u32, sockets: &[u32]) {
+        self.ok(ClientPacket::Pace { id: 90, group, bytes_per_second, sockets: sockets.to_vec() }).await;
+    }
+
+    /// A socket to `site`, whose bytes the client reads as they come.
+    async fn download(&mut self, site: SocketAddr) -> (u32, Came) {
+        self.control.send(ClientPacket::TcpConnect { id: 1, remote: site }).await;
+        let RelayPacket::Socket { socket, .. } = self.reply().await else { panic!("no socket") };
+        (socket, Came::on(self.stream(Opened::Bi, socket).await))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_of_sockets_and_the_whole_session_are_each_sent_what_the_client_asked_at_most() {
+    let site = flooding().await;
+    let mut session = open().await;
+    let (first, one) = session.download(site).await;
+    let (second, two) = session.download(site).await;
+    let (_, other) = session.download(site).await;
+
+    // sockets that already run
+    session.pace(5, PACED, &[first, second]).await;
+    is_held(&[&one, &two], PACED).await;
+    is_free(&other).await;
+
+    // a byte waits for both, so the lower number counts
+    session.pace(0, PACED / 3, &[]).await;
+    is_held(&[&one, &two, &other], PACED / 3).await;
+    session.pace(0, 0, &[]).await;
+    is_free(&other).await;
+    is_held(&[&one, &two], PACED).await;
+
+    // the number changes for the sockets already in the group, and a socket goes over to the group that lists it last
+    session.pace(6, 0, &[second]).await;
+    session.pace(5, PACED / 3, &[]).await;
+    is_free(&two).await;
+    is_held(&[&one], PACED / 3).await;
+    session.pace(5, 0, &[]).await;
+    is_free(&one).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_number_reaches_what_the_relay_already_read() {
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = open().await;
+    let (socket, came) = session.download(site.local_addr().unwrap()).await;
+    let from = Instant::now();
+    session.pace(5, 1000, &[socket]).await;
+    let (mut peer, _) = site.accept().await.unwrap();
+    // one read of the relay, and a minute at the first number
+    peer.write_all(&[7; 60_000]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (bytes, most) = (came.bytes(), 1600 + from.elapsed().as_millis() as usize);
+    assert!(bytes <= most, "{bytes} bytes came where {most} may");
+    session.pace(5, 1_000_000, &[]).await;
+    timeout(WAIT, async {
+        while came.bytes() < 60_000 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the rest at the new number");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_group_holds_only_sockets_of_the_session_and_goes_with_the_last_of_them() {
+    let site = flooding().await;
+    let mut session = open().await;
+    session.pace(5, PACED, &[0, 1, 77]).await;
+    let (first, one) = session.download(site).await;
+    assert_eq!(first, 0, "the first socket's id");
+    is_free(&one).await;
+
+    session.pace(5, PACED, &[first]).await;
+    is_held(&[&one], PACED).await;
+    session.ok(ClientPacket::TcpReset { id: 2, socket: first }).await;
+    session.pace(5, PACED, &[]).await;
+    let (_, two) = session.download(site).await;
+    is_free(&two).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_datagrams_of_a_udp_socket_wait_for_its_group_too() {
+    let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = site.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (_, from) = site.recv_from(&mut [0; 16]).await.unwrap();
+        // ten times what the group lets through
+        let mut ticks = tokio::time::interval(Duration::from_millis(1));
+        while site.send_to(&[7; 3000], from).await.is_ok() {
+            ticks.tick().await;
+        }
+    });
+    let mut session = open().await;
+    session.control.send(ClientPacket::UdpBind { id: 1, local: "127.0.0.1:0".parse().unwrap() }).await;
+    let RelayPacket::Socket { socket, .. } = session.reply().await else { panic!("no socket") };
+    let mut stream = session.stream(Opened::UdpBi, socket).await;
+    session.pace(5, PACED, &[socket]).await;
+    let mut asking = socket.to_be_bytes().to_vec();
+    UdpPacket { socket, remote: Some(remote), data: b"flood" }.encode_framed(&mut asking);
+    stream.send.as_mut().unwrap().write_all(&asking).await.unwrap();
+    is_held(&[&Came::on(stream)], PACED).await;
 }
