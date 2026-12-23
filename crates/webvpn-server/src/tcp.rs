@@ -1249,7 +1249,8 @@ pub(crate) mod tests {
     }
 
     // A listener with no room left in its accept queue drops a further connection's handshake, which then waits.
-    // macOS answers it with a reset instead (27.2.1, measured 2026-11-28).
+    // macOS answers it with a reset instead (27.2.1, measured 2026-11-28). On Android the shortest queue has room for
+    // none (16, measured 2026-12-24).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test(start_paused = true)]
     async fn a_connect_past_its_limit_answers_timed_out() {
@@ -1257,6 +1258,7 @@ pub(crate) mod tests {
         full.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let full = full.listen(0).unwrap();
         let target = full.local_addr().unwrap();
+        #[cfg(not(target_os = "android"))]
         let _queued = std::net::TcpStream::connect(target).unwrap();
         let (session, mut replies) = handle(Distant(NO_RTT), local(), Config::default());
         let (requests, queue) = mpsc::channel(1);
