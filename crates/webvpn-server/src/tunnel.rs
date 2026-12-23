@@ -17,6 +17,7 @@ use crate::batch::{pace, Busy, BATCH_PACKETS, BUSY_PAUSE};
 use crate::flow::{Flows, MAX_FLOWS};
 use crate::held::Watched;
 use crate::metrics::{Counter, Metrics};
+use crate::pace::Turns;
 use crate::packet;
 use crate::policy::{Direction, Proto, Refusal, Session};
 use crate::relay::Shared;
@@ -306,10 +307,10 @@ async fn run<T: Transport, S: Session>(
         }
     });
 
-    let turn = AtomicUsize::new(0);
+    let turns = Turns::default();
     let mut writer = Box::pin(write_downloads(
         (&mut send, &*session.transport),
-        |bytes| session.send_down(socket, bytes, &turn),
+        |bytes| session.send_down(socket, bytes, &turns),
         metrics,
         (&budget, mtu),
         &queued_packets,

@@ -5,7 +5,6 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -24,7 +23,7 @@ use webvpn_proto::{close, ClientPacket, DecodeError, ErrorCode, Hello, RelayPack
 use crate::dns::{self, MAX_LOOKUPS_PER_SESSION};
 use crate::held::{self, Uploads, Watched};
 use crate::metrics::{Counter, Metrics};
-use crate::pace::Pace;
+use crate::pace::{Pace, Turns};
 use crate::policy::{Auth, Direction, Refusal, Session, SocketKind};
 use crate::relay::{Shared, STOPPING};
 use crate::transport::{Ended, SendHalf, Transport, SOCKET_STREAM_SETUP_TIMEOUT};
@@ -483,31 +482,26 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
         }
     }
 
-    /// The pace of `socket`'s group, that of the session, and the most of the socket that goes to the client at once.
-    fn held(&self, socket: u32) -> Option<(Option<Arc<Pace>>, &Pace, usize)> {
-        let whole = self.pace.get()?;
+    /// Waits until some of the `bytes` that `socket` has for the client may go by what the client asked for, over the
+    /// socket's group and then over the session, and says how many. `turns` are the socket's own.
+    pub(crate) async fn take_turn(&self, socket: u32, bytes: usize, turns: &Turns) -> usize {
+        let Some(whole) = self.pace.get() else { return bytes };
         let group = self.places.lock().unwrap().get(&socket).and_then(|(_, _, group)| group.clone());
-        let piece = group.as_ref().map_or(usize::MAX, |group| group.piece()).min(whole.piece());
-        Some((group, whole, piece))
+        let [in_group, in_session] = turns;
+        let bytes = match group {
+            // no more than the session lets go with it, or the group would pay twice for the rest
+            Some(group) => group.take(bytes.min(whole.room(in_session)), in_group).await,
+            None => bytes,
+        };
+        whole.take(bytes, in_session).await
     }
 
-    pub(crate) fn piece(&self, socket: u32) -> usize {
-        self.held(socket).map_or(usize::MAX, |(.., piece)| piece)
-    }
-
-    /// Waits until `bytes` of `socket` may go to the client: for what the client asked for, over the socket's group and
-    /// over the session, then for the policy, which so hears of nothing that still waits here. `turn` is the socket's
-    /// own, 0 at first: what is left of the last turn it waited for. A turn is good for a piece, or each small datagram
-    /// would wait for one of its own.
-    pub(crate) async fn send_down(&self, socket: u32, bytes: usize, turn: &AtomicUsize) {
-        if let Some((group, whole, piece)) = self.held(socket) {
-            let left = turn.load(Ordering::Relaxed).min(piece);
-            let waits = bytes > left;
-            if let Some(group) = group {
-                group.take(bytes, waits).await;
-            }
-            whole.take(bytes, waits).await;
-            turn.store(if waits { piece } else { left }.saturating_sub(bytes), Ordering::Relaxed);
+    /// Waits until a datagram or a packet of `socket` may go to the client whole: for what the client asked for, then
+    /// for the policy, which so hears of nothing that still waits here.
+    pub(crate) async fn send_down(&self, socket: u32, bytes: usize, turns: &Turns) {
+        let mut paid = 0;
+        while paid < bytes {
+            paid += self.take_turn(socket, bytes - paid, turns).await;
         }
         self.policy.relayed(Direction::Down, bytes).await;
     }
@@ -1410,6 +1404,17 @@ mod tests {
         ]
     }
 
+    /// The bytes of `socket` that go in three seconds, or in 4,000 turns, when it always has more.
+    async fn busy<T: Transport, S: Session>(session: Arc<SessionHandle<T, S>>, socket: u32) -> usize {
+        let (begun, turns, mut went) = (Instant::now(), Turns::default(), 0);
+        for _ in 0..4000 {
+            if begun.elapsed() < Duration::from_secs(3) {
+                went += session.take_turn(socket, 64 * 1024, &turns).await;
+            }
+        }
+        went
+    }
+
     /// Fifty datagrams of 160 bytes a second, as a call or a game has, beside 20 downloads under one number.
     #[tokio::test(start_paused = true)]
     async fn small_datagrams_come_in_time_beside_busy_downloads() {
@@ -1417,25 +1422,35 @@ mod tests {
         let (session, _replies) = crate::tcp::tests::handle(transport, crate::tcp::tests::local(), Config::default());
         session.set_pace(0, 2_000_000, &[]);
         for socket in 0..20 {
-            let session = session.clone();
-            tokio::spawn(async move {
-                let turn = AtomicUsize::new(0);
-                // eight times what the number lets through, so that this ends without one too
-                for _ in 0..1000 {
-                    session.send_down(socket, session.piece(socket), &turn).await;
-                }
-            });
+            tokio::spawn(busy(session.clone(), socket));
         }
-        let (begun, turn) = (Instant::now(), AtomicUsize::new(0));
+        let (begun, turns) = (Instant::now(), Turns::default());
         let mut late = Vec::new();
         for sent in (0..3000).step_by(20).map(Duration::from_millis) {
             tokio::time::sleep_until(begun + sent).await;
-            session.send_down(20, 160, &turn).await;
+            session.send_down(20, 160, &turns).await;
             late.push(begun.elapsed() - sent);
         }
         late.sort();
         // with a turn for each datagram they come later and later
         assert!(late[142] < Duration::from_millis(100), "95% came within {:?}, half within {:?}", late[142], late[75]);
+    }
+
+    /// A busy socket in a group whose own number is twice its part of the session's, beside nine in no group.
+    #[tokio::test(start_paused = true)]
+    async fn a_group_s_own_number_costs_its_sockets_nothing_of_their_part_of_the_session_s() {
+        let (transport, _client) = testing::session(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (session, _replies) = crate::tcp::tests::handle(transport, crate::tcp::tests::local(), Config::default());
+        let permit = session.policy.open_socket(SocketKind::Tcp).unwrap();
+        session.places.lock().unwrap().insert(0, (SocketKind::Tcp, permit, None));
+        session.set_pace(0, 10_000_000, &[]);
+        session.set_pace(1, 2_000_000, &[0]);
+        let others: Vec<_> = (1..10).map(|socket| tokio::spawn(busy(session.clone(), socket))).collect();
+        let went = busy(session, 0).await;
+        for other in others {
+            let other = other.await.unwrap();
+            assert!(went * 10 > other * 9, "{went} bytes beside {other}");
+        }
     }
 
     #[tokio::test]

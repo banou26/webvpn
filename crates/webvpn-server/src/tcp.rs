@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Waker};
 use std::time::Duration;
@@ -24,6 +24,7 @@ use crate::dns::{check_query, first_a_record};
 use crate::hairpin;
 use crate::held::Watched;
 use crate::metrics::Counter;
+use crate::pace::Turns;
 use crate::policy::{Direction, Proto, Refusal, Session};
 use crate::session::{answer_as_gone, error, SessionHandle};
 use crate::transport::{open_bi_with_prefix, SendHalf, Transport};
@@ -303,7 +304,7 @@ where
     let mut down = Box::pin(async move {
         let mut buf = vec![0; 64 * 1024];
         // what the peer sent in the running second: an answer is less than the buffer takes, and a download more
-        let (mut second, mut sent, turn) = (Instant::now(), 0, AtomicUsize::new(0));
+        let (mut second, mut sent, turns) = (Instant::now(), 0, Turns::default());
         // set once the upload is held: how long a write may wait for the client before the stream is reset
         let mut stall: Option<Duration> = None;
         let peer_reset = loop {
@@ -318,8 +319,8 @@ where
                     while written < n {
                         // a piece at a time, or what is small on another socket would wait behind the whole of each
                         if paid == written {
-                            let piece = session.piece(socket).min(n - paid);
-                            session.send_down(socket, piece, &turn).await;
+                            let piece = session.take_turn(socket, n - paid, &turns).await;
+                            session.policy.relayed(Direction::Down, piece).await;
                             paid += piece;
                             if second.elapsed() >= Duration::from_secs(1) {
                                 (second, sent) = (Instant::now(), 0);
