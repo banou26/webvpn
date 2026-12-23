@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use socket2::{SockRef, Socket, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{ReadHalf, WriteHalf};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
@@ -171,7 +171,7 @@ async fn run<T, S, W, R>(
     socket: u32,
     origin: Origin,
     mut requests: mpsc::Receiver<ClientPacket>,
-    mut connection: TcpStream,
+    connection: TcpStream,
     (mut download, upload): (W, R),
 ) -> Result<()>
 where
@@ -184,7 +184,8 @@ where
     let (shed, cut) = (upload.shed(), download.carrier_reset());
     let metrics = &session.relay.metrics;
     // A peer reset after the connect fails getpeername (ENOTCONN), and a connect is still owed its reply. The second
-    // descriptor of the connection's kernel socket, for the options set on it, is taken before the split.
+    // descriptor of the connection's kernel socket is taken before the split, so options set on it apply to the
+    // connection, and it is the last one to close, so that its close with SO_LINGER 0 sends a reset.
     let addresses = connection.local_addr().and_then(|local| Ok((local, connection.peer_addr()?)));
     let ((local, peer), options) = match addresses.and_then(|at| Ok((at, SockRef::from(&connection).try_clone()?))) {
         Ok(((local, peer), options)) => {
@@ -203,7 +204,9 @@ where
             bail!("the socket could not be announced: {failure}");
         }
     };
-    let (mut peer_read, mut peer_write) = connection.split();
+    // The write half finishes as it is dropped, also where the end of the session drops this task: a close alone resets
+    // a peer whose last bytes were not read.
+    let (mut peer_read, mut peer_write) = connection.into_split();
     // What the client is owed and has not been told yet, in order, and the id of the client's TcpClose or TcpReset
     // until its Ok is owed: both stay here, where a reset that cuts a wait short cannot drop them.
     let mut owed = VecDeque::from([match origin {
@@ -235,12 +238,14 @@ where
     }
     drop(upload);
     if abort {
-        // the close of the last descriptor is then a reset, with no FIN ahead of it that would read as a clean end
+        // No shutdown of the write side first, which would put a FIN ahead of the RST and read as a clean end to the
+        // peer. `options` stays the last descriptor of the kernel socket, so its close with SO_LINGER 0 sends the RST.
         if let Err(failure) = options.set_linger(Some(Duration::ZERO)) {
             debug!(socket, "a reset's linger was not applied: {failure}");
         }
+        peer_write.forget();
     }
-    drop(connection);
+    drop(peer_read);
     drop(options);
     if moved.is_none() {
         // an inbound connection reset before its announcement is never announced
@@ -265,7 +270,7 @@ async fn move_bytes<T, S, W, R>(
     session: &SessionHandle<T, S>,
     (socket, origin): (u32, Origin),
     requests: &mut mpsc::Receiver<ClientPacket>,
-    (peer_read, peer_write): (&mut ReadHalf<'_>, &mut WriteHalf<'_>),
+    (peer_read, peer_write): (&mut OwnedReadHalf, &mut OwnedWriteHalf),
     options: &Socket,
     (download, upload): (&mut W, &mut Watched<R>),
     (owed, close): (&mut VecDeque<RelayPacket>, &mut Option<u32>),
@@ -1422,18 +1427,25 @@ pub(crate) mod tests {
     // A page closes its session right behind its last socket, whose stream it did not end.
     #[tokio::test]
     async fn an_upload_that_arrived_ends_clean_when_the_session_ends_during_its_drain() {
+        // a second for what may still come behind the close
+        let far = Duration::from_millis(500);
         let Relayed { mut control, mut upload, mut peer, task, .. } =
-            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+            relayed(Probe::open(), pair(false).await, far).await;
         upload.write_all(b"all of it").await.unwrap();
         control.end(false).await;
         let mut arrived = [0; 9];
         within(peer.read_exact(&mut arrived)).await.unwrap();
+        assert_eq!(&arrived, b"all of it");
+        // An answer the relay reads no more: Linux makes a close alone a reset then. macOS does so also behind a FIN.
+        if cfg!(target_os = "linux") {
+            peer.write_all(b"an answer").await.unwrap();
+            sleep(Duration::from_millis(20)).await;
+        }
         assert!(!task.is_finished(), "the drain ended first");
 
         // the session drops the task of each of its sockets as it ends
         task.abort();
         assert_eq!(within(count_until_end(peer)).await.expect("a clean end"), 0);
-        assert_eq!(&arrived, b"all of it");
     }
 
     #[tokio::test]
