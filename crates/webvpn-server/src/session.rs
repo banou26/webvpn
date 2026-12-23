@@ -1420,7 +1420,8 @@ mod tests {
             let session = session.clone();
             tokio::spawn(async move {
                 let turn = AtomicUsize::new(0);
-                loop {
+                // eight times what the number lets through, so that this ends without one too
+                for _ in 0..1000 {
                     session.send_down(socket, session.piece(socket), &turn).await;
                 }
             });
