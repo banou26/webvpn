@@ -1111,26 +1111,28 @@ describe('a pace', () => {
   it('is refused with UNSUPPORTED, and not asked for, when the relay does not offer it', async () => {
     const { relay, session } = await opened(Feature.LISTEN)
     const asked = relay.packets.length
-    expect(await outcome(session.pace(0, 1_000_000))).toMatchObject({ code: ErrorCode.UNSUPPORTED })
+    expect(await outcome(session.pace({ bytesPerSecond: 1_000_000 }))).toMatchObject({ code: ErrorCode.UNSUPPORTED })
     expect(relay.packets).toHaveLength(asked)
   })
 
   it('says the group, the number and the sockets, and resolves once the relay answered', async () => {
     const { relay, session } = await opened(Feature.PACE)
-    const pacing = session.pace(3, 1_000_000, [5, 9])
+    const pacing = session.pace({ group: 3, bytesPerSecond: 1_000_000, sockets: [5, 9] })
     expect(await isPending(pacing)).toBe(true)
     expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ type: 'pace', group: 3, bytesPerSecond: 1_000_000, sockets: [5, 9] })
     await pacing
-    const lifting = session.pace(0, 0)
+    const lifting = session.pace({ bytesPerSecond: 0 })
     expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ group: 0, bytesPerSecond: 0, sockets: [] })
     await lifting
   })
 
-  it('refuses a group and a speed that the wire would carry as another number', async () => {
+  it('refuses a number that the wire would carry as another one', async () => {
     const { relay, session } = await opened(Feature.PACE)
     const asked = relay.packets.length
-    for (const [group, speed] of [[0, 0.4], [0, NaN], [0, -1], [0, 2 ** 32], [2 ** 32, 1], [1.5, 1]] as const) {
-      expect(await outcome(session.pace(group, speed))).toBeInstanceOf(RangeError)
+    for (const wrong of [0.4, NaN, -1, 2 ** 32, undefined as unknown as number]) {
+      expect(await outcome(session.pace({ bytesPerSecond: wrong }))).toBeInstanceOf(RangeError)
+      expect(await outcome(session.pace({ group: wrong ?? 0.4, bytesPerSecond: 1 }))).toBeInstanceOf(RangeError)
+      expect(await outcome(session.pace({ group: 1, bytesPerSecond: 1, sockets: [5, wrong] }))).toBeInstanceOf(RangeError)
     }
     expect(relay.packets).toHaveLength(asked)
   })
@@ -1138,8 +1140,8 @@ describe('a pace', () => {
   it('goes in as many frames as its sockets need, all sent before the first answer', async () => {
     const { relay, session } = await opened(Feature.PACE)
     const sockets = Array.from({ length: 2000 }, (_, at) => at)
-    const pacing = session.pace(3, 1_000_000, sockets)
-    const later = session.pace(3, 2_000_000)
+    const pacing = session.pace({ group: 3, bytesPerSecond: 1_000_000, sockets })
+    const later = session.pace({ group: 3, bytesPerSecond: 2_000_000 })
     const packets = [await relay.next(), await relay.next(), await relay.next()] as Extract<ClientPacket, { type: 'pace' }>[]
     expect(packets.map((packet) => packet.sockets.length)).toEqual([1021, 979, 0])
     expect(packets.flatMap((packet) => packet.sockets)).toEqual(sockets)

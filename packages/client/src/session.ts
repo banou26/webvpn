@@ -76,12 +76,12 @@ export type Session = {
   /** Returns the session to no identity. Needs the `AUTH` feature. */
   clearAuth: () => Promise<void>,
   /**
-   * The most the relay sends the client a second from now on, 0 for no limit: over everything the session holds for
-   * `group` 0, and over the sockets of any other group, which `sockets` join by their ids. A group lasts as long as its
-   * sockets, and a socket is in one group at most. What the client sends is its own to hold back. Rejects with
-   * `RangeError` for a group or a speed that is no whole number from 0 to 4294967295. Needs the `PACE` feature.
+   * The most the relay sends the client a second from now on, 0 for no limit: over everything the session holds, or with
+   * a `group`, a number of the caller's own, over the sockets of that group, which `sockets` join by their ids. A group
+   * lasts as long as its sockets, and a socket is in one group at most. What the client sends is its own to hold back.
+   * Rejects with `RangeError` for a number that is not a whole one from 0 to 4294967295. Needs the `PACE` feature.
    */
-  pace: (group: number, bytesPerSecond: number, sockets?: readonly number[]) => Promise<void>,
+  pace: (options: { bytesPerSecond: number, group?: number, sockets?: readonly number[] }) => Promise<void>,
   /** Connects to an address, or to the first A record of a name, which the relay looks up (the `DNS` feature). */
   tcpConnect: (target: Address | { name: string, port: number }) => Promise<TcpSocket>,
   /** Listens for connections on the relay. Port 0 takes a free port. Needs the `LISTEN` feature. */
@@ -429,11 +429,12 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
       offered(Feature.AUTH, 'credentials')
       await request({ type: 'authClear' }, ok)
     },
-    pace: async (group, bytesPerSecond, sockets = []) => {
+    pace: async ({ bytesPerSecond, group = 0, sockets = [] }) => {
       offered(Feature.PACE, 'a pace')
-      // on the wire a fraction, NaN or 2 ** 32 would be another number, 0 among them, which is no limit
-      if (group !== group >>> 0 || bytesPerSecond !== bytesPerSecond >>> 0) {
-        throw new RangeError(`a pace takes whole numbers from 0 to 4294967295, not ${group} and ${bytesPerSecond}`)
+      // on the wire any other value would be another number, 0 among them: no limit, the whole session, or its first
+      // socket
+      if ([bytesPerSecond, group, ...sockets].some((value) => value !== value >>> 0)) {
+        throw new RangeError('a pace takes whole numbers from 0 to 4294967295')
       }
       const asked = []
       // all sent at once, so that a later pace is the last the relay reads

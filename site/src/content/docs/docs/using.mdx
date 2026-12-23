@@ -67,14 +67,14 @@ A relay may close, once the credential is given up, what the session could not o
 
 ### How fast the relay may send
 
-`session.pace(group, bytesPerSecond, sockets)` says how much the relay may send the page a second, and 0 lifts it. Group 0 is the whole session. Any other group is a number the page picks for some of its sockets, which it lists by their `id`: they share the group's number, also when they already run, and a socket is in one group at a time.
+`session.pace({ bytesPerSecond, group, sockets })` says how much the relay may send the page a second, and 0 lifts it. Without a `group` it is for the whole session. A group is a number the page picks, any but 0, for some of its sockets, which it lists by their `id`: they share its speed, also when they already run, and a socket is in one group at a time.
 
 ```js
-await session.pace(0, 3_000_000)
-await session.pace(1, 2_000_000, [download.id, tunnel.id])
+await session.pace({ bytesPerSecond: 3_000_000 })
+await session.pace({ group: 1, bytesPerSecond: 2_000_000, sockets: [download.id, tunnel.id] })
 ```
 
-A page that read more slowly in place of this would not free the line, since the browser takes in megabytes ahead of the page. What the page sends is its own to hold back. On a relay that does not set `Feature.PACE` the call rejects with `UNSUPPORTED`, and what comes is held by the relay's own policy alone.
+What the page sends is its own to hold back. On a relay that does not set `Feature.PACE` the call rejects with `UNSUPPORTED`, and what comes is held by the relay's own policy alone.
 
 ### Many sockets on one session
 
@@ -185,6 +185,7 @@ A tunnel has two ends and nothing between them, so it has no gateway address. A 
 
 What differs from a session's sockets:
 
+- Their ids are the stack's own. `session.pace` holds them together, by the tunnel's `id`.
 - TCP runs in the page, and the relay only forwards packets. The page's stack sends again what the tunnel lost, and paces itself on that loss: a packet that `send` drops counts as one lost on the way. smoltcp has no selective acknowledgements, and waits at least a second before it sends a lost packet again when three duplicate acknowledgements did not show it, so a tunnel that drops many packets is slow.
 - Over the WebSocket, a connection on the stack stalls while an upload of another socket of the session fills the WebSocket's buffer, since the tunnel then drops its packets. After 15 minutes of that, a connection whose sent bytes wait for the peer fails with `CONNECTION_RESET`, as below.
 - `tcpListen` takes one of the tunnel's public ports. Port `0` takes a free one, any other port must be one of them, or the call rejects with `ADDRESS_NOT_AVAILABLE`, and a tunnel with no public ports rejects with `UNSUPPORTED`. `listener.local` is the relay's public address and the port, which is what a peer dials. A listener holds at most `options.backlog` connections, 8 by default, that are opening or that `connections` has not handed out, and refuses one more with a reset, where a session's listener keeps taking them. A connection the peer has not finished opening 10 seconds after its first packet is reset, and gives its place in the backlog back.
@@ -246,7 +247,7 @@ webpack and esbuild have the same setting, `resolve.alias` and `alias`. The pack
 
 - **It picks no relay.** `connect` opens a session with the relay its URLs name.
 - **It opens no session on its own.** A session that ended stays closed. A new one opens when the page calls `connect` or `openOnce`, or uses a socket of `net` or `dgram` that were given a function, even after the page closed the last one with `session.close()`.
-- **It keeps nothing between sessions.** A new session holds no socket and no credential of an earlier one.
+- **It keeps nothing between sessions.** A new session holds no socket, no credential and no pace of an earlier one.
 - **It shares no session between pages.** Each page or worker holds sessions of its own.
 - **It retries no request.** A request the relay does not answer in 10 seconds, or 12 for a connection, rejects with `TIMED_OUT`. Only a stack's lookup asks again, as [Sockets over a tunnel](#sockets-over-a-tunnel) says.
 - **It caches no lookup.** Each lookup, and each connection to a name, asks the relay, or on a stack the resolver the stack asks.

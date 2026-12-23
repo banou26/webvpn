@@ -304,7 +304,8 @@ lets it.
 - `group` 0 is the whole session: what the relay sends over its TCP sockets, UDP sockets and [IP tunnels](#ip-tunnels),
   those that open later included. It takes no `sockets`, and a relay ignores the ones it is given.
 - Any other `group` is a number the client picks. The sockets and tunnels that `sockets` lists join it, also while they
-  carry bytes, and leave the group they were in. A request that lists none changes the number of those in the group.
+  carry bytes, and leave the group they were in, where a piece that already waits for its turn still goes at that
+  group's number. A request that lists none changes the number of those in the group.
 - What a session holds in a group is sent within both numbers, the group's and the session's.
 - A group is the number its sockets share and nothing more. It ends with the last of them, and a request for a group
   that has no socket, and lists none the session holds, changes nothing. So a session has at most as many groups as it
