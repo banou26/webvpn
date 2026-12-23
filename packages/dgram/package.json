@@ -1,6 +1,6 @@
 {
   "name": "@webvpn/dgram",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Node's dgram module for a web page, with its sockets on a WebVPN relay",
   "license": "MIT",
   "homepage": "https://webvpn.dev",
@@ -34,7 +34,7 @@
   },
   "dependencies": {
     "@types/node": "^25.9.5",
-    "@webvpn/client": "^0.5.2",
+    "@webvpn/client": "^0.5.9",
     "buffer": "^6.0.3",
     "events": "^3.3.0"
   },

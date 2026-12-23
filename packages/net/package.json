@@ -1,6 +1,6 @@
 {
   "name": "@webvpn/net",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Node's net module for a web page, with its sockets on a WebVPN relay",
   "license": "MIT",
   "homepage": "https://webvpn.dev",
@@ -34,7 +34,7 @@
   },
   "dependencies": {
     "@types/node": "^25.9.5",
-    "@webvpn/client": "^0.5.0",
+    "@webvpn/client": "^0.5.9",
     "events": "^3.3.0",
     "readable-stream": "^4.7.0"
   },
