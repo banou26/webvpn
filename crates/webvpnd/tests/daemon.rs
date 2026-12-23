@@ -525,14 +525,16 @@ async fn a_new_self_signed_certificate_and_its_hash_follow_the_first() {
     assert!(matches!(control.next().await, RelayPacket::Hello(_)));
 }
 
-#[tokio::test(start_paused = true)]
+// By the real clock: a paused one goes on by itself when nothing runs, also while the system still delivers a packet.
+#[tokio::test]
 async fn the_http_listener_ends_a_connection_that_asks_nothing_in_10_seconds() {
-    let daemon = Daemon::start(settings()).await.unwrap();
+    let daemon = within(Daemon::start(settings())).await.unwrap();
+    let began = Instant::now();
     let mut idle = TcpStream::connect((LOCALHOST, daemon.ports().http)).await.unwrap();
     idle.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
-    let began = tokio::time::Instant::now();
-    let ended = timeout(Duration::from_secs(60), idle.read(&mut [0])).await;
-    assert_eq!((ended.unwrap().unwrap(), began.elapsed().as_secs()), (0, 10));
+    let ended = timeout(Duration::from_secs(20), idle.read(&mut [0])).await;
+    assert_eq!(ended.expect("the connection was left open").unwrap(), 0);
+    assert!(began.elapsed() >= Duration::from_secs(10), "ended after {:?}", began.elapsed());
 }
 
 #[tokio::test]
