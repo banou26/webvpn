@@ -1436,24 +1436,72 @@ mod tests {
         assert!(late[142] < Duration::from_millis(100), "95% came within {:?}, half within {:?}", late[142], late[75]);
     }
 
+    /// A session with the sockets 0 to 9, and what it goes on for.
+    fn holding_ten() -> (Arc<SessionHandle<impl Transport, impl Session>>, impl Sized) {
+        let (transport, client) = testing::session(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (session, replies) = crate::tcp::tests::handle(transport, crate::tcp::tests::local(), Config::default());
+        for socket in 0..10 {
+            let permit = session.policy.open_socket(SocketKind::Tcp).unwrap();
+            session.places.lock().unwrap().insert(socket, (SocketKind::Tcp, permit, None));
+        }
+        (session, (client, replies))
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn a_socket_in_a_group_gets_the_group_s_whole_number_and_its_part_of_the_session_s() {
-        let (transport, _client) = testing::session(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        let (session, _replies) = crate::tcp::tests::handle(transport, crate::tcp::tests::local(), Config::default());
-        let permit = session.policy.open_socket(SocketKind::Tcp).unwrap();
-        session.places.lock().unwrap().insert(0, (SocketKind::Tcp, permit, None));
+    async fn sockets_in_a_group_get_the_group_s_whole_number_and_their_part_of_the_session_s() {
+        let (session, _held) = holding_ten();
+        // Beside ten busy ones in no group they get the group's number, or half the session's where that is less, also
+        // with timers that come late, as on a busy machine. At 50 MB/s one comes late for more than one turn anyway.
+        for (whole, group, late, due) in [
+            (10_000_000, 1_000_000, 0, 3_000_000),
+            (10_000_000, 5_500_000, 0, 15_000_000),
+            (50_000_000, 40_000_000, 0, 75_000_000),
+            (10_000_000, 2_500_000, 10, 7_500_000),
+            (10_000_000, 4_500_000, 10, 13_500_000),
+            (10_000_000, 4_500_000, 30, 13_500_000),
+        ] {
+            session.set_pace(0, whole, &[]);
+            session.set_pace(1, group, &Vec::from_iter(0..10));
+            let mut held_up = JoinSet::new();
+            if late > 0 {
+                held_up.spawn(async move {
+                    loop {
+                        tokio::time::advance(Duration::from_millis(late)).await;
+                        tokio::time::sleep(Duration::from_micros(200)).await;
+                    }
+                });
+            }
+            let grouped: JoinSet<_> = (0..10).map(|socket| busy(session.clone(), socket)).collect();
+            let others: JoinSet<_> = (10..20).map(|socket| busy(session.clone(), socket)).collect();
+            let went: usize = grouped.join_all().await.iter().sum();
+            others.join_all().await;
+            // a tenth of a second of the group's may come on top
+            assert!(went > due / 100 * 99 && went < due / 100 * 104, "{went} of {due} bytes, {late} ms late");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_group_and_the_session_left_unused_goes_at_once() {
+        let (session, _held) = holding_ten();
         session.set_pace(0, 10_000_000, &[]);
         session.set_pace(1, 1_000_000, &[0]);
-        let went = busy(session.clone(), 0).await;
-        assert!((2_990_000..3_010_000).contains(&went), "{went} of 3,000,000 bytes");
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let read = 64 * 1024;
+        assert_eq!(session.take_turn(0, read, &Turns::default()).await, read);
+    }
 
-        // beside nine sockets in no group its part is half the group's number now
-        session.set_pace(1, 2_000_000, &[]);
-        for socket in 1..10 {
-            tokio::spawn(busy(session.clone(), socket));
-        }
-        let went = busy(session, 0).await;
-        assert!(went > 2_700_000, "{went} of 3,000,000 bytes");
+    #[tokio::test(start_paused = true)]
+    async fn a_group_pays_for_what_the_session_lets_go_and_for_no_more() {
+        let (session, _held) = holding_ten();
+        session.set_pace(0, 10_000_000, &[]);
+        session.set_pace(1, 10_000, &[0, 1]);
+        // the session's is used up, but for what socket 0 has left of a turn
+        session.take_turn(2, 10_000, &Turns::default()).await;
+        let (begun, turns) = (Instant::now(), [0, 100].map(AtomicUsize::new));
+        assert_eq!(session.take_turn(0, 1000, &turns).await, 100);
+        assert_eq!(turns[0].load(Ordering::Relaxed), 1400, "of the socket's turn in the group");
+        session.take_turn(1, 1, &Turns::default()).await;
+        assert_eq!(begun.elapsed().as_millis(), 10, "100 bytes at 10,000 a second");
     }
 
     #[tokio::test]

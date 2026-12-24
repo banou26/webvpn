@@ -35,10 +35,23 @@ struct Budget {
 }
 
 impl Budget {
+    fn left_at(&self, now: Instant) -> f64 {
+        let rate = f64::from(self.bytes_per_second);
+        (self.left + rate * (now - self.at).as_secs_f64()).min(rate * KEPT.as_secs_f64())
+    }
+
     fn settle(&mut self) {
-        let (now, rate) = (Instant::now(), f64::from(self.bytes_per_second));
-        let left = self.left + rate * (now - self.at).as_secs_f64();
-        (self.left, self.at) = (left.min(rate * KEPT.as_secs_f64()), now);
+        let now = Instant::now();
+        (self.left, self.at) = (self.left_at(now), now);
+    }
+
+    /// What is left of a socket's turn, a whole one for 0.
+    fn turn(&self, left: &AtomicUsize) -> usize {
+        let whole = (self.bytes_per_second as usize / TURNS_PER_SEC).clamp(MIN_TURN, MAX_TURN);
+        match left.load(Ordering::Relaxed) {
+            0 => whole,
+            left => left.min(whole),
+        }
     }
 
     /// When the first in line may go, `None` for now.
@@ -66,21 +79,24 @@ impl Pace {
         });
     }
 
-    /// The most that goes at once for a socket with `turn` left, `usize::MAX` with no limit.
+    /// The most that goes at once for a socket with `turn` left, `usize::MAX` with no limit: its turn, or all that
+    /// nobody used. With turns alone a socket would get less than its part of a line behind this one, such as that of
+    /// the relay's own policy, where every call may have the same part however short it is.
     pub fn room(&self, turn: &AtomicUsize) -> usize {
-        let rate = self.budget.borrow().bytes_per_second as usize;
-        let whole = (rate / TURNS_PER_SEC).clamp(MIN_TURN, MAX_TURN);
-        match turn.load(Ordering::Relaxed) {
-            _ if rate == 0 => usize::MAX,
-            0 => whole,
-            left => left.min(whole),
+        let budget = self.budget.borrow();
+        match budget.bytes_per_second {
+            0 => usize::MAX,
+            // what a late timer left is for all those in line
+            _ if self.line.try_lock().is_err() => budget.turn(turn),
+            _ => budget.turn(turn).max(budget.left_at(Instant::now()) as usize),
         }
     }
 
     /// Waits for a turn unless some of the last one is left in `turn`, 0 at first, and says how many of `bytes` go on
     /// it. A turn is good for more than one small datagram, or each would wait for one of its own.
     pub async fn take(&self, bytes: usize, turn: &AtomicUsize) -> usize {
-        let mut line = None;
+        // before the wait, or the first in line would take what is for all of them
+        let (room, mut line) = (self.room(turn), None);
         if turn.load(Ordering::Relaxed) == 0 {
             let first = line.insert(self.line.lock().await);
             loop {
@@ -91,18 +107,19 @@ impl Pace {
                 }
             }
         }
-        let room = self.room(turn);
-        let bytes = bytes.min(room);
-        if room != usize::MAX {
-            turn.store(room - bytes, Ordering::Relaxed);
-            // before the next in line looks, and it needs no word of it
-            self.budget.send_if_modified(|budget| {
-                budget.settle();
-                budget.left -= bytes as f64;
-                false
-            });
-        }
-        bytes
+        let mut went = bytes;
+        // before the next in line looks, and it needs no word of it
+        self.budget.send_if_modified(|budget| {
+            budget.settle();
+            if budget.bytes_per_second != 0 {
+                let left = budget.turn(turn);
+                went = bytes.min(left.max(room.min(budget.left as usize)));
+                turn.store(left.saturating_sub(went), Ordering::Relaxed);
+                budget.left -= went as f64;
+            }
+            false
+        });
+        went
     }
 }
 
@@ -180,6 +197,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn what_a_late_timer_left_is_for_all_in_line() {
+        let pace = Arc::new(Pace::new(1));
+        pace.set(1_000_000);
+        let mut line = JoinSet::new();
+        for _ in 0..10 {
+            let pace = pace.clone();
+            line.spawn(async move { pace.take(64 * 1024, &AtomicUsize::new(0)).await });
+        }
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert_eq!(pace.take(64 * 1024, &AtomicUsize::new(100)).await, 100, "one with that much left of its turn");
+        assert_eq!(line.join_all().await, [MIN_TURN; 10]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn those_that_give_up_in_line_leave_nothing_in_it() {
         let pace = Arc::new(Pace::new(1));
         pace.set(100_000);
@@ -197,15 +229,16 @@ mod tests {
         pace.set(100_000);
         tokio::time::advance(Duration::from_secs(60)).await;
         let (started, turn) = (Instant::now(), AtomicUsize::new(0));
-        let mut went = 0;
+        let mut went = pace.take(50_000, &turn).await;
+        assert_eq!(went, 10_000, "in one turn");
         while went < 50_000 {
             went += pace.take(50_000 - went, &turn).await;
         }
-        // the last turn begins once all before it but 10,000 bytes are paid for
-        assert_eq!(started.elapsed().as_millis(), 395);
+        // the last turn begins once all before it but the first is paid for
+        assert_eq!(started.elapsed().as_millis(), 390);
         pace.set(0);
         assert_eq!(pace.take(1 << 30, &turn).await, 1 << 30);
-        assert_eq!(started.elapsed().as_millis(), 395);
+        assert_eq!(started.elapsed().as_millis(), 390);
     }
 
     struct Woken(AtomicUsize);
