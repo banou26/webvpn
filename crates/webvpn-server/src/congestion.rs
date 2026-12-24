@@ -313,6 +313,7 @@ mod tests {
     }
 
     /// Downloads without end over one path after another, in virtual time.
+    #[derive(Clone)]
     struct Sender {
         controller: Measured,
         base: Instant,
@@ -622,12 +623,13 @@ mod tests {
     #[test]
     fn after_the_path_held_all_for_seconds_the_rate_is_soon_back() {
         for (path, seconds, least) in [(FAST, 8.0, 0.9), (Path { trip: 0.2, ..FAST }, 2.0, 0.6)] {
+            let mut before = Sender::new();
+            // 4 MiB, or a gap in the second quiet round trip would let it send without end for two more
+            before.holds = 3495;
             // at any moment of the 3 s between two quiet round trips
             for tenth in 0..35 {
-                let mut sender = Sender::new();
-                // 4 MiB, or a gap in the second quiet round trip would let it send without end for two more
-                sender.holds = 3495;
-                sender.run(path, 3.0 + f64::from(tenth) / 10.0);
+                before.run(path, 3.0 + f64::from(tenth) / 10.0 - before.now);
+                let mut sender = before.clone();
                 for (_, back, _) in &mut sender.flight {
                     *back += seconds;
                 }
@@ -641,11 +643,12 @@ mod tests {
     // As on a phone in a car. What was under way for the fast path fills seconds of the slow one's queue.
     #[test]
     fn a_path_that_gets_a_hundred_times_slower_is_found_within_15_s() {
+        let mut fast = Sender::new();
         // at any moment of the 3 s between two quiet round trips, and also in one of them
         for moment in 0..320 {
             let slow = Path { mbit: 1.0, queue: 30.0, ..FAST };
-            let mut sender = Sender::new();
-            sender.run(FAST, 2.0 + f64::from(moment) / 100.0);
+            fast.run(FAST, 2.0 + f64::from(moment) / 100.0 - fast.now);
+            let mut sender = fast.clone();
             // quinn waits until it may send ten packets, with a mean of a round trip that is seconds by then
             let came = sender.run(slow, 15.0);
             assert!(came.still < 0.2, "{moment}: {came:?}");

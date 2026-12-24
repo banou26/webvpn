@@ -919,6 +919,21 @@ mod tests {
         assert_eq!(session.transport.2.load(Ordering::Relaxed), 10);
     }
 
+    // Full frames count what their datagrams carried. A download's acknowledgements, which carry no STREAM frame, count
+    // nothing: as many as here would leave a window that never follows its backlog down. Beside small writes they count
+    // with them, up to 1472 bytes for each write.
+    #[test]
+    fn what_a_client_sent_counts_no_acknowledgement_past_1472_bytes_for_each_stream_frame() {
+        let before = UploadReceived::new(10, 5_000, 7);
+        let sent = |datagrams: u64, carried: u64, frames: u64| {
+            sent(UploadReceived::new(10 + datagrams, 5_000 + 26 * datagrams + carried, 7 + frames), before)
+        };
+        assert_eq!(sent(375, 526_600, 370), 526_600, "an upload");
+        assert_eq!(sent(5_000, 73_000, 0), 0, "a download");
+        assert_eq!(sent(100, 10_300, 100), 10_300, "small writes");
+        assert_eq!(sent(3_600, 63_000, 10), 10 * 1472, "small writes beside a download");
+    }
+
     // Once the readers read what a backlog held, the window has followed it down as it drained, and the relay's reads
     // of it paid the lowerings back. Here three streams paced at 1.25 MiB/s were granted the 18.3 MiB of 3 full ones,
     // and their client stops on one after the other. While another still uploads, its reads pay back what the window
@@ -1108,23 +1123,16 @@ mod tests {
         assert_eq!((window(), metrics.held_upload_bytes()), (4 * MIB, 0), "the window of an upload that stopped");
     }
 
-    /// How a read of [`Handed`] tells that it took its bytes, and waits to be released before its count.
-    type Hold = (tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>);
-
-    /// A stream whose reads the test hands out, one chunk of `bytes` at a time. A read given a hold takes its bytes, as
-    /// quinn credits a read, says so, then blocks its thread until it is released, before its count.
-    struct Handed(tokio::sync::mpsc::UnboundedReceiver<(usize, Option<Hold>)>);
+    /// A stream with one read: it takes its bytes, as quinn credits a read, says so, then blocks its thread until it is
+    /// released, before its count.
+    struct Handed(Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>);
 
     impl AsyncRead for Handed {
-        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-            let Poll::Ready(handed) = self.0.poll_recv(cx) else { return Poll::Pending };
-            if let Some((bytes, hold)) = handed {
-                buf.put_slice(&vec![1; bytes]);
-                if let Some((taken, hold)) = hold {
-                    let _ = taken.send(());
-                    let _ = hold.recv();
-                }
-            }
+        fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+            let Some((taken, hold)) = self.0.take() else { return Poll::Pending };
+            buf.put_slice(&vec![1; buf.remaining()]);
+            let _ = taken.send(());
+            let _ = hold.recv();
             Poll::Ready(Ok(()))
         }
     }
@@ -1134,46 +1142,36 @@ mod tests {
     // while the window is the 9.1 MiB of a stream nothing reads, and is counted once that stream went and the window
     // was lowered to a stream window. Another stream nothing reads then wants 9.1 MiB again, which what the session
     // reserved covers whole: no raise.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[tokio::test(start_paused = true)]
     async fn a_read_counted_after_a_lowering_it_began_before_pays_nothing_of_its_debt() {
         const CHUNK: usize = 64 * 1024;
         let session = session_with_a_socket(Config::default());
         let window = || session.transport.0.load(Ordering::Relaxed);
-        let looks = || session.uploads.looks.load(Ordering::Relaxed);
-        let (hand, handed) = tokio::sync::mpsc::unbounded_channel();
-        let mut stream = session.uploads.watch(Handed(handed));
-        let _reader = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut buf = vec![0; CHUNK];
-            while let Ok(1..) = stream.read(&mut buf).await {}
-        }));
         let _watching = AbortOnDropHandle::new(tokio::spawn(watch(session.clone())));
-        let until = async |done: &dyn Fn() -> bool| {
-            let waited = tokio::time::timeout((LOWER_AFTER + 4) * PERIOD, async {
-                while !done() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            });
-            waited.await.is_ok()
-        };
-
-        let granted = (8 * 2 * 4 * MIB).div_ceil(7);
         let (_first_client, unread) = tokio::io::duplex(CHUNK);
         let first = session.uploads.watch(unread);
-        assert!(until(&|| window() == granted).await, "the stream nothing reads was not raised for");
-        let ((taken, took), (release, hold)) = (tokio::sync::oneshot::channel(), std::sync::mpsc::channel());
-        hand.send((CHUNK, Some((taken, hold)))).unwrap();
-        assert!(tokio::time::timeout(PERIOD, took).await.is_ok(), "the read took nothing");
+        tokio::time::sleep(3 * PERIOD).await;
+        assert_eq!(window(), wanted(1), "the stream nothing reads was not raised for");
+
+        // on a thread of its own, since the read blocks between taking its bytes and its count
+        let ((taken, took), (release, hold)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let mut stream = session.uploads.watch(Handed(Some((taken, hold))));
+        let reader = std::thread::spawn(move || {
+            let (mut cx, mut buf) = (Context::from_waker(Waker::noop()), vec![0; CHUNK]);
+            while Pin::new(&mut stream).poll_read(&mut cx, &mut ReadBuf::new(&mut buf)).is_ready() {}
+            stream
+        });
+        took.recv().unwrap();
         drop(first);
-        assert!(until(&|| window() == 4 * MIB).await, "the window was not lowered");
+        assert!(at_once(|| window() == 4 * MIB).await, "the window was not lowered");
         release.send(()).unwrap();
-        let looked = looks();
-        assert!(until(&|| looks() >= looked + 2).await, "the watch took no look");
+        let _stream = reader.join().unwrap();
+        tokio::time::sleep(2 * PERIOD).await;
         let (_client, unread) = tokio::io::duplex(CHUNK);
         let _unread = session.uploads.watch(unread);
-        let looked = looks();
-        assert!(until(&|| looks() >= looked + 3).await, "the watch took no look");
-        assert_eq!(window(), 4 * MIB, "a raise past what the session reserved, {granted} bytes");
-        assert_eq!(session.relay.metrics.held_upload_bytes(), granted - 4 * MIB);
+        tokio::time::sleep(3 * PERIOD).await;
+        assert_eq!(window(), 4 * MIB, "a raise past what the session reserved, {} bytes", wanted(1));
+        assert_eq!(session.relay.metrics.held_upload_bytes(), wanted(1) - 4 * MIB);
     }
 
     // A session's first stream window is outside the budget: one that reserved no more than that, as one upload leaves
