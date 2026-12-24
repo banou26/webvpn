@@ -8,3 +8,7 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/banou26/webvpn"
 homepage = "https://webvpn.dev"
+
+# The tests send megabytes through QUIC, and an unoptimized quinn-proto takes a quarter of all their processor time.
+[profile.dev.package.quinn-proto]
+opt-level = 3
