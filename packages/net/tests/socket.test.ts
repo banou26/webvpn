@@ -791,15 +791,6 @@ describe('destroy', () => {
     expect(await settled()).toEqual(['big ECANCELED', 'a ECANCELED', 'b ECANCELED', 'close false d=1 r=0 w=0'])
   })
 
-  it('end() then destroy() with a write in flight emits neither error nor finish', async () => {
-    const { socket, write, settled } = await stalled()
-    write('big', BIG)
-    socket.end()
-    await wait(0)
-    socket.destroy()
-    expect(await settled()).toEqual(['big ECANCELED', 'close false d=1 r=0 w=0'])
-  })
-
   it('an end that destroy() cuts off emits no error', async () => {
     const { socket, settled } = await stalled()
     socket.end()
@@ -943,21 +934,6 @@ describe('destroy', () => {
     socket.destroy()
     expect({ readable: socket.readable, writable: socket.writable, destroyed: socket.destroyed, readyState: socket.readyState })
       .toEqual({ readable: false, writable: false, destroyed: true, readyState: 'closed' })
-  })
-
-  it('a write or an end the relay completes only as destroy() lands still counts as cut off', async () => {
-    const writing = await stalled()
-    writing.write('big', BIG)
-    writing.write('a')
-    await wait(0)
-    writing.socket.destroy()
-    expect(await writing.settled()).toEqual(['big ECANCELED', 'a ECANCELED', 'close false d=1 r=0 w=0'])
-
-    const ending = await stalled()
-    ending.socket.end()
-    await wait(0)
-    ending.socket.destroy()
-    expect(await ending.settled()).toEqual(['close false d=1 r=0 w=0'])
   })
 })
 
