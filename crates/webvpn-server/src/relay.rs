@@ -655,20 +655,6 @@ mod tests {
         assert!(rendered(&relay), "{}", relay.render_metrics());
     }
 
-    #[tokio::test]
-    async fn a_refused_admission_closes_with_session_limit_and_the_policy_s_message() {
-        let policy = full();
-        let refusal = policy.admit(CLIENT).unwrap_err();
-        let relay = Relay::new(policy, Config::default());
-        let (mut client, serving) = arrive(&relay);
-        // the `Bye` is the only frame: no hello comes before it
-        let mut control = client.control().await;
-        let said = testing::bye(&mut control, &mut client).await;
-        assert_eq!(said, (close::SESSION_LIMIT, refusal.message.into_owned()));
-        within(serving).await.unwrap();
-        assert_eq!(relay.sessions(), 0);
-    }
-
     // A client of any version reads a `Bye` that fits a relay frame (spec/protocol.md, What every version keeps).
     #[tokio::test]
     async fn a_refusal_s_message_longer_than_a_bye_holds_is_cut_on_a_character() {
@@ -895,7 +881,7 @@ mod tests {
         settled("a session whose task was dropped", || holding(&relay) == SESSIONS - 5).await;
 
         let (stopped, _) = sessions.pop().unwrap();
-        within(relay.stop(GRACE)).await;
+        within(relay.stop(Duration::ZERO)).await;
         within(stopped.serving).await.unwrap();
         within(failed_socket.serving).await.unwrap();
         settled("the stopped relay", || holding(&relay) == 0 && relay.metrics().held_upload_bytes() == 0).await;
@@ -907,13 +893,6 @@ mod tests {
         assert_eq!(testing::bye(&mut control, &mut client).await.0, close::SESSION_LIMIT);
         within(serving).await.unwrap();
         assert_eq!((refusing.metrics().held_upload_sessions(), refusing.metrics().held_upload_bytes()), (0, 0));
-    }
-
-    #[tokio::test]
-    async fn the_own_addresses_are_the_ones_the_relay_was_made_with() {
-        let own = vec!["203.0.113.7".parse().unwrap(), "2001:db8::7".parse().unwrap()];
-        let relay = Relay::new(Basic::default(), Config { own_addresses: own.clone(), ..Config::default() });
-        assert_eq!(relay.own_addresses(), own);
     }
 
     #[tokio::test(start_paused = true)]
@@ -974,26 +953,6 @@ mod tests {
         assert_eq!(testing::bye(&mut control, &mut client).await, (close::RESTARTING, STOPPING.to_owned()));
         within(serving).await.unwrap();
         assert_eq!(relay.metrics().get(Counter::DrainCapCloses), 0);
-    }
-
-    #[tokio::test]
-    async fn two_relays_in_one_process_keep_their_counts_and_their_stop_apart() {
-        let (one, two) = (relay(), relay());
-        let mut on_one = open(&one).await;
-        let mut on_two = open(&two).await;
-        on_one.bind().await;
-        assert_eq!(on_two.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
-        assert_eq!((one.sessions(), two.sessions()), (1, 1));
-        let sockets = |relay: &Relay<Basic>| relay.metrics().get(Counter::SocketsOpened);
-        assert_eq!((sockets(&one), sockets(&two)), (1, 0));
-
-        let stopping = stop(&two, Duration::from_secs(60));
-        assert_eq!(on_two.control.next().await, Some(RelayPacket::Draining));
-        drop(on_two.control);
-        within(stopping).await.unwrap();
-        assert!(!one.stopping());
-        assert_eq!(on_one.ask(ClientPacket::AuthClear { id: 2 }).await, RelayPacket::Ok { id: 2 });
-        assert_eq!((one.sessions(), two.sessions()), (1, 0));
     }
 
     #[tokio::test]

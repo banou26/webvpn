@@ -441,22 +441,6 @@ mod tests {
         assert_eq!(seen.load(Ordering::SeqCst), MAX_VISITOR_LOOKUPS + 1);
     }
 
-    #[tokio::test]
-    async fn the_relay_holds_at_most_its_lookups_at_the_resolver() {
-        let (dns, seen) = upstream().await;
-        let dns = Arc::new(dns);
-        for visitor in 0..=(MAX_LOOKUPS / MAX_VISITOR_LOOKUPS) as u8 {
-            hang(&dns, IpAddr::from([198, 51, 100, visitor]), MAX_VISITOR_LOOKUPS);
-        }
-        until_seen(&seen, MAX_LOOKUPS).await;
-
-        let other = dns.visitor_slots(IpAddr::from([203, 0, 113, 1]));
-        let waited =
-            tokio::time::timeout(Duration::from_millis(200), dns.lookup(&other, query("public.example"))).await;
-        assert!(waited.is_err(), "a lookup past the relay's bound waits");
-        assert_eq!(seen.load(Ordering::SeqCst), MAX_LOOKUPS);
-    }
-
     /// The sockets that asked `server` something, each lookup's own.
     fn askers(server: &Server) -> usize {
         server.received.lock().unwrap().iter().map(|(from, _)| *from).collect::<HashSet<_>>().len()

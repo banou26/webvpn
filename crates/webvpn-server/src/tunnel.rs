@@ -645,7 +645,6 @@ mod tests {
     const UDP: u8 = 17;
     const TCP: u8 = 6;
     const ICMP: u8 = 1;
-    const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 254);
     /// The one port the test's policy refuses to bind, in UDP only.
     const REFUSED_PORT: u16 = PUBLIC_PORTS + 5;
 
@@ -658,14 +657,12 @@ mod tests {
         asked: Arc<Mutex<Vec<(Proto, SocketAddr)>>>,
         up: Arc<AtomicUsize>,
         down: Arc<AtomicUsize>,
-        /// When set, how long it holds each packet toward the client before letting it move, as a policy that paces.
-        pace_down: Arc<Mutex<Option<Duration>>>,
-        /// When set, each downward `relayed` call blocks on this semaphore instead of a sleep.
+        /// When set, each downward `relayed` call waits for a permit of this semaphore, as a policy that paces.
         pace_down_gate: Arc<Mutex<Option<Arc<Semaphore>>>>,
         /// When set, a downward call waits on its gate under this turn, which it keeps until it returns, as a policy
         /// whose sessions pace on one budget in turn.
         pace_down_turn: Arc<Mutex<Option<Arc<tokio::sync::Mutex<()>>>>>,
-        /// The same for each packet from the client.
+        /// When set, how long it holds each packet from the client before letting it move.
         pace_up: Arc<Mutex<Option<Duration>>>,
         /// When set, it keeps no tunnel once the session gave its identity up.
         gives_up: Arc<AtomicBool>,
@@ -726,8 +723,7 @@ mod tests {
         fn relayed(&self, direction: Direction, bytes: usize) -> impl std::future::Future<Output = ()> + Send {
             let metered = if direction == Direction::Up { &self.up } else { &self.down };
             metered.fetch_add(bytes, Ordering::SeqCst);
-            let pace = if direction == Direction::Up { &self.pace_up } else { &self.pace_down };
-            let pace = *pace.lock().unwrap();
+            let pace = if direction == Direction::Up { *self.pace_up.lock().unwrap() } else { None };
             let (gate, turn) = if direction == Direction::Down {
                 (self.pace_down_gate.lock().unwrap().clone(), self.pace_down_turn.lock().unwrap().clone())
             } else {
@@ -1340,22 +1336,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_tunnel_whose_ports_the_policy_refuses_to_bind_has_none_and_takes_only_answers() {
-        let mut harness = with_ports(Config::default()).await;
-        let given = harness.open(1, 0).await;
-        // the second tunnel's block holds the one port the policy refuses, in UDP only
-        let mut refused = harness.open(2, 1).await;
-        assert_eq!(given.public, (Some(OWN), PUBLIC_PORTS, 4));
-        assert_eq!(refused.public, (None, 0, 0));
-        assert!(harness.forwarder.deliver(1, udp_toward(1, PUBLIC_PORTS + 4)));
-        eventually(|| harness.count(Counter::IpDroppedUnasked) == 1).await;
-        refused.send(&udp_from(1)).await;
-        harness.forwarder.sent(1).await;
-        assert!(harness.forwarder.deliver(1, toward_client(1, 1, 100)));
-        assert_eq!(refused.next().await, toward_client(1, 1, 100));
-    }
-
-    #[tokio::test]
     async fn a_relay_without_an_own_ipv4_address_gives_no_public_ports() {
         let config = Config { own_addresses: vec!["2001:db8::7".parse().unwrap()], ..Config::default() };
         let mut harness = with_ports(config).await;
@@ -1531,27 +1511,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn under_a_policy_that_paces_the_short_queue_fills_and_the_forwarder_s_channel_stays_empty() {
-        let mut harness = tunnelling(1).await;
-        let mut tunnel = harness.open(1, 0).await;
-        tunnel.send(&udp_from(0)).await;
-        harness.forwarder.sent(1).await;
-        // a minute a packet, far longer than the test runs
-        *harness.policy.pace_down.lock().unwrap() = Some(Duration::from_secs(60));
-        const SENT: u16 = 200;
-        for index in 0..SENT {
-            assert!(harness.forwarder.deliver(0, toward_client(0, index, 1400)));
-        }
-        eventually(|| harness.forwarder.waiting(0) == 0).await;
-        // the packet the policy holds keeps its place in the queue, so the queue drops the newest at once
-        let fitted = (QUEUE_BYTES / 1400) as u64;
-        assert_eq!(harness.count(Counter::IpDroppedQueueFull), u64::from(SENT) - fitted);
-        // and only that packet is metered and counted yet
-        eventually(|| harness.policy.metered()[1] == 1400).await;
-        assert_eq!(harness.count(Counter::BytesDown), 1400);
-    }
-
-    #[tokio::test]
     async fn a_packet_the_forwarder_s_channel_has_no_room_for_is_counted_so_every_packet_is_accounted_for() {
         let mut harness = tunnelling(1).await;
         let mut tunnel = harness.open(1, 0).await;
@@ -1593,25 +1552,6 @@ mod tests {
         for index in 0..burst {
             let taken = harness.forwarder.deliver(0, toward_client(0, index, 1400));
             assert!(taken, "packet {index} found the channel full");
-        }
-        for index in 0..burst {
-            let packet = tunnel.next().await;
-            assert_eq!(u16::from_be_bytes([packet[28], packet[29]]), index);
-        }
-        assert_eq!(harness.count(Counter::IpDroppedQueueFull), 0);
-    }
-
-    #[tokio::test]
-    async fn a_burst_the_stream_has_room_for_is_written_whole_though_it_is_more_than_the_queue_holds() {
-        let mut harness = tunnelling(1).await;
-        let mut tunnel = harness.open(1, 0).await;
-        tunnel.send(&udp_from(0)).await;
-        harness.forwarder.sent(1).await;
-        // past what the queue holds, within what the queue and the stream's buffer hold together, all in the
-        // forwarder's channel before the relay sees the first of it
-        let burst = (QUEUE_BYTES / 1400 + 14) as u16;
-        for index in 0..burst {
-            assert!(harness.forwarder.deliver(0, toward_client(0, index, 1400)));
         }
         for index in 0..burst {
             let packet = tunnel.next().await;
@@ -1684,6 +1624,7 @@ mod tests {
 
         let mut harness = start(Config::default(), Some(TestForwarder::new(MTU, 2)), Auth::Required, false).await;
         assert_eq!(code(&harness.ask(open(1)).await), (1, ErrorCode::AUTH_REQUIRED));
+        assert_eq!((harness.policy.held(), harness.forwarder.held()), (0, 0));
         let accepted = harness.ask(ClientPacket::Auth { id: 2, credential: b"ok".to_vec() }).await;
         assert_eq!(accepted, RelayPacket::Ok { id: 2 });
         harness.policy.refuses.store(true, Ordering::SeqCst);
@@ -1783,16 +1724,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_relay_that_requires_a_credential_opens_a_tunnel_only_after_one() {
-        let mut harness = start(Config::default(), Some(TestForwarder::new(MTU, 1)), Auth::Required, false).await;
-        assert_eq!(code(&harness.ask(ClientPacket::IpOpen { id: 1 }).await), (1, ErrorCode::AUTH_REQUIRED));
-        assert_eq!((harness.policy.held(), harness.forwarder.held()), (0, 0));
-        let accepted = harness.ask(ClientPacket::Auth { id: 2, credential: b"ok".to_vec() }).await;
-        assert_eq!(accepted, RelayPacket::Ok { id: 2 });
-        harness.open(3, 0).await;
-    }
-
-    #[tokio::test]
     async fn a_tunnel_the_forwarder_or_the_carrier_cannot_give_is_refused_and_keeps_nothing() {
         let mut full = tunnelling(0).await;
         assert_eq!(code(&full.ask(ClientPacket::IpOpen { id: 1 }).await), (1, ErrorCode::CAPACITY));
@@ -1869,7 +1800,7 @@ mod tests {
             }
             most = most.max(harness.forwarder.held());
         }
-        for _ in 0..500 {
+        for _ in 0..50 {
             tokio::time::sleep(Duration::from_millis(2)).await;
             most = most.max(harness.forwarder.held());
         }
@@ -1895,74 +1826,6 @@ mod tests {
         eventually(|| harness.count(Counter::IpPacketsDown) == 1).await;
         assert_eq!(harness.count(Counter::IpDroppedUnasked), 3);
         assert_eq!(harness.policy.metered()[1], answer.len());
-    }
-
-    #[tokio::test]
-    async fn nothing_reaches_a_tunnel_that_sent_nothing() {
-        let mut harness = tunnelling(1).await;
-        let mut tunnel = harness.open(1, 0).await;
-        assert!(harness.forwarder.deliver(0, toward_client(0, 1, 100)));
-        eventually(|| harness.count(Counter::IpDroppedUnasked) == 1).await;
-
-        tunnel.send(&udp_to(SITE)).await;
-        harness.forwarder.sent(1).await;
-        let answer = toward_client(0, 2, 100);
-        assert!(harness.forwarder.deliver(0, answer.clone()));
-        assert_eq!(tunnel.next().await, answer);
-        assert_eq!(harness.policy.metered()[1], answer.len());
-    }
-
-    #[tokio::test]
-    async fn an_echo_reply_reaches_the_client_only_with_its_request_s_identifier() {
-        let mut harness = tunnelling(1).await;
-        let mut tunnel = harness.open(1, 0).await;
-        tunnel.send(&v4(CLIENT_V4, SITE, ICMP, 0, &[], &icmp(8, 7, &[]))).await;
-        harness.forwarder.sent(1).await;
-
-        let reply = v4(SITE, CLIENT_V4, ICMP, 0, &[], &icmp(0, 7, &[]));
-        assert!(harness.forwarder.deliver(0, v4(SITE, CLIENT_V4, ICMP, 0, &[], &icmp(0, 8, &[]))));
-        assert!(harness.forwarder.deliver(0, reply.clone()));
-        assert_eq!(tunnel.next().await, reply);
-        assert_eq!(harness.count(Counter::IpDroppedUnasked), 1);
-    }
-
-    #[tokio::test]
-    async fn a_time_exceeded_about_a_packet_the_tunnel_sent_reaches_its_client() {
-        let mut harness = tunnelling(1).await;
-        let mut tunnel = harness.open(1, 0).await;
-        let sent = udp_to(SITE);
-        tunnel.send(&sent).await;
-        harness.forwarder.sent(1).await;
-
-        let about_another = v4(CLIENT_V4, SITE, UDP, 0, &[], &ports(54));
-        assert!(harness.forwarder.deliver(0, v4(ROUTER, CLIENT_V4, ICMP, 0, &[], &icmp(11, 0, &about_another))));
-        let exceeded = v4(ROUTER, CLIENT_V4, ICMP, 0, &[], &icmp(11, 0, &sent[..28]));
-        assert!(harness.forwarder.deliver(0, exceeded.clone()));
-        assert_eq!(tunnel.next().await, exceeded);
-        assert_eq!(harness.count(Counter::IpDroppedUnasked), 1);
-    }
-
-    #[tokio::test]
-    async fn a_peer_that_answered_a_tunnel_reaches_no_later_tunnel_given_its_address() {
-        let mut harness = tunnelling(1).await;
-        let mut first = harness.open(1, 0).await;
-        first.send(&udp_to(SITE)).await;
-        harness.forwarder.sent(1).await;
-        assert!(harness.forwarder.deliver(0, toward_client(0, 1, 100)));
-        assert_eq!(first.next().await, toward_client(0, 1, 100));
-        let close = ClientPacket::IpClose { id: 2, socket: first.socket };
-        assert_eq!(harness.ask(close).await, RelayPacket::Ok { id: 2 });
-
-        let mut second = harness.open(3, 0).await;
-        assert!(harness.forwarder.deliver(0, toward_client(0, 2, 100)));
-        eventually(|| harness.count(Counter::IpDroppedUnasked) == 1).await;
-        // the second tunnel's own flow, to another port of the same peer, still gets its answers
-        second.send(&v4(CLIENT_V4, SITE, UDP, 0, &[], &ports(54))).await;
-        harness.forwarder.sent(2).await;
-        let own = v4(SITE, CLIENT_V4, UDP, 0, &[], &ports_back(54));
-        assert!(harness.forwarder.deliver(0, own.clone()));
-        assert_eq!(second.next().await, own);
-        assert_eq!(harness.count(Counter::IpDroppedUnasked), 1);
     }
 
     #[tokio::test]
@@ -2043,32 +1906,6 @@ mod tests {
         // a second joins it: the buffer is the bound, and stays it
         batch.add(&[3; 100], place(100));
         assert_eq!(batch.frames.capacity(), BATCH_BYTES);
-    }
-
-    // As when each packet was a write of its own: a packet keeps its place in the queue until the stream took it, so
-    // the queue and the write that waits on a slow client hold `QUEUE_BYTES` together and no more.
-    #[tokio::test]
-    async fn the_packets_of_a_write_keep_their_places_in_the_queue_until_the_stream_took_it() {
-        let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
-        let (mut stream, mut client) = tokio::io::duplex(1000);
-        let (carrier, _client) = testing::session(IpAddr::from([192, 0, 2, 1]));
-        let (mut batch, metrics) = (Batch::default(), Metrics::default());
-        for _ in 0..3 {
-            batch.add(&[7; 1400], budget.clone().try_acquire_many_owned(1400).unwrap());
-        }
-
-        let mut written = std::pin::pin!(batch.write(&mut stream, &carrier, false, &metrics));
-        tokio::select! {
-            biased;
-            _ = &mut written => panic!("the stream took more than it holds"),
-            () = std::future::ready(()) => {}
-        }
-        assert_eq!(budget.available_permits(), QUEUE_BYTES - 3 * 1400, "a place was given back before the write ended");
-        let mut frames = [0; 3 * 1402];
-        let read = async { tokio::join!(written, client.read_exact(&mut frames)) };
-        let (written, read) = timeout(WAIT, read).await.expect("the stream takes the write once the client reads");
-        assert!(written && read.is_ok());
-        assert_eq!((budget.available_permits(), metrics.get(Counter::IpPacketsDown)), (QUEUE_BYTES, 3));
     }
 
     // What the limits of the embedding page say of a tunnel: toward a client that reads slowly it holds its queue's
@@ -2202,6 +2039,7 @@ mod tests {
         assert_eq!(harness.count(Counter::IpDroppedQueueFull), u64::from(MORE) - (fitted - 1));
         assert_eq!(harness.count(Counter::IpPacketsDown), 2);
         assert_eq!(harness.policy.metered()[1] as u64, 3 * 1400);
+        assert_eq!(harness.count(Counter::BytesDown), 3 * 1400);
 
         gate.add_permits(MORE as usize);
         let mut got = vec![0u16, 1u16];

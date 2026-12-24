@@ -408,7 +408,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_refusal_does_not_end_the_lookup_while_a_later_send_may_be_answered() {
-        let address = free_port();
+        // holds the port against the other tests: connected to itself, it takes no datagram of the lookup's, which is
+        // refused all the same
+        let held = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = held.local_addr().unwrap();
+        held.connect(address).unwrap();
         let asked = query(0, "public.example");
         let asking = tokio::spawn({
             let asked = asked.clone();
@@ -416,6 +420,7 @@ pub(crate) mod tests {
         });
         // nothing is bound yet, so the first send is refused at once on loopback: the server is there for the second
         tokio::time::sleep(RESEND_AFTER / 4).await;
+        drop(held);
         let server = UdpSocket::bind(address).await.expect("the port is still free");
         let mut buffer = [0; 512];
         let received = timeout(LIMIT, server.recv_from(&mut buffer)).await.expect("a send after the refusal");

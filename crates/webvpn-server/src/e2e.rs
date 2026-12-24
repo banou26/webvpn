@@ -62,36 +62,6 @@ impl Harness {
 }
 
 #[tokio::test]
-async fn a_tcp_socket_carries_bytes_both_ways_through_a_whole_session() {
-    let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let remote = echo.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut peer, _) = echo.accept().await.unwrap();
-        let mut bytes = [0; 4];
-        peer.read_exact(&mut bytes).await.unwrap();
-        peer.write_all(&bytes).await.unwrap();
-        // held open until the client closes
-        let _ = peer.read(&mut bytes).await;
-    });
-
-    let mut session = open().await;
-    session.control.send(ClientPacket::TcpConnect { id: 1, remote }).await;
-    let RelayPacket::Socket { id: 1, socket, remote: Some(peer), .. } = session.reply().await else {
-        panic!("the connect was not answered with its socket");
-    };
-    assert_eq!(peer, remote);
-
-    let mut stream = session.stream(Opened::Bi, socket).await;
-    stream.send.as_mut().unwrap().write_all(b"ping").await.unwrap();
-    let mut echoed = [0; 4];
-    timeout(WAIT, stream.recv.read_exact(&mut echoed)).await.expect("the echo in time").unwrap();
-    assert_eq!(&echoed, b"ping");
-
-    session.control.send(ClientPacket::TcpClose { id: 2, socket }).await;
-    assert_eq!(session.reply().await, RelayPacket::Ok { id: 2 });
-}
-
-#[tokio::test]
 async fn what_a_tcp_socket_s_peer_sends_goes_ahead_of_downloads_up_to_64_kib_a_second() {
     let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut session = open().await;

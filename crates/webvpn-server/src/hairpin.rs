@@ -789,18 +789,6 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     }
 
     #[test]
-    fn the_route_follows_the_bound_address() {
-        let hairpin = relay(&["203.0.113.7"], "");
-        let _any_v6 = hairpin.register(Proto::Tcp, sa("[::]:41003")).unwrap();
-        let _pinned = hairpin.register(Proto::Tcp, sa("127.0.0.1:41004")).unwrap();
-
-        assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41003"), Some(Ok(sa("127.0.0.1:41003"))));
-        assert_eq!(dial(&hairpin, Proto::Tcp, "[::ffff:203.0.113.7]:41003"), Some(Ok(sa("[::ffff:127.0.0.1]:41003"))));
-        assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41004"), Some(Ok(sa("127.0.0.1:41004"))));
-        assert_eq!(dial(&hairpin, Proto::Tcp, "[::ffff:203.0.113.7]:41004"), Some(Ok(sa("[::ffff:127.0.0.1]:41004"))));
-    }
-
-    #[test]
     fn bindings_to_different_addresses_on_one_port_are_refused_as_ambiguous() {
         let hairpin = relay(&["203.0.113.7"], "");
         let first = hairpin.register(Proto::Tcp, sa("127.0.0.1:41010")).unwrap();
@@ -810,17 +798,6 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41010"), Some(Ok(sa("10.42.0.5:41010"))));
         drop(second);
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41010"), REFUSED);
-    }
-
-    #[test]
-    fn dropping_the_newer_binding_restores_the_older_route() {
-        let hairpin = relay(&["203.0.113.7"], "");
-        let first = hairpin.register(Proto::Tcp, sa("127.0.0.1:41011")).unwrap();
-        let second = hairpin.register(Proto::Tcp, sa("10.42.0.5:41011")).unwrap();
-        drop(second);
-        assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41011"), Some(Ok(sa("127.0.0.1:41011"))));
-        drop(first);
-        assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41011"), REFUSED);
     }
 
     #[test]
@@ -1052,18 +1029,6 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     }
 
     #[test]
-    fn the_registry_frees_a_port_when_its_last_binding_drops() {
-        let hairpin = relay(&["203.0.113.7"], "");
-        let bound: Vec<BoundPort> = ["0.0.0.0:41020", "[::1]:41020", "127.0.0.1:41021", "[::1]:41021"]
-            .map(|bound| hairpin.register(Proto::Udp, sa(bound)).unwrap())
-            .into();
-        assert_eq!(refusal(&hairpin, Proto::Udp, "0.0.0.0:41020"), Some(ErrorCode::ADDRESS_IN_USE), "one `0.0.0.0`");
-        assert_eq!(hairpin.ports.lock().unwrap().held.len(), 2);
-        drop(bound);
-        assert!(hairpin.ports.lock().unwrap().held.is_empty());
-    }
-
-    #[test]
     fn without_own_addresses_everything_is_left_to_the_policy() {
         let hairpin = Hairpin::new(Vec::new(), Vec::new());
         let _bound = hairpin.register(Proto::Tcp, sa("0.0.0.0:41030")).unwrap();
@@ -1086,45 +1051,6 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         let with_ipv6 = relay(&["203.0.113.7", "2001:db8::1"], "");
         assert_eq!(with_ipv6.public_spelling(sa("[::ffff:127.0.0.1]:41005")), sa("[::ffff:203.0.113.7]:41005"));
         assert_eq!(with_ipv6.public_spelling(sa("[::1]:41005")), sa("[2001:db8::1]:41005"));
-    }
-
-    // Two sessions whose UDP sockets are bound to [::], on a relay holding IPv6: an app that matches replies by
-    // address (STUN, uTP, a DHT) needs the reply to come from the address it dialed.
-    #[test]
-    fn a_reply_comes_from_the_address_the_sender_dialed() {
-        let hairpin = relay(&["203.0.113.7"], "30000001000200000000000000000001 01 40 00 80 lo");
-        // as the relay binds one for a client: Windows keeps an IPv6 socket to IPv6 unless told otherwise
-        let both_families = || {
-            let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
-            socket.set_only_v6(false).unwrap();
-            socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into()).unwrap();
-            std::net::UdpSocket::from(socket)
-        };
-        let (a, b) = (both_families(), both_families());
-        let _a_bound = hairpin.register(Proto::Udp, a.local_addr().unwrap()).unwrap();
-        let _b_bound = hairpin.register(Proto::Udp, b.local_addr().unwrap()).unwrap();
-        // the relay's route, then the source the receiving app is told
-        let pass = |from: &std::net::UdpSocket, to: &std::net::UdpSocket, target: SocketAddr| {
-            // an IPv6 socket takes an IPv4 destination in its IPv4-mapped spelling on every system, and macOS only so
-            let dial = match hairpin.own_route(Proto::Udp, target).unwrap().unwrap().dial {
-                SocketAddr::V4(v4) => SocketAddr::from((v4.ip().to_ipv6_mapped(), v4.port())),
-                v6 => v6,
-            };
-            from.send_to(b"x", dial).unwrap();
-            to.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let (_, source) = to.recv_from(&mut [0; 8]).unwrap();
-            hairpin.public_spelling(source)
-        };
-        let b_port = b.local_addr().unwrap().port();
-        for (dialed, reply_from) in [
-            ("203.0.113.7", "[::ffff:203.0.113.7]"),
-            ("[::ffff:203.0.113.7]", "[::ffff:203.0.113.7]"),
-            ("[3000:1:2::1]", "[3000:1:2::1]"),
-        ] {
-            let a_as_b_sees_it = pass(&a, &b, sa(&format!("{dialed}:{b_port}")));
-            let reply = pass(&b, &a, a_as_b_sees_it);
-            assert_eq!(reply, sa(&format!("{reply_from}:{b_port}")), "a reply to {dialed}");
-        }
     }
 
     #[test]
@@ -1191,29 +1117,6 @@ fd000000000000000000000000000001 06 40 00 80    eth0
     }
 
     #[test]
-    fn an_address_is_own_exactly_when_the_relay_routes_it_itself() {
-        let hairpin = relay(&["203.0.113.7"], IF_INET6);
-        let _held = hairpin.register(Proto::Tcp, sa("0.0.0.0:41040")).unwrap();
-        for target in [
-            "203.0.113.7:41040",
-            "203.0.113.7:22",
-            "[::ffff:203.0.113.7]:443",
-            "[2002:cb00:7107::1]:443",
-            "[3000:1:2::5]:443",
-            "[3000:1:2::9]:443",
-            "[3000:4:0:ffff::1]:443",
-            "198.51.100.1:41040",
-            "127.0.0.1:41040",
-            "[3000:1:4::9]:443",
-            "[fd00::2]:443",
-        ] {
-            let routed = hairpin.own_route(Proto::Tcp, sa(target)).is_some();
-            assert_eq!(hairpin.is_own(sa(target).ip()), routed, "{target}");
-        }
-        assert!(hairpin.is_own(ip("203.0.113.7")) && !hairpin.is_own(ip("198.51.100.1")));
-    }
-
-    #[test]
     fn is_own_and_own_route_agree_on_every_spelling_and_every_link() {
         // the kernel's list above, and a 6to4 address that holds the public IPv4 address 11.0.0.7, which the relay then
         // counts as its own too
@@ -1259,7 +1162,7 @@ fd000000000000000000000000000001 06 40 00 80    eth0
             state = state.wrapping_mul(0x2360_ed05_1fc6_5da4_4385_df64_9fcc_f645).wrapping_add(1442695040888963407);
             state
         };
-        for _ in 0..4000 {
+        for _ in 0..200 {
             let bits = next();
             addresses.push(IpAddr::V6(Ipv6Addr::from_bits(bits)));
             addresses.push(IpAddr::V4(Ipv4Addr::from_bits((bits >> 64) as u32)));

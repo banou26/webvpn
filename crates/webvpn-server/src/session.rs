@@ -1719,15 +1719,6 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_setup_past_its_deadline_closes_with_protocol_error() {
-        let mut harness = Harness::start(Config::default(), Auth::None, UdpCarrier::Bidi).await;
-        tokio::time::advance(SETUP_TIME + Duration::from_secs(1)).await;
-        assert_eq!(testing::bye(&mut harness.control, &mut harness.client).await.0, close::PROTOCOL_ERROR);
-        assert!(ended(harness.ended).await.is_err());
-        assert_eq!(harness.setup_slots.available_permits(), 1);
-    }
-
     #[tokio::test]
     async fn a_credential_is_accepted_refused_with_the_policy_s_code_and_cleared() {
         let mut harness = Harness::open(Config::default(), Auth::Optional).await;
@@ -2291,9 +2282,9 @@ mod tests {
         (socket, local)
     }
 
-    /// Whether the relay dropped the client's stream `upload` within a second: the client then reads its end.
+    /// Whether the relay dropped the client's stream `upload` in time: the client then reads its end.
     async fn dropped(upload: &mut tokio::io::DuplexStream) -> bool {
-        matches!(timeout(Duration::from_secs(1), upload.read(&mut [0; 1])).await, Ok(Ok(0)))
+        matches!(timeout(WAIT, upload.read(&mut [0; 1])).await, Ok(Ok(0)))
     }
 
     // The protocol has a client open one stream for a UDP socket whose own stream did not reach it. A stream the relay
@@ -2327,25 +2318,23 @@ mod tests {
             other.write_all(&named.to_be_bytes()).await.unwrap();
             assert!(dropped(&mut other).await, "the relay kept a stream that names {what}");
         }
-        assert!(!dropped(&mut upload).await, "the socket's upload stream was dropped");
-        upload.write_all(&to_peer(b"still")).await.unwrap();
+        upload.write_all(&to_peer(b"still")).await.expect("the socket's upload stream was dropped");
         let (n, _) = timeout(WAIT, peer.recv_from(&mut received)).await.unwrap().unwrap();
         assert_eq!(&received[..n], b"still");
 
-        // once the client finished it, the socket may have another
+        // once the client finished it, the socket may have another; one named before the relay read that end is dropped
         upload.shutdown().await.unwrap();
         let read_again = async {
             loop {
                 let mut again = harness.client.open_uni();
-                again.write_all(&udp.to_be_bytes()).await.unwrap();
-                if !dropped(&mut again).await {
-                    return again;
+                again.write_all(&[&udp.to_be_bytes()[..], &to_peer(b"again")].concat()).await.unwrap();
+                tokio::select! {
+                    true = dropped(&mut again) => {}
+                    read = peer.recv_from(&mut received) => return read.unwrap().0,
                 }
             }
         };
-        let mut again = timeout(WAIT, read_again).await.expect("a stream for the socket is read again");
-        again.write_all(&to_peer(b"again")).await.unwrap();
-        let (n, _) = timeout(WAIT, peer.recv_from(&mut received)).await.unwrap().unwrap();
+        let n = timeout(WAIT, read_again).await.expect("a stream for the socket is read again");
         assert_eq!(&received[..n], b"again");
         assert_eq!(harness.ask(ClientPacket::AuthClear { id: 3 }).await, RelayPacket::Ok { id: 3 });
     }

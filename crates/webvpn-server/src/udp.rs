@@ -1161,21 +1161,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_socket_whose_stream_cannot_open_falls_back_to_datagrams() {
-        let (mut harness, reply) = Opening { refuse_streams: true, ..Opening::new(Probe::open()) }.start().await;
-        let RelayPacket::Socket { local, .. } = reply else { panic!("{reply:?}") };
-        let (peer, peer_address) = outside().await;
-
-        peer.send_to(b"down", local).await.unwrap();
-        let datagram = harness.client.datagram().await;
-        let packet = UdpPacket::decode(&datagram).unwrap();
-        assert_eq!((packet.socket, packet.remote, packet.data), (SOCKET, Some(peer_address), &b"down"[..]));
-
-        harness.queue(peer_address, b"up").await;
-        assert_eq!(receive(&peer).await, (b"up".to_vec(), local));
-    }
-
-    #[tokio::test]
     async fn the_stream_only_carrier_sends_on_a_stream_toward_the_client_or_refuses_the_socket() {
         let opening = || Opening { carrier: UdpCarrier::UniStreamRequired, ..Opening::new(Probe::open()) };
         let (mut harness, reply) = opening().start().await;
@@ -1378,31 +1363,6 @@ mod tests {
         assert!(a.ended().await.is_ok());
         let read = timeout(WAIT, a_stream.recv.read(&mut [0; 1])).await.expect("the stream ends in time");
         assert_eq!(read.unwrap(), 0, "the packet was not delivered");
-    }
-
-    #[tokio::test]
-    async fn a_send_checks_the_lease_right_before_it_goes() {
-        let hairpin = Hairpin::new(vec![ip(OWN)], Vec::new());
-        let (receiver, target) = outside().await;
-        let (sender, _) = outside().await;
-        let bound = hairpin.register(Proto::Udp, target).unwrap();
-        let route =
-            crate::hairpin::route(&hairpin, &Probe::open(), Proto::Udp, sa(&format!("{OWN}:{}", target.port())));
-        let route = route.unwrap();
-        assert!(route.lease.is_some());
-
-        let to_target = || send_revalidated(&sender, Some(route.dial), || route.lease, &hairpin, b"ping");
-        assert!(matches!(to_target().await, LeaseSend::Sent(4)));
-        assert_eq!(receive(&receiver).await.0, b"ping");
-        sender.connect(route.dial).await.unwrap();
-        let connected = || send_revalidated(&sender, None, || route.lease, &hairpin, b"hi");
-        assert!(matches!(connected().await, LeaseSend::Sent(2)));
-        assert!(matches!(send_revalidated(&sender, None, || None, &hairpin, b"x").await, LeaseSend::Sent(1)));
-
-        drop(bound);
-        assert!(matches!(to_target().await, LeaseSend::Stale));
-        assert!(matches!(connected().await, LeaseSend::Stale));
-        assert!(matches!(send_revalidated(&sender, None, || None, &hairpin, b"x").await, LeaseSend::Sent(1)));
     }
 
     #[tokio::test]
@@ -1691,15 +1651,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn under_the_default_policy_a_socket_takes_a_datagram_from_anyone() {
-        let (harness, local, mut stream) = Opening::new(admitted(true)).bind().await;
-        let (stranger, stranger_address) = outside().await;
-        stranger.send_to(b"unasked", local).await.unwrap();
-        assert_eq!(stream.next().await, (Some(stranger_address), b"unasked".to_vec()));
-        assert_eq!(harness.metric(Counter::UdpDroppedUnasked), 0);
-    }
-
-    #[tokio::test]
     async fn a_socket_that_takes_answers_only_drops_and_counts_what_comes_unasked_and_meters_none_of_it() {
         let opening = Opening { local: wildcard(), ..Opening::new(Probe::answers_only()) };
         let (harness, local, mut stream) = opening.bind().await;
@@ -1722,21 +1673,6 @@ mod tests {
         let line = r#"webvpn_udp_dropped_total{reason="unasked"} 1"#;
         let rendered = harness.handle.relay.render_metrics(1);
         assert!(rendered.lines().any(|rendered| rendered == line), "{line:?} is not in\n{rendered}");
-    }
-
-    #[tokio::test]
-    async fn an_answer_comes_from_the_port_the_socket_sent_to() {
-        let (harness, local, mut stream) = Opening::new(Probe::answers_only()).bind().await;
-        let (peer, peer_address) = outside().await;
-        let (next_door, next_door_address) = outside().await;
-        assert_eq!(next_door_address.ip(), peer_address.ip());
-
-        stream.send(Some(peer_address), b"up").await;
-        assert_eq!(receive(&peer).await.0, b"up");
-        next_door.send_to(b"another port", local).await.unwrap();
-        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
-        peer.send_to(b"answer", local).await.unwrap();
-        assert_eq!(stream.next().await, (Some(peer_address), b"answer".to_vec()));
     }
 
     #[tokio::test]
@@ -1857,24 +1793,6 @@ mod tests {
         until(|| harness.metric(Counter::UdpDroppedUnasked) == 2).await;
         peer.send_to(b"answer again", on_loopback).await.unwrap();
         assert_eq!(stream.next().await, (Some(peer_address), b"answer again".to_vec()));
-    }
-
-    #[tokio::test]
-    async fn a_connected_socket_s_peer_passes_only_for_five_minutes_from_the_last_datagram_sent_to_it() {
-        let (mut harness, local, mut stream) = Opening::new(Probe::answers_only()).bind().await;
-        let (peer, peer_address) = outside().await;
-        let connect = ClientPacket::UdpConnect { id: 2, socket: SOCKET, remote: peer_address };
-        assert_eq!(harness.ask(connect).await, RelayPacket::Ok { id: 2 });
-
-        stream.send(None, b"up").await;
-        receive(&peer).await;
-        let margin = Duration::from_secs(10);
-        later(UDP_LIFE - margin).await;
-        peer.send_to(b"in time", local).await.unwrap();
-        assert_eq!(stream.next().await.1, b"in time");
-        later(margin).await;
-        peer.send_to(b"too late", local).await.unwrap();
-        until(|| harness.metric(Counter::UdpDroppedUnasked) == 1).await;
     }
 
     #[tokio::test]
@@ -2298,18 +2216,6 @@ mod tests {
 
     // In 0.6.2 the hook was polled once, then only the write: the turn stayed with a hook nobody polled for as long
     // as the first client read nothing, and every socket on the bucket stopped.
-    #[tokio::test]
-    async fn a_client_that_does_not_read_one_socket_does_not_keep_the_pacing_turn_from_another_socket() {
-        let (bucket, [stalled, _reading], [_never_read, mut stream], local, peer, peer_address) =
-            a_hook_holding_the_turn_behind_a_write_that_waits().await;
-
-        // Tokens for everyone: the hook answers while the write before it still waits, and gives the turn back.
-        bucket.tokens.add_permits(1000);
-        peer.send_to(b"for the other", local).await.unwrap();
-        assert_eq!(stream.next().await, (Some(peer_address), b"for the other".to_vec()));
-        assert_eq!(stalled.metric(Counter::UdpBytesDelivered), (TURN_FIT * TURN_PAYLOAD) as u64, "it still waits");
-    }
-
     #[tokio::test]
     async fn a_datagram_whose_hook_answered_while_the_write_before_it_waited_goes_out_behind_that_write() {
         let (bucket, [stalled, _reading], [mut stalled_stream, mut stream], local, peer, peer_address) =

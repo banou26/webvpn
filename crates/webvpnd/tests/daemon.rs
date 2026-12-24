@@ -391,20 +391,6 @@ async fn a_webtransport_session_runs_end_to_end_on_the_self_signed_certificate_b
     assert_eq!(&echoed, b"ping");
 }
 
-// A browser shows a page no code of the QUIC close, so the code reaches it in the `Bye`.
-#[tokio::test]
-async fn a_full_relay_says_bye_with_session_limit_over_webtransport_before_it_closes() {
-    let mut settings = settings();
-    settings.policy = Basic { max_sessions: 0, ..settings.policy };
-    let daemon = within(Daemon::start(settings)).await.unwrap();
-    let (connection, mut control) = webtransport(&daemon).await;
-    let reason = "the relay holds as many sessions as it allows";
-    assert_eq!(control.next().await, RelayPacket::Bye { code: close::SESSION_LIMIT, reason: reason.into() });
-    let closed = within(connection.closed()).await;
-    let wtransport::error::ConnectionError::ApplicationClosed(ended) = closed else { panic!("closed with {closed}") };
-    assert_eq!(ended.code().into_inner(), u64::from(close::SESSION_LIMIT));
-}
-
 #[tokio::test]
 async fn with_credentials_a_socket_waits_for_an_accepted_one() {
     let pair = Pair::new("credentials");

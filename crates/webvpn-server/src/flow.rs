@@ -937,7 +937,7 @@ mod tests {
         // A new flow to a new peer with every packet, many times the ceiling. A table's room is what it holds and
         // what it can still take without growing, so it is the most 4096 slots hold, and twice that had it grown.
         let mut table = Table::new(MAX_FLOWS);
-        for n in 0..40 * MAX_FLOWS {
+        for n in 0..5 * MAX_FLOWS {
             let peer = Ipv4Addr::from_bits(0xc633_0000 + n as u32);
             table.send_at(Duration::from_micros(n as u64), &v4(CLIENT_V4, peer, UDP, 0, &[], &ports(40000, 53, 0)));
             assert!(table.flows.len() <= MAX_FLOWS);

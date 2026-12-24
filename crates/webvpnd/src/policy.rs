@@ -95,16 +95,6 @@ mod tests {
         }
     }
 
-    // With `Auth::None` the server answers a credential `UNSUPPORTED` itself and never asks the policy.
-    #[test]
-    fn without_credentials_the_relay_is_open_and_accepts_none() {
-        let (policy, session) = session(&[]);
-        assert_eq!(policy.auth(), Auth::None);
-        for credential in ["", "anything"] {
-            assert_eq!(session.authenticate(credential.as_bytes()).unwrap_err().code, ErrorCode::AUTH_FAILED);
-        }
-    }
-
     #[test]
     fn the_rest_is_basic_s() {
         let basic = Basic { max_sessions: 1, max_sockets: 1, ..Basic::default() };

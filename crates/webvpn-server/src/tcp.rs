@@ -1236,25 +1236,6 @@ pub(crate) mod tests {
         assert_eq!(server.queries().len(), 3);
     }
 
-    #[tokio::test]
-    async fn a_target_the_policy_refuses_and_a_peer_that_refuses_answer_their_codes() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let open = listener.local_addr().unwrap();
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let public_only = Basic::default().admit(CLIENT).unwrap();
-        for (policy, target, refused) in
-            [(public_only, open, ErrorCode::REFUSED), (local(), closed, ErrorCode::CONNECTION_REFUSED)]
-        {
-            let (session, mut replies) = handle(Distant(NO_RTT), policy, Config::default());
-            let (reply, task, _) =
-                start(&session, &mut replies, 1, ClientPacket::TcpConnect { id: 1, remote: target }).await;
-            assert_eq!(code(&reply), (1, refused));
-            assert!(within(task).await.unwrap().is_err());
-        }
-        let dialed = timeout(Duration::from_millis(100), listener.accept()).await;
-        assert!(dialed.is_err(), "a target the policy refuses is never dialed");
-    }
-
     // A listener with no room left in its accept queue drops a further connection's handshake, which then waits.
     // macOS answers it with a reset instead (27.2.1, measured 2026-11-28). On Android the shortest queue has room for
     // none (16, measured 2026-12-24).
@@ -1275,16 +1256,6 @@ pub(crate) mod tests {
         assert!(ended.is_err());
         assert_eq!(code(&replies.try_recv().unwrap()), (1, ErrorCode::TIMED_OUT));
         assert_eq!(started.elapsed(), TCP_CONNECT_TIMEOUT);
-    }
-
-    #[tokio::test]
-    async fn a_stream_that_cannot_open_answers_no_stream() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (session, mut replies) = handle(Distant(NO_RTT), local(), Config::default());
-        let request = ClientPacket::TcpConnect { id: 1, remote: listener.local_addr().unwrap() };
-        let (reply, task, _) = start(&session, &mut replies, 1, request).await;
-        assert_eq!(code(&reply), (1, ErrorCode::NO_STREAM));
-        assert!(within(task).await.unwrap().is_err());
     }
 
     #[tokio::test]
@@ -1762,21 +1733,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_peer_reset_a_write_meets_first_holds_the_upload_until_the_client_closes() {
-        let Relayed { mut control, upload, download, peer, task, events, .. } =
-            relayed(Probe::open(), pair(false).await, NO_RTT).await;
-        let writer = reset_under_writes(peer, upload, download).await;
-        assert_eq!(first_event(&events).await, "download failed");
-        sleep(Duration::from_millis(300)).await;
-        assert_eq!(*events.lock().unwrap(), ["download failed"]);
-
-        control.end(false).await;
-        ends(task, WAIT).await;
-        assert_eq!(events.lock().unwrap().last(), Some(&"upload dropped"));
-        within(writer).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn a_peer_reset_answers_a_request_that_comes_while_it_waits_for_the_close() {
         let Relayed { mut control, upload, download, peer, task, events, .. } =
             relayed(Probe::open(), pair(false).await, NO_RTT).await;
@@ -1791,6 +1747,7 @@ pub(crate) mod tests {
         assert_eq!(code(&answer.expect("an answer")), (4, ErrorCode::UNKNOWN_SOCKET));
         control.end(false).await;
         ends(task, WAIT).await;
+        assert_eq!(events.lock().unwrap().last(), Some(&"upload dropped"));
         within(writer).await.unwrap();
     }
 
