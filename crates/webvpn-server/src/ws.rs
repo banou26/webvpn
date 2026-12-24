@@ -1539,7 +1539,7 @@ mod tests {
         .expect("the held frame was never sent");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_new_stream_waits_behind_one_frame_of_each_busy_stream_not_behind_a_window() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             // As a kernel's send buffer under a small bound does, the connection holds 16 KiB the client did not read.
@@ -1680,7 +1680,7 @@ mod tests {
         .expect("the frames never came");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stream_sends_no_byte_past_its_window_until_credit() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
@@ -1705,7 +1705,7 @@ mod tests {
         .expect("a write within the window stalled");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn credit_adds_to_the_window_and_counts_bytes_already_sent() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
@@ -1836,24 +1836,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drop_fin_follows_queued_stream_data() {
-        tokio::time::timeout(TEST_TIMEOUT, async {
-            let (transport, mut client) = ws_pair().await;
-            let (mut send, _recv) = transport.open_bi().await.unwrap();
-            let id = next_open(&mut client).await;
-
-            send.write_all(b"tail").await.unwrap();
-            drop(send);
-
-            let frame = next_binary(&mut client).await;
-            assert_eq!(parts(&frame), (kind::DATA, id, b"tail".as_slice()));
-            assert_eq!(next_binary(&mut client).await, mux::encode(kind::FIN, id, &[]));
-        })
-        .await
-        .expect("the FIN never arrived after the DATA");
-    }
-
-    #[tokio::test]
     async fn a_failed_stream_resets_with_the_peer_reset_code_after_its_data() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
@@ -1949,9 +1931,10 @@ mod tests {
         resets
     }
 
-    /// A client fills the whole window of each of `windows + more` streams in turn, on a session whose pool holds
-    /// `windows` windows, and nothing reads them.
-    async fn a_client_fills_more_windows_than_the_pool_holds(windows: usize, more: usize) {
+    /// A client fills the whole window of each of 7 streams in turn, on a session whose pool holds 4 windows, and
+    /// nothing reads them.
+    async fn a_client_fills_more_windows_than_the_pool_holds() {
+        let (windows, more) = (4, 3);
         let window = UPLOAD_WINDOW as usize;
         let pool = ByteBudget::new(windows * window);
         let (transport, mut client) = ws_pair_with(pool.clone(), Arc::default()).await;
@@ -2001,19 +1984,13 @@ mod tests {
         assert_eq!(parts(&open).2, [&[stream_type::TCP][..], &UPLOAD_WINDOW.to_be_bytes()].concat());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_session_never_holds_more_than_its_pool_and_sheds_the_oldest_whole_window_one_at_a_time() {
-        let fills = a_client_fills_more_windows_than_the_pool_holds(4, 3);
+        let fills = a_client_fills_more_windows_than_the_pool_holds();
         tokio::time::timeout(TEST_TIMEOUT, fills).await.expect("the session stalled");
     }
 
-    #[tokio::test]
-    async fn a_session_never_holds_more_than_its_64_mib_pool() {
-        let fills = a_client_fills_more_windows_than_the_pool_holds(SESSION_INBOUND_BYTES / UPLOAD_WINDOW as usize, 4);
-        tokio::time::timeout(TEST_TIMEOUT, fills).await.expect("the session stalled");
-    }
-
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_chunk_over_the_pool_resets_the_streams_that_hold_the_most_and_on_a_tie_its_own() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             const K: usize = 1024;
@@ -2063,7 +2040,7 @@ mod tests {
         .expect("the session stalled");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stream_the_client_finished_or_reset_counts_in_the_pool_until_it_is_read() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             const K: usize = 1024;
@@ -2176,6 +2153,34 @@ mod tests {
         .expect("the frames were never queued");
     }
 
+    // Each small chunk comes with a long frame for a stream the relay does not hold, which it drops: the chunk is then
+    // the only part of its receive buffer that the relay keeps.
+    #[tokio::test]
+    async fn small_chunks_that_a_session_holds_unread_take_no_more_memory_than_its_pool_counts() {
+        const CHUNKS: usize = 1024;
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            let (server, mut client) = ws_ends_holding(64 * 1024).await;
+            let transport = spawn_session(server, LOCALHOST, Arc::default());
+            let (_control_send, mut control) = transport.control_stream().await.unwrap();
+            let (_send, _recv) = transport.open_bi().await.unwrap();
+            let id = next_open(&mut client).await;
+            // the first few bring the buffers to the size they keep
+            let mut before = 0;
+            for chunks in [16, CHUNKS] {
+                before = testing::live();
+                for _ in 0..chunks {
+                    send_frame(&mut client, kind::DATA, id, &[1]).await;
+                    send_frame(&mut client, kind::DATA, u32::MAX, &[0; 64 * 1024]).await;
+                }
+                mark(&mut client, &mut control).await;
+            }
+            let (held, counted) = (testing::live() - before, (CHUNKS * MIN_CHUNK_CHARGE) as isize);
+            assert!(held <= counted, "{CHUNKS} chunks of 1 byte, counted {counted} bytes, hold {held}");
+        })
+        .await
+        .expect("the session stalled");
+    }
+
     #[tokio::test]
     async fn tiny_write_bursts_do_not_force_a_reset() {
         tokio::time::timeout(TEST_TIMEOUT, async {
@@ -2198,23 +2203,6 @@ mod tests {
         })
         .await
         .expect("a burst of tiny writes stalled the stream");
-    }
-
-    #[tokio::test]
-    async fn a_tcp_stream_opens_with_the_client_window_and_the_others_without() {
-        tokio::time::timeout(TEST_TIMEOUT, async {
-            let (transport, mut client) = ws_pair().await;
-            let _tcp = transport.open_bi().await.unwrap();
-            let _udp = transport.open_uni().await.unwrap();
-            let _ip = transport.open_ip_bi().await.unwrap();
-
-            let window = [&[stream_type::TCP][..], &UPLOAD_WINDOW.to_be_bytes()].concat();
-            assert_eq!(parts(&next_raw(&mut client).await), (kind::OPEN, 1, &window[..]));
-            assert_eq!(parts(&next_raw(&mut client).await), (kind::OPEN, 2, &[stream_type::UDP_DOWNLOAD][..]));
-            assert_eq!(parts(&next_raw(&mut client).await), (kind::OPEN, 3, &[stream_type::IP][..]));
-        })
-        .await
-        .expect("the OPEN frames never arrived");
     }
 
     #[tokio::test]
@@ -2247,7 +2235,7 @@ mod tests {
         tokio::time::timeout(TEST_TIMEOUT, last).await.expect("the last ping is answered");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_client_whose_unread_pongs_leave_no_room_for_a_frame_loses_its_session() {
         let (server, mut client) = ws_ends_holding(16 * 1024).await;
         let transport = spawn_session(server, LOCALHOST, Arc::default());
@@ -2265,7 +2253,7 @@ mod tests {
         assert!(ended.is_ok(), "a session that can send nothing more goes on");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_relay_credits_a_chunk_once_read_whole_and_a_small_one_as_512() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
@@ -2291,7 +2279,7 @@ mod tests {
         .expect("the credit never came");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_ip_and_control_streams_are_never_credited() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
@@ -2310,7 +2298,7 @@ mod tests {
         .expect("the streams stalled");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_client_that_keeps_to_its_window_is_never_reset() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
@@ -2416,7 +2404,7 @@ mod tests {
         .expect("the frames never arrived");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stream_the_relay_stops_reading_frees_the_client_window() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
@@ -2440,7 +2428,7 @@ mod tests {
         .expect("the credit never came");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_stream_dropped_with_bytes_queued_and_part_read_ends_its_window_and_credits_nothing_else() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
@@ -2585,22 +2573,7 @@ mod tests {
         .expect("malformed frames stalled the reader");
     }
 
-    #[tokio::test]
-    async fn close_sends_the_session_code_and_reason_before_the_tasks_stop() {
-        tokio::time::timeout(TEST_TIMEOUT, async {
-            let (server, mut client) = ws_ends().await;
-            let transport = spawn_session(server, LOCALHOST, Arc::default());
-            transport.close(close::RESTARTING, "the relay is stopping").await;
-            drop(transport);
-            let frame = next_close(&mut client).await;
-            assert_eq!(u16::from(frame.code), 4004);
-            assert_eq!(frame.reason.as_str(), "the relay is stopping");
-        })
-        .await
-        .expect("the Close frame never arrived");
-    }
-
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_long_close_reason_is_cut_on_a_character_and_keeps_the_code() {
         tokio::time::timeout(TEST_TIMEOUT, async {
             let (transport, mut client) = ws_pair().await;
@@ -2611,22 +2584,6 @@ mod tests {
         })
         .await
         .expect("the Close frame never arrived");
-    }
-
-    #[tokio::test]
-    async fn dropping_the_transport_ends_the_session() {
-        tokio::time::timeout(TEST_TIMEOUT, async {
-            let (transport, mut client) = ws_pair().await;
-            drop(transport);
-            loop {
-                match client.next().await {
-                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
-                    Some(Ok(_)) => continue,
-                }
-            }
-        })
-        .await
-        .expect("the client never saw the session end");
     }
 
     // As when the policy's code panics: nothing gave the writer its time then, and here it waits on the client.

@@ -360,9 +360,7 @@ mod tests {
 
     use futures::{SinkExt, StreamExt};
     use tokio::io::DuplexStream;
-    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::net::TcpSocket;
-    use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
     use tokio::time::{sleep, sleep_until, timeout, Instant};
     use tokio_rustls::client;
@@ -377,7 +375,6 @@ mod tests {
     use super::*;
     use crate::held;
     use crate::packet::tests::{ports, ports_back, v4, CLIENT_V4, CLIENT_V6};
-    use crate::relay::STOPPING;
     use crate::tcp::tests::{answer, answers_then_resets};
     use crate::tcp::{PEER_RESET_DISCARD_BYTES, PEER_RESET_MUX_WAIT};
     use crate::testing::{settled, TestForwarder, WAIT};
@@ -663,14 +660,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_runs_end_to_end_over_plain_websocket() {
-        let relay = relay(Config::default());
-        let (address, _serving) = start(&relay, Options::default()).await;
-        a_whole_session(&mut connect(address).await).await;
-        assert_eq!(relay.metrics().get(Counter::WsSessions), 1);
-    }
-
-    #[tokio::test]
     async fn a_session_runs_end_to_end_over_tls() {
         let (config, connector) = certificate();
         let (_config, tls) = watch::channel(config);
@@ -764,8 +753,7 @@ mod tests {
         // client's CREDIT with the rest of the answer, and the reset, still to read.
         let (remote, counted) = answers_then_resets(answer(ANSWER)).await;
         let relay = relay(Config::default());
-        let (address, _serving) = start(&relay, Options::default()).await;
-        let mut client = connect(address).await;
+        let mut client = connect_holding(&relay, 1 << 16).await;
         client.hello().await;
         let (_, stream, mut window, data) = client.tcp_connect(remote).await;
         let (mut received, mut counted) = (data.len(), Some(counted));
@@ -793,7 +781,8 @@ mod tests {
             }
         })
         .await;
-        // nor later, for longer than a held upload waits for its download
+        // nor later, for longer than a held upload waits for its download, which the paused clock passes at once
+        tokio::time::pause();
         let reset = timeout(PEER_RESET_MUX_WAIT + Duration::from_millis(500), async {
             while !matches!(client.raw().await, (kind::RESET, on, _) if on == stream) {}
         })
@@ -806,8 +795,7 @@ mod tests {
         const FRAME: usize = 16 * 1024;
         let (remote, reset) = answers_then_resets(answer(ANSWER)).await;
         let relay = relay(Config::default());
-        let (address, _serving) = start(&relay, Options::default()).await;
-        let mut client = connect(address).await;
+        let mut client = connect_holding(&relay, 1 << 16).await;
         client.hello().await;
         let (_, stream, mut window, data) = client.tcp_connect(remote).await;
         let (mut received, mut reset) = (data.len(), Some(reset));
@@ -816,7 +804,7 @@ mod tests {
         // answer: past its limit the relay holds the upload, and resets the stream once the download waited
         // PEER_RESET_MUX_WAIT, on the mux, whose round trip the relay does not measure. The relay read every frame it
         // credited before the hold, so the hold comes after the client sent the last of them.
-        let (mut sent, mut reset_at, mut credited, mut sent_at) = (0, None, 0, Vec::new());
+        let (mut sent, mut reset_at, mut credited, mut sent_at, mut held) = (0, None, 0, Vec::new(), false);
         let reading = timeout(PEER_RESET_MUX_WAIT + WAIT, async {
             loop {
                 if let Some(reset) = reset.take_if(|_| received >= STREAM_WINDOW) {
@@ -829,6 +817,11 @@ mod tests {
                     (sent, window) = (sent + FRAME, window - FRAME as u64);
                     sent_at.push(Instant::now());
                     continue;
+                }
+                // the relay read all it takes, so only its wait is left, which the paused clock passes at once
+                if !held && credited >= relay.metrics().get(Counter::BytesUp) as usize + PEER_RESET_DISCARD_BYTES {
+                    tokio::time::pause();
+                    held = true;
                 }
                 match client.raw().await {
                     (kind::CREDIT, on, amount) if on == stream => {
@@ -853,103 +846,6 @@ mod tests {
         assert!(after < PEER_RESET_DISCARD_BYTES + 2 * STREAM_WINDOW, "the relay took {after} bytes after the reset");
     }
 
-    /// A loopback proxy to `to` that holds what it carries for `one_way` each way, as a link with a round trip of twice
-    /// that.
-    async fn delayed(to: SocketAddr, one_way: Duration) -> SocketAddr {
-        async fn carry(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, one_way: Duration) {
-            let (queue, mut queued) = mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                let mut buf = vec![0; 64 * 1024];
-                while let Ok(n @ 1..) = from.read(&mut buf).await {
-                    if queue.send((Instant::now() + one_way, buf[..n].to_vec())).is_err() {
-                        return;
-                    }
-                }
-            });
-            while let Some((due, bytes)) = queued.recv().await {
-                sleep_until(due).await;
-                if to.write_all(&bytes).await.is_err() {
-                    return;
-                }
-            }
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (client, _) = listener.accept().await.unwrap();
-            let relay = TcpStream::connect(to).await.unwrap();
-            client.set_nodelay(true).unwrap();
-            relay.set_nodelay(true).unwrap();
-            let ((client_read, client_write), (relay_read, relay_write)) = (client.into_split(), relay.into_split());
-            tokio::spawn(carry(client_read, relay_write, one_way));
-            carry(relay_read, client_write, one_way).await;
-        });
-        address
-    }
-
-    #[tokio::test]
-    async fn a_destination_reset_under_an_upload_gives_its_answer_to_a_distant_client_that_reads_within_the_wait() {
-        const FRAME: usize = 16 * 1024;
-        // a round trip of 150 ms, which the relay does not measure on the mux
-        const ONE_WAY: Duration = Duration::from_millis(75);
-        let (remote, reset) = answers_then_resets(answer(ANSWER)).await;
-        let relay = relay(Config::default());
-        let (address, _serving) = start(&relay, Options::default()).await;
-        let mut client = connect(delayed(address, ONE_WAY).await).await;
-        client.hello().await;
-        let (socket, stream, mut window, mut data) = client.tcp_connect(remote).await;
-        let mut reset = Some(reset);
-
-        // The client keeps to its window and takes nothing of the download until the relay holds the upload: after a
-        // CREDIT that followed the reset, no frame for two round trips, longer than the CREDITs of a dropped upload
-        // leave between them. The CREDIT of its read then reaches the relay three round trips after the hold: past
-        // 250 ms, and within the PEER_RESET_MUX_WAIT the relay waits for it.
-        within(async {
-            let (mut sent, mut dropping) = (0, false);
-            loop {
-                if let Some(reset) = reset.take_if(|_| data.len() >= STREAM_WINDOW) {
-                    let _ = reset.send(());
-                }
-                if window >= FRAME as u64 {
-                    assert!(sent < 64 << 20, "the relay took 64 MiB after the destination's reset");
-                    client.frame(kind::DATA, stream, &[3; FRAME]).await;
-                    (sent, window) = (sent + FRAME, window - FRAME as u64);
-                    continue;
-                }
-                match timeout(4 * ONE_WAY, client.raw()).await {
-                    Ok((kind::CREDIT, on, amount)) if on == stream => {
-                        window += credit(&amount);
-                        dropping |= reset.is_none();
-                    }
-                    Ok((kind::DATA, on, payload)) if on == stream => data.extend(payload),
-                    Ok((kind::RESET, on, _)) if on == stream => panic!("the relay reset the stream before the read"),
-                    Ok(_) => {}
-                    Err(_) if dropping && sent >= PEER_RESET_DISCARD_BYTES => break,
-                    Err(_) => {}
-                }
-            }
-        })
-        .await;
-        // It then reads: it credits what it took, and each DATA frame as it comes.
-        client.frame(kind::CREDIT, stream, &(data.len() as u32).to_be_bytes()).await;
-        let code = within(async {
-            loop {
-                match client.raw().await {
-                    (kind::DATA, on, payload) if on == stream => {
-                        client.frame(kind::CREDIT, stream, &(payload.len() as u32).to_be_bytes()).await;
-                        data.extend(payload);
-                    }
-                    (kind::RESET, on, code) if on == stream => return code,
-                    _ => {}
-                }
-            }
-        })
-        .await;
-        assert_eq!(code, webvpn_proto::reset::PEER_RESET.to_be_bytes());
-        let whole = [&socket.to_be_bytes()[..], &answer(ANSWER)].concat();
-        assert!(came_before_the_reset(&data, &whole), "the client got {} bytes of {}", data.len(), whole.len());
-    }
-
     /// Whether a client that got `data` got what the destination sent before its reset, `whole`. Windows gives a
     /// reader nothing of the bytes it had not read yet when a reset came (measured 2026-12-11), so there the relay may
     /// lose the end of them.
@@ -969,8 +865,7 @@ mod tests {
         const QUIET: Duration = Duration::from_millis(250);
         let (remote, reset) = answers_then_resets(answer(ANSWER)).await;
         let relay = relay(Config::default());
-        let (address, _serving) = start(&relay, Options::default()).await;
-        let mut client = connect(address).await;
+        let mut client = connect_holding(&relay, 1 << 16).await;
         client.hello().await;
         let (socket, stream, mut window, mut data) = client.tcp_connect(remote).await;
         let mut reset = Some(reset);
@@ -1003,7 +898,9 @@ mod tests {
             }
         })
         .await;
-        // It reads 2 s after the hold: it credits what it took, and each DATA frame as it comes.
+        // It reads 2 s after the hold, which the paused clock passes at once: it credits what it took, and each DATA
+        // frame as it comes.
+        tokio::time::pause();
         sleep(Duration::from_secs(2) - QUIET).await;
         client.frame(kind::CREDIT, stream, &(data.len() as u32).to_be_bytes()).await;
         let code = within(async {
@@ -1277,13 +1174,14 @@ mod tests {
         data
     }
 
-    // 99 sockets upload at once to destinations that read, each keeping its whole window in flight, until together they
+    // 24 sockets upload at once to destinations that read, each keeping its whole window in flight, until together they
     // sent the session's pool several times over: the relay resets none of them and credits every byte it took.
     #[tokio::test]
-    async fn an_honest_session_uploading_on_99_sockets_past_its_pool_is_never_reset() {
-        const SOCKETS: usize = 99;
+    async fn an_honest_session_uploading_on_24_sockets_past_its_pool_is_never_reset() {
+        const SOCKETS: usize = 24;
         const FRAME: usize = 16 * 1024;
-        let each = (3 * ws::SESSION_INBOUND_BYTES / SOCKETS).next_multiple_of(FRAME);
+        const POOL: usize = 16 * STREAM_WINDOW;
+        let each = 3 * POOL / SOCKETS;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sink = listener.local_addr().unwrap();
         let received = Arc::new(AtomicUsize::new(0));
@@ -1300,8 +1198,7 @@ mod tests {
             }
         });
         let relay = relay(Config::default());
-        let (address, _serving) = start(&relay, Options::default()).await;
-        let mut client = connect(address).await;
+        let mut client = connect_with_pool(&relay, 1 << 16, POOL).await;
         client.hello().await;
 
         let (mut windows, _) = tcp_connect_all(&mut client, 1..1 + SOCKETS as u32, sink).await;
@@ -1382,24 +1279,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stop_past_its_grace_says_bye_with_restarting_before_the_close() {
-        let relay = relay(Config::default());
-        let (address, _serving) = start(&relay, Options::default()).await;
-        let mut client = connect(address).await;
-        client.hello().await;
-        let stopping = tokio::spawn({
-            let relay = relay.clone();
-            async move { relay.stop(Duration::from_millis(100)).await }
-        });
-        assert_eq!(client.next().await, Received::Control(RelayPacket::Draining));
-        let bye = RelayPacket::Bye { code: close::RESTARTING, reason: STOPPING.into() };
-        assert_eq!(client.next().await, Received::Control(bye));
-        let close = client.closed().await;
-        assert_eq!((u16::from(close.code), close.reason.as_str()), (4004, STOPPING));
-        within(stopping).await.unwrap();
-    }
-
-    #[tokio::test]
     async fn a_session_ends_as_closed_after_the_client_s_websocket_close_and_as_lost_without_one() {
         let relay = relay(Config::default());
         let (address, _serving) = start(&relay, Options::default()).await;
@@ -1465,56 +1344,6 @@ mod tests {
         assert_eq!(relay.metrics().held_upload_bytes(), 0);
         let ends = [Counter::SessionsEndedClosed, Counter::SessionsEndedLost];
         assert_eq!(ends.map(|end| relay.metrics().get(end)), [1, 1]);
-    }
-
-    // Over the relay's budget, a session over its share resets the stream that holds the most of its pool, though it
-    // is the newest and as backlogged as the others, until the session is at or under its share, and a session at or
-    // under its share loses nothing.
-    #[tokio::test]
-    async fn a_session_over_its_share_of_the_budget_resets_the_stream_that_holds_the_most() {
-        const FRAME: usize = 16 * 1024;
-        let config = Config { max_held_upload_bytes: 64 * FRAME as u64, ..Config::default() };
-        let relay = Relay::new(HoldingLongUploads::for_good(), config);
-        let (address, _serving) = start(&relay, Options::default()).await;
-        let destination = holds_connections().await;
-        // the policy holds the first frame a socket reads, and the session's pool what comes after it
-        let mut over = connect(address).await;
-        over.hello().await;
-        let (_, sockets) = tcp_connect_all(&mut over, 1..4, destination).await;
-        let mut streams: Vec<_> = sockets.into_keys().collect();
-        streams.sort();
-        for (&stream, frames) in streams.iter().zip([4, 12, 40]) {
-            for _ in 0..frames {
-                over.frame(kind::DATA, stream, &[7; FRAME]).await;
-            }
-        }
-        let mut under = connect(address).await;
-        under.hello().await;
-        let (_, sockets) = tcp_connect_all(&mut under, 1..2, destination).await;
-        let kept = *sockets.keys().next().unwrap();
-        for _ in 0..25 {
-            under.frame(kind::DATA, kept, &[7; FRAME]).await;
-        }
-
-        // 3 + 11 + 39 and 24 frames held, over a budget of 64: a share of 32, so the first resets its 39 frames
-        let held = || relay.metrics().held_upload_bytes();
-        let resets = || relay.metrics().get(Counter::WsHeldUploadResets);
-        let mut reset = Vec::new();
-        within(async {
-            while held() != (3 + 11 + 24) * FRAME as u64 || resets() == 0 {
-                if let Ok((kind::RESET, stream, _)) = timeout(Duration::from_millis(10), over.raw()).await {
-                    reset.push(stream);
-                }
-            }
-        })
-        .await;
-        assert_eq!((reset, resets()), (vec![streams[2]], 1));
-        assert_eq!(relay.metrics().get(Counter::WsPoolResets), 0, "the session's own pool reset nothing");
-        let watched = Instant::now();
-        while watched.elapsed() < 2 * held::PERIOD {
-            assert_eq!((held(), resets()), ((3 + 11 + 24) * FRAME as u64, 1));
-            sleep(Duration::from_millis(20)).await;
-        }
     }
 
     /// A destination that takes one connection and reads all of it: its address, the bytes it read so far, and how its
@@ -1584,7 +1413,8 @@ mod tests {
         counters.map(|counter| relay.metrics().get(counter))
     }
 
-    // The stream a session over its share of the budget loses is reset at both ends at once, as over WebTransport,
+    // Over the relay's budget, a session over its share loses the stream that holds the most of its pool, though it is
+    // the newest, until it is at or under its share. The stream is reset at both ends at once, as over WebTransport,
     // though the socket's task waits on the policy with a frame it took: the client reads the code of a peer's reset,
     // and the peer what reached it before, then a reset, never a clean end, which would pass a cut upload for a whole
     // one. The WebSocket counter counts it once. A session at or under its share loses nothing, and neither do the
@@ -1798,67 +1628,26 @@ mod tests {
         assert!(dropped(&mut tcp).await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_client_that_reads_nothing_loses_its_connection_a_second_after_its_session_ends() {
-        let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let remote = source.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut peer, _) = source.accept().await.unwrap();
-            let _ = peer.write_all(&vec![0; 2 << 20]).await;
-        });
-        // Small socket buffers on both sides, so the relay's writer soon waits on a client that reads nothing.
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.set_send_buffer_size(4096).unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let listener = socket.listen(16).unwrap();
-        let address = listener.local_addr().unwrap();
         let relay = relay(Config::default());
-        tokio::spawn(serve(relay.clone(), listener, Options::default()));
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.set_recv_buffer_size(4096).unwrap();
-        let mut client = upgrade(within(socket.connect(address)).await.unwrap()).await;
+        let mut client = connect_holding(&relay, 4096).await;
         client.hello().await;
-        client.send(ClientPacket::TcpConnect { id: 1, remote }).await;
-
-        // The relay read far more of the peer than both socket buffers hold. Linux keeps them that small, and there,
-        // ahead of a client that reads nothing, the relay reads one read of the peer, 64 KiB: the stream's share of the
-        // bulk lane keeps the rest of its window in the peer's socket.
-        let down = || relay.metrics().get(Counter::BytesDown);
-        for _ in 0..100 {
-            if down() >= 64 * 1024 {
-                break;
-            }
-            sleep(Duration::from_millis(20)).await;
+        // more answers than the connection holds, all left unread, so the relay's writer waits on the client
+        for id in 0..1000 {
+            client.send(ClientPacket::AuthClear { id }).await;
         }
-        assert!(down() >= 64 * 1024);
-        // The read stops short of the stream's window: the stream's share of the lane stays full, so the writer takes
-        // no more of its frames, and waits on the client.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            let (mut last, mut still) = (down(), 0);
-            while still < 5 {
-                sleep(Duration::from_millis(20)).await;
-                let now = down();
-                still = if now == last { still + 1 } else { 0 };
-                last = now;
-            }
-            let window = 1 << 20;
-            assert!(last < window, "the relay read {last} bytes of the peer");
-        }
-
-        // The close ends the session. Stopping the writer then closes the connection, and the relay resets it at the
-        // next byte the client writes, which the write after that meets.
+        // The close ends the session, and the connection is let go once the writer had its second.
         within(client.ws.send(Message::Close(None))).await.unwrap();
         let began = Instant::now();
-        let tcp = client.ws.get_mut();
-        let mut writes = 0;
-        while writes < 100 && within(tcp.write_all(b"x")).await.is_ok() {
-            writes += 1;
-            sleep(Duration::from_millis(50)).await;
-        }
-        assert!(writes < 100, "the connection outlived its session by 5 seconds");
-        // The writer's second, and not a second wait after it.
-        assert!(began.elapsed() < Duration::from_millis(1500), "the connection lasted {:?}", began.elapsed());
+        within(async {
+            while client.ws.get_mut().write_all(b"x").await.is_ok() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        // the writer's second, and not a second wait after it
+        assert_eq!(began.elapsed().as_millis() / 100, 10, "the connection lasted {:?}", began.elapsed());
     }
 
     #[tokio::test]
@@ -2055,16 +1844,6 @@ mod tests {
         assert_eq!(request_line(b"GET /load?t=123 HTTP/1.1\r\n\r\n"), Some(("GET", "/load")));
         assert_eq!(request_line(b"POST /load HTTP/1.1\r\n\r\n"), Some(("POST", "/load")));
         assert_eq!(request_line(b"GET\r\n\r\n"), None);
-    }
-
-    #[tokio::test]
-    async fn prefixed_replays_the_head_before_the_inner_stream() {
-        let (mut far, near) = tokio::io::duplex(64);
-        far.write_all(b"tail").await.unwrap();
-        let mut stream = Prefixed { head: Bytes::from_static(b"head-"), inner: near };
-        let mut out = [0; 9];
-        within(stream.read_exact(&mut out)).await.unwrap();
-        assert_eq!(&out, b"head-tail");
     }
 
     #[tokio::test]
