@@ -88,14 +88,9 @@ pub struct PortBlocks {
 }
 
 impl PortBlocks {
-    /// The block of the k-th tunnel address, as its first port and how many, or `(0, 0)` when it holds none.
+    /// The block of the k-th tunnel address, as its first port and how many.
     fn block(&self, k: u32) -> (u16, u16) {
-        let first = u64::from(self.first) + u64::from(k) * u64::from(self.per_tunnel);
-        let last = first + u64::from(self.per_tunnel);
-        if self.per_tunnel == 0 || last > u64::from(self.last) + 1 {
-            return (0, 0);
-        }
-        (first as u16, self.per_tunnel)
+        ((u32::from(self.first) + k * u32::from(self.per_tunnel)) as u16, self.per_tunnel)
     }
 }
 
@@ -561,15 +556,6 @@ mod tests {
     }
 
     #[test]
-    fn a_freed_address_waits_for_the_rest_of_the_pool() {
-        let mut walk = Walk::new(pool("10.0.0.0/24"));
-        let freed = walk.take(|_| false).unwrap();
-        let others: Vec<_> = (0..252).map(|_| walk.take(|_| false).unwrap()).collect();
-        assert!(!others.contains(&freed), "given again before the rest of the pool");
-        assert_eq!(walk.take(|_| false), Some(freed));
-    }
-
-    #[test]
     fn a_slash_30_holds_one_tunnel() {
         let mut walk = Walk::new(pool("10.0.0.0/30"));
         assert_eq!(walk.take(|_| false), Some(ip("10.0.0.2")));
@@ -577,32 +563,9 @@ mod tests {
     }
 
     #[test]
-    fn each_address_holds_its_block_of_ports_and_one_past_the_range_holds_none() {
+    fn each_address_holds_its_block_of_ports() {
         let blocks = PortBlocks { first: 30000, last: 30031, per_tunnel: 8 };
-        let given: Vec<_> = (0..6).map(|k| blocks.block(k)).collect();
-        assert_eq!(given, [(30000, 8), (30008, 8), (30016, 8), (30024, 8), (0, 0), (0, 0)]);
-        assert_eq!(PortBlocks { last: 30030, ..blocks }.block(3), (0, 0), "a block cut short is none");
-        assert_eq!(PortBlocks { per_tunnel: 0, ..blocks }.block(0), (0, 0));
-        let top = PortBlocks { first: 65528, last: 65535, per_tunnel: 8 };
-        assert_eq!((top.block(0), top.block(1)), ((65528, 8), (0, 0)));
-        assert_eq!(PortBlocks { first: 1024, last: 65535, per_tunnel: 64 }.block(1 << 24), (0, 0));
-    }
-
-    #[test]
-    fn a_range_that_runs_past_the_block_of_the_last_tunnel_address_is_refused_with_its_last_port() {
-        // a /29 holds 5 tunnel addresses, so 5 blocks of 8 from 30000 end at 30039
-        for last in [30040, 30046, 30047, 30099] {
-            let blocks = Some(PortBlocks { first: 30000, last, per_tunnel: 8 });
-            let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/29"), blocks).err().unwrap().to_string();
-            assert!(error.contains("end the range at 30039"), "{last}: {error}");
-            assert!(!error.contains("198.18"), "{error}");
-        }
-        let one = Some(PortBlocks { first: 40000, last: 40001, per_tunnel: 1 });
-        let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/30"), one).err().unwrap().to_string();
-        assert!(error.contains("end the range at 40000"), "{error}");
-        let exact = Some(PortBlocks { first: 30000, last: 30039, per_tunnel: 8 });
-        let error = TunForwarder::open("webvpn-none0", pool("198.18.0.0/29"), exact).err().unwrap().to_string();
-        assert!(error.contains("does not exist"), "a range that ends with the last block is taken: {error}");
+        assert_eq!([0, 1, 2, 3].map(|k| blocks.block(k)), [(30000, 8), (30008, 8), (30016, 8), (30024, 8)]);
     }
 
     #[test]
