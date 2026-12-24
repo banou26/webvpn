@@ -796,6 +796,8 @@ fd000000000000000000000000000001 06 40 00 80    eth0
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41010"), REFUSED);
         drop(first);
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41010"), Some(Ok(sa("10.42.0.5:41010"))));
+        let mapped = dial(&hairpin, Proto::Tcp, "[::ffff:203.0.113.7]:41010");
+        assert_eq!(mapped, Some(Ok(sa("[::ffff:10.42.0.5]:41010"))));
         drop(second);
         assert_eq!(dial(&hairpin, Proto::Tcp, "203.0.113.7:41010"), REFUSED);
     }

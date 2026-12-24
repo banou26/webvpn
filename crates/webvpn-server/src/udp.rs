@@ -1871,6 +1871,7 @@ mod tests {
                 None => {
                     let datagram = harness.client.datagram().await;
                     let packet = UdpPacket::decode(&datagram).unwrap();
+                    assert_eq!(packet.socket, SOCKET, "the client finds the socket by its id alone");
                     (packet.remote, packet.data.to_vec())
                 }
             };

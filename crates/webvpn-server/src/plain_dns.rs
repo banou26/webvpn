@@ -418,7 +418,7 @@ pub(crate) mod tests {
             let asked = asked.clone();
             async move { lookup(address, &asked).await }
         });
-        // nothing is bound yet, so the first send is refused at once on loopback: the server is there for the second
+        // the first send is refused at once on loopback: the server is there for the second
         tokio::time::sleep(RESEND_AFTER / 4).await;
         drop(held);
         let server = UdpSocket::bind(address).await.expect("the port is still free");

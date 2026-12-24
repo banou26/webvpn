@@ -179,7 +179,7 @@ impl TunForwarder {
                     ),
                 ));
             }
-            // the walk gives every address in turn, so an address past the last block would get none on an idle relay
+            // the walk gives every address in turn, and one past the last block would be given ports outside the range
             let addresses = ipv4.size() - 3;
             let span = (u32::from(last) + 1).saturating_sub(u32::from(first));
             let blocks = span.checked_div(u32::from(per_tunnel)).unwrap_or(0);
