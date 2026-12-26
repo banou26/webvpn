@@ -220,10 +220,13 @@ socket id is complete; a client discards such a stream.
   relay's side.
 - The client resetting its side of the stream is a half close too: the peer reads a clean end, and what the reset
   dropped never reaches it. A client resets the connection with `TcpReset`.
+- Over WebTransport, stopping the relay's side of the stream leaves the upload open. The relay still forwards what
+  the client sends until the client finishes, the connection ends or the client closes the socket.
 - A peer that resets the connection makes the relay reset its side of the stream with code 1. With `SOCKET_END` in both
   hellos the relay may also send `PeerReset` after `Socket` or `Accepted` on the control stream. Its `bytes` counts
-  the bytes the relay wrote to the socket's stream after the id, modulo 4294967296. The notice may arrive before the
-  stream, after its reset or never. A client ignores it for a socket it no longer holds.
+  the bytes the relay wrote to the socket's stream after the id, modulo 4294967296. The relay gives the client time
+  to read the notice and the last bytes before resetting the stream, unless the client closes the socket first.
+  The notice may arrive before the stream, after its reset or never. A client ignores it for a socket it no longer holds.
 - A client that gets `PeerReset` and has received all those bytes may stop reading the stream and report the reset
   after the last byte. A browser may then free the stream sooner. If the count could be a whole multiple of
   4294967296 bytes ahead, keep reading until the stream resets.
@@ -302,7 +305,8 @@ A stream that carries datagrams starts with the socket id and then repeats `[u32
    are not the id of a UDP socket the session holds, one more for a socket it already reads one for, and one whose id
    is not complete within 5 seconds.
 4. With `SOCKET_END` in both hellos, the client reads the relay's stream to the end even after `UdpClose`.
-   The relay may finish that stream in order or reset it with code 0.
+   The relay may finish that stream in order or reset it with code 0. If the client stops the relay's stream,
+   the relay may end the UDP socket and send `Closed`.
 
 A reliable stream under UDP is deliberate: a browser paces and drops WebTransport datagrams, which a protocol on top
 reads as loss on the path.
