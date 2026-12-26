@@ -1,4 +1,4 @@
-import type { Address, ClientPacket, RelayPacket, UdpPacket } from './protocol/index.js'
+import type { Address, ClientFrame, RelayPacket, UdpPacket } from './protocol/index.js'
 
 import { CloseCode, ErrorCode } from './protocol/index.js'
 
@@ -88,7 +88,7 @@ export type SocketStream = {
 }
 
 /** A request as a socket hands it to its session, which gives it its id. */
-export type Request = ClientPacket extends infer Packet
+export type Request = ClientFrame extends infer Packet
   ? Packet extends { id: number } ? Omit<Packet, 'id'> : never
   : never
 
@@ -111,6 +111,8 @@ export type Owner = {
 /** What a socket asks of its session. */
 export type Context = {
   carrier: Carrier,
+  /** The relay offers TcpStop and the client agreed to read each stream to the end. */
+  canStopDownload: boolean,
   /**
    * Sends `packet` under a fresh id. Its reply goes to `take` as it is read, ahead of the next frame, and the promise
    * resolves with what `take` returns. An `error` reply rejects with a `WebVpnError`.

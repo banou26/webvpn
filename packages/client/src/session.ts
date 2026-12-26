@@ -1,7 +1,7 @@
 import type { Carrier, CloseInfo, Context, Opened, Opens, Owner, Request, SocketStream } from './context.js'
 import type { IpTunnel } from './ip.js'
 import type { TcpListener } from './listener.js'
-import type { Address, ClientPacket, RelayFrame, RelayPacket } from './protocol/index.js'
+import type { Address, ClientFrame, RelayFrame, RelayPacket } from './protocol/index.js'
 import type { TcpSocket } from './tcp.js'
 import type { UdpSocket } from './udp.js'
 
@@ -216,7 +216,7 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
     new Promise((resolve, reject) => {
       if (ended) return reject(ended)
       const id = nextId()
-      const frame = encodeClientPacket({ ...packet, id } as ClientPacket)
+      const frame = encodeClientPacket({ ...packet, id } as ClientFrame)
       if (frame.byteLength - FRAME_HEADER_BYTES > MAX_CLIENT_FRAME_BYTES) {
         return reject(new WebVpnError(ErrorCode.OTHER, `a request holds at most ${MAX_CLIENT_FRAME_BYTES} bytes`))
       }
@@ -402,6 +402,7 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
 
   const context: Context = {
     carrier,
+    canStopDownload: Boolean(agreed & Feature.SOCKET_END && features & Feature.TCP_STOP),
     request,
     claim,
     retire,

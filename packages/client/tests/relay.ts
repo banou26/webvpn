@@ -1,9 +1,9 @@
 import type { Carrier, CloseInfo, Duplex } from '../src/context'
-import type { Address, ClientPacket, Hello, RelayFrame, UdpPacket } from '../src/protocol'
+import type { Address, ClientFrame, Hello, RelayFrame, UdpPacket } from '../src/protocol'
 
 import { concat, framed, u32 } from '../src/context'
 import {
-  decodeClientPacket,
+  decodeClientFrame,
   decodeMuxFrame,
   decodeUdpPacket,
   encodeMuxFrame,
@@ -121,11 +121,11 @@ export const fakeRelay = (kind: Carrier['kind'] = 'webtransport') => {
   const streams: RelayStream[] = []
   const sentDatagrams: UdpPacket[] = []
   const uplinks: RelayStream[] = []
-  const packets: ClientPacket[] = []
+  const packets: ClientFrame[] = []
   let waiting: (() => void) | undefined
 
   const control = relayStream()
-  const take = framed(decodeClientPacket)
+  const take = framed(decodeClientFrame)
   const controlUp = new WritableStream<Uint8Array>({
     write: (chunk) => {
       packets.push(...take(chunk).map(({ packet }) => packet))

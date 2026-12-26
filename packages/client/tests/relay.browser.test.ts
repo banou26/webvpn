@@ -179,15 +179,23 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
   it('keeps a session moving when a close crosses the end of a large answer', async () => {
     const session = await opened()
     const held = await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })
-    const partial = async () => {
+    const partial = async (cancel: boolean) => {
       const socket = await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })
       await socket.writable.getWriter().write(encoder.encode('answer'))
-      const { value } = await limited(socket.readable.getReader().read())
+      const reader = socket.readable.getReader()
+      const { value } = await limited(reader.read())
       expect(value?.length).toBeGreaterThan(0)
+      if (cancel) {
+        await reader.cancel()
+        // Let the cancellation reach the carrier before asking to close the socket.
+        await new Promise((resolve) => setTimeout(resolve))
+      }
       await socket.close()
     }
     // More than twice Chromium's 15 MiB connection window, which a cancelled read could consume for good.
-    for (let wave = 0; wave < 16; wave++) await Promise.all(Array.from({ length: 10 }, partial))
+    for (const cancel of transport === 'webtransport' ? [false, true] : [false]) {
+      for (let wave = 0; wave < 16; wave++) await Promise.all(Array.from({ length: 10 }, () => partial(cancel)))
+    }
     await held.writable.getWriter().write(encoder.encode('still here'))
     expect(await readText(held.readable, 'still here')).toBe('still here')
   })

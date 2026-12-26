@@ -1,5 +1,5 @@
 import type { IpTunnel, Session, UdpSocket } from '../src'
-import type { ClientPacket, RelayPacket } from '../src/protocol'
+import type { ClientFrame, RelayPacket } from '../src/protocol'
 import type { FakeRelay } from './relay'
 
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
@@ -27,7 +27,7 @@ const RELAY_END = v4('198.51.100.4', 50000)
 const ANY = v4('0.0.0.0', 0)
 const QUERY = Uint8Array.of(1, 2, 3)
 
-const idOf = (packet: ClientPacket) => (packet as { id: number }).id
+const idOf = (packet: ClientFrame) => (packet as { id: number }).id
 
 /** What a promise settled with, a value or an error, so a rejection is never left unhandled. */
 const outcome = <T>(promise: Promise<T>) => promise.then((value) => value, (error: unknown) => error)
@@ -39,7 +39,7 @@ const isPending = async (promise: Promise<unknown>) => {
   return pending
 }
 
-const answer = async (relay: FakeRelay, reply: (id: number, packet: ClientPacket) => RelayPacket) => {
+const answer = async (relay: FakeRelay, reply: (id: number, packet: ClientFrame) => RelayPacket) => {
   const packet = await relay.next()
   relay.send(reply(idOf(packet), packet))
   return packet
@@ -511,6 +511,87 @@ describe('a TCP socket', () => {
     expect(stream.seen.aborted).toBe(false)
     // the hello, the connect and the one close
     expect(relay.packets).toHaveLength(3)
+  })
+
+  it.for([0, Feature.SOCKET_END, Feature.TCP_STOP])('uses a native stop without both capabilities (features %i)', async (features) => {
+    vi.useFakeTimers()
+    const { relay, session } = await opened(features)
+    const { socket, stream } = await connected(relay, session)
+    const reader = socket.readable.getReader()
+    const read = reader.read()
+    await reader.cancel()
+    expect((await read).done).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(stream.seen.cancelled).toBe(true)
+    const writer = socket.writable.getWriter()
+    await writer.write(Uint8Array.of(3))
+    await writer.close()
+    expect(stream.received()).toEqual(Uint8Array.of(3))
+    expect(stream.seen.finished).toBe(true)
+    expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect'])
+  })
+
+  it('asks the relay to stop a cancelled download and drains only the bytes in flight', async () => {
+    vi.useFakeTimers()
+    const { relay, session } = await opened(Feature.SOCKET_END | Feature.TCP_STOP)
+    const { socket, stream } = await connected(relay, session)
+    const reader = socket.readable.getReader()
+    const read = reader.read()
+    await reader.cancel()
+    expect((await read).done).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpStop'])
+    const stop = await relay.next()
+    expect(stop).toEqual({ type: 'tcpStop', id: idOf(stop), socket: 5 })
+    relay.send({ type: 'ok', id: idOf(stop) })
+    stream.write(Uint8Array.of(9))
+    stream.write(Uint8Array.of(8))
+    await settle()
+    expect(stream.desiredSize()).toBe(1)
+    expect(stream.seen.cancelled).toBe(false)
+    stream.finish()
+    await socket.writable.getWriter().write(Uint8Array.of(7))
+    expect(stream.received()).toEqual(Uint8Array.of(7))
+    const close = socket.close()
+    expect((await answer(relay, (id) => ({ type: 'ok', id }))).type).toBe('tcpClose')
+    await close
+  })
+
+  it('stops the reader locally if the relay refuses to stop the download', async () => {
+    vi.useFakeTimers()
+    const { relay, session } = await opened(Feature.SOCKET_END | Feature.TCP_STOP)
+    const { socket, stream } = await connected(relay, session)
+    await socket.readable.cancel()
+    await vi.advanceTimersByTimeAsync(1)
+    const request = await answer(relay, (id) => ({ type: 'error', id, code: ErrorCode.UNSUPPORTED, message: 'unsupported' }))
+    expect(request.type).toBe('tcpStop')
+    await settle()
+    expect(stream.seen.cancelled).toBe(true)
+    expect(stream.seen.aborted).toBe(false)
+  })
+
+  it.for([Feature.SOCKET_END, Feature.SOCKET_END | Feature.TCP_STOP])('drains on cancel with close or reset (features %i)', async (features) => {
+    vi.useFakeTimers()
+    for (const type of ['close', 'reset'] as const) {
+      const { relay, session } = await opened(features)
+      const { socket, stream } = await connected(relay, session)
+      const resume = stream.holdWrites()
+      const write = socket.writable.getWriter().write(Uint8Array.of(1))
+      await socket.readable.cancel()
+      const closing = socket[type]()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(stream.seen.cancelled).toBe(false)
+      resume()
+      await write
+      const request = await relay.next()
+      expect(request.type).toBe(type === 'reset' ? 'tcpReset' : 'tcpClose')
+      stream.write(new Uint8Array(16384))
+      await settle()
+      expect(stream.desiredSize()).toBe(1)
+      stream.finish()
+      relay.send({ type: 'ok', id: idOf(request) })
+      await closing
+    }
   })
 
   it('keeps the close behind an upload and its queued finish', async () => {
@@ -1216,7 +1297,7 @@ describe('a pace', () => {
     const sockets = Array.from({ length: 2000 }, (_, at) => at)
     const pacing = session.pace({ group: 3, bytesPerSecond: 1_000_000, sockets })
     const later = session.pace({ group: 3, bytesPerSecond: 2_000_000 })
-    const packets = [await relay.next(), await relay.next(), await relay.next()] as Extract<ClientPacket, { type: 'pace' }>[]
+    const packets = [await relay.next(), await relay.next(), await relay.next()] as Extract<ClientFrame, { type: 'pace' }>[]
     expect(packets.map((packet) => packet.sockets.length)).toEqual([1021, 979, 0])
     expect(packets.flatMap((packet) => packet.sockets)).toEqual(sockets)
     expect(packets.map((packet) => packet.bytesPerSecond)).toEqual([1_000_000, 1_000_000, 2_000_000])

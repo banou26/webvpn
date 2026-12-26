@@ -12,6 +12,10 @@ const PEER_RESET_WAIT_MS = 1000
 /**
  * A TCP connection through the relay, from `Session.tcpConnect` or a listener.
  *
+ * On WebTransport, cancelling the reader stops the download and leaves the upload open. With `TCP_STOP`
+ * and `SOCKET_END`, the relay ends its stream in order while the client discards bytes in flight. To end both
+ * directions use `close` or `reset` directly. Cancelling a WebSocket mux stream ends both directions.
+ *
  * `readable` carries the peer's bytes and ends when the peer finished its side. It errors with a `WebVpnError` of
  * `CONNECTION_RESET` when the peer reset the connection, and with the session's error when the session ended first.
  * A write may still resolve after the peer's reset, although the relay drops what it wrote. Once the relay passed on
@@ -83,7 +87,10 @@ export const tcpSocket = async (
   let { head } = stream
   taken = head.byteLength
   let stopped = false
+  let closing = false
   let ending: Promise<void> | undefined
+  let draining: Promise<void> | undefined
+  const discard = () => draining ??= drain(reader)
   let endDownload!: (byPeerReset: boolean) => void
   const downloadEnd = new Promise<boolean>((resolve) => { endDownload = resolve })
   // watched on the reader rather than in pull, so a write learns of the peer's reset on a socket nobody reads
@@ -127,7 +134,27 @@ export const tcpSocket = async (
         controller.error(await cause(error))
       }
     },
-    cancel: (reason) => reader.cancel(reason),
+    cancel: (reason) => {
+      stopped = true
+      head = EMPTY
+      if (context.carrier.kind !== 'webtransport') return reader.cancel(reason)
+      // Cancelling just the read side stops the download and leaves the upload open. Give a close or reset
+      // in this turn precedence, even when the close still has to wait for the upload.
+      setTimeout(async () => {
+        if (closing || ending || context.ended()) return
+        if (context.canStopDownload) {
+          const asked = context.request({ type: 'tcpStop', socket }, ok)
+          discard()
+          try {
+            await asked
+            return
+          } catch {
+            if (closing || ending || context.ended()) return
+          }
+        }
+        reader.cancel(reason).catch(noop)
+      })
+    },
   }, { highWaterMark: 0 })
 
   // A cancel that crosses a FIN with bytes unread can exhaust the whole session's window. In Chromium 159 the
@@ -137,7 +164,7 @@ export const tcpSocket = async (
     try {
       controller.close()
     } catch {}
-    await drain(reader)
+    await discard()
     // The relay reads no more of this side either. Over WebTransport, where Firefox 157 then cut the end of uploads
     // already written, the relay stops this side itself.
     if (context.carrier.kind === 'websocket') {
@@ -217,6 +244,7 @@ export const tcpSocket = async (
     setOption: (option) => context.request({ type: 'tcpSetOption', socket, option }, ok),
     // outside `end`, so that a reset asked for during the wait goes at once
     close: async () => {
+      closing = true
       if (!ending && pending && !context.ended()) {
         await within(flushed(), CLOSE_WAIT_MS, ErrorCode.TIMED_OUT, 'the write did not go out').catch(noop)
       }
