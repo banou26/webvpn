@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -84,7 +84,7 @@ pub(crate) struct Place<P> {
     kind: SocketKind,
     _permit: P,
     pace: Option<Arc<Pace>>,
-    stop_download: Option<oneshot::Sender<()>>,
+    stop_download: Option<CancellationToken>,
 }
 
 impl<P> Place<P> {
@@ -483,15 +483,15 @@ impl<R: AsyncRead + Unpin> ControlReader<R> {
 
 impl<T: Transport, S: Session> SessionHandle<T, S> {
     /// Register before announcing the socket, so a stop right behind the announcement cannot be lost.
-    pub(crate) fn watch_download(&self, socket: u32) -> Option<oneshot::Receiver<()>> {
+    pub(crate) fn watch_download(&self, socket: u32) -> Option<CancellationToken> {
         if !self.socket_end {
             return None;
         }
         let mut places = self.places.lock().unwrap();
         let place = places.get_mut(&socket)?;
-        let (stop, stopped) = oneshot::channel();
-        place.stop_download = Some(stop);
-        Some(stopped)
+        let stop = CancellationToken::new();
+        place.stop_download = Some(stop.clone());
+        Some(stop)
     }
 
     pub(crate) fn stop_download(&self, id: u32, socket: u32) -> RelayPacket {
@@ -504,7 +504,7 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
             None => None,
         };
         if let Some(stop) = stop {
-            let _ = stop.send(());
+            stop.cancel();
         }
         RelayPacket::Ok { id }
     }

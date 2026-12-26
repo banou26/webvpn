@@ -1122,8 +1122,24 @@ mod tests {
 
         let bind = ClientPacket::UdpBind { id: 7, local: loopback() };
         let RelayPacket::Socket { socket, .. } = control.ask(bind).await else { panic!("the bind failed") };
+        let (mut udp, mut replies) = socket_stream(&connection, socket).await;
+        within(udp.write_all(&socket.to_be_bytes())).await.unwrap();
         assert_eq!(code(&control.ask(ClientFrame::TcpStop { id: 8, socket }).await), (8, ErrorCode::UNKNOWN_SOCKET));
         assert_eq!(control.ask(ClientPacket::UdpClose { id: 9, socket }).await, RelayPacket::Ok { id: 9 });
+        assert_eq!(within(replies.read(&mut bytes)).await.unwrap(), None);
+
+        let listen = ClientPacket::TcpListen { id: 10, local: loopback() };
+        let RelayPacket::Socket { local, .. } = control.ask(listen).await else { panic!("the listen failed") };
+        let mut peer = within(tokio::net::TcpStream::connect(local)).await.unwrap();
+        let RelayPacket::Accepted { socket, .. } = control.next().await else { panic!("no accepted socket") };
+        // A stop can come as soon as the client hears of the socket, before it takes the stream.
+        assert_eq!(control.ask(ClientFrame::TcpStop { id: 11, socket }).await, RelayPacket::Ok { id: 11 });
+        let (mut upload, mut download) = socket_stream(&connection, socket).await;
+        assert_eq!(within(download.read(&mut bytes)).await.unwrap(), None);
+        within(upload.write_all(b"more")).await.unwrap();
+        within(peer.read_exact(&mut bytes)).await.unwrap();
+        assert_eq!(&bytes, b"more");
+        assert_eq!(control.ask(ClientPacket::TcpClose { id: 12, socket }).await, RelayPacket::Ok { id: 12 });
     }
 
     #[tokio::test]

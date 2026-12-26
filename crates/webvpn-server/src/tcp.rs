@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use socket2::{SockRef, Socket, TcpKeepalive};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 use tracing::debug;
 use webvpn_proto::{ClientPacket, ErrorCode, RelayFrame, RelayPacket, TcpOption};
@@ -304,6 +304,8 @@ where
     let mut hold = Some(hold);
     let mut reset_pending = false;
     let resetting = &mut reset_pending;
+    let upload_done = &Notify::new();
+    let stop = stop_download.as_ref();
     let to_client = download;
     let mut down = Box::pin(async move {
         let forward = async {
@@ -377,17 +379,34 @@ where
             }
             peer_reset
         };
-        let Some(stop) = stop_download else { return forward.await };
+        let Some(stop) = stop else { return forward.await };
         // A stop can interrupt a paced or blocked write, but never interrupts the upload. The client reads
         // the bytes already on their way through the FIN, even after cancelling its own reader.
         tokio::select! {
             biased;
-            _ = stop => {}
+            () = stop.cancelled() => {}
             reset = forward => return reset,
         }
         let _ = to_client.shutdown().await;
-        // If the notice was already on its way, the peer is gone. Its upload still needs the reset deadline.
-        *resetting
+        if *resetting {
+            return true;
+        }
+        // The peer may still be sending. Closing with its bytes unread can reset it and discard the end of
+        // our upload. Give the peer time to read after the upload finishes, and keep taking a close or reset.
+        tokio::select! {
+            () = async {
+                upload_done.notified().await;
+                sleep(PEER_RESET_CLOSE_LIMIT).await;
+            } => false,
+            // Check SO_ERROR so a spurious readiness event cannot end a working upload.
+            _ = peer_read.as_ref().async_io(Interest::ERROR, || match options.take_error()? {
+                Some(_) => Ok(()),
+                None => Err(ErrorKind::WouldBlock.into()),
+            }) => {
+                *resetting = true;
+                true
+            }
+        }
     });
 
     let (start_drain, mut drain_started) = oneshot::channel::<Duration>();
@@ -428,7 +447,7 @@ where
                     }
                     _ = sleep(patience), if quiet.is_some() => {
                         upload_cut.store(true, Ordering::Relaxed);
-                        return upload;
+                        return (upload, Duration::ZERO);
                     }
                 };
                 if quiet.is_some() {
@@ -436,17 +455,17 @@ where
                 }
                 let Ok(taken @ 1..) = write else {
                     peer_failed.store(true, Ordering::Relaxed);
-                    return upload;
+                    return (upload, Duration::ZERO);
                 };
                 written += taken;
             }
         }
         if resolved(cut.as_mut()) {
             upload_cut.store(true, Ordering::Relaxed);
-            return upload;
+            return (upload, Duration::ZERO);
         }
         let _ = to_peer.shutdown().await;
-        upload
+        (upload, patience)
     });
 
     let (mut down_ended, mut up_ended, mut requests_closed) = (false, false, false);
@@ -497,8 +516,9 @@ where
                     break;
                 }
             }
-            stream = &mut up, if !up_ended => {
+            (stream, _) = &mut up, if !up_ended => {
                 up_ended = true;
+                upload_done.notify_one();
                 discarding = peer_failed.load(Ordering::Relaxed);
                 finished_upload = Some(stream);
             }
@@ -514,6 +534,8 @@ where
     }
 
     drop(down);
+    // The control stream can deliver TcpStop and TcpClose together. The close may be polled first.
+    let stopped = stop_download.is_some_and(|token| token.is_cancelled());
     session.tell(owed).await;
     if download_failed && close.is_none() && !requests_closed {
         let client_close = async {
@@ -534,35 +556,65 @@ where
     // There is no peer left to drain the upload to. A client closing before it read all the bytes still
     // needs an orderly finish. A client that already stopped its stream needs no acknowledgement.
     if reset_pending && close.is_some() {
-        return (!download_failed, abort);
+        return (stopped || !download_failed, abort);
     }
     // A drain keeps its place until the task ends, so it can answer at once. Otherwise a negotiated finish must
     // keep the place until the stream ends. In that case run() sends the Ok just after giving the place back.
     let drains = drain && !up_ended;
-    if session.socket_end && close.is_some() && !drains {
-        return (true, abort || upload_cut.load(Ordering::Relaxed));
-    }
-    if !drains {
-        session.release(socket);
-    }
     let closed = close.is_some();
-    owed.extend(close.take().map(|id| RelayPacket::Ok { id }));
-    session.tell(owed).await;
-    // Drain to None as in SessionHandle::answer_left, keeping each reply in `owed` in case the session cuts in.
-    requests.close();
-    while let Some(request) = requests.recv().await {
-        owed.extend(answer_as_gone(request));
+    if drains || !closed || !session.socket_end {
+        if !drains {
+            session.release(socket);
+        }
+        owed.extend(close.take().map(|id| RelayPacket::Ok { id }));
         session.tell(owed).await;
+        // Drain to None as in SessionHandle::answer_left, keeping each reply in `owed` in case the session cuts in.
+        requests.close();
+        while let Some(request) = requests.recv().await {
+            owed.extend(answer_as_gone(request));
+            session.tell(owed).await;
+        }
     }
+    let mut remaining = DRAIN_LIMIT;
     if drains {
         let first_quiet = (DRAIN_FIRST_QUIET + 2 * session.transport.rtt()).min(DRAIN_QUIET);
         let _ = start_drain.send(first_quiet);
         // The end of the session cuts this short, and the peer reads a clean end after what it got. Most clients never
         // end their stream before a close, so the relay cannot tell whether that was all: a reset here also took 18 of
         // 96 whole uploads of 4 MiB from a peer (Chromium 156 and Firefox 157, measured 2026-12-23).
-        up.await;
+        remaining = up.await.1;
+    }
+    if drain && stopped {
+        // After TcpStop, incoming data can remain unread in the kernel. On Linux, dropping the socket now
+        // reset the peer after 113152 of 524288 bytes. Only spend what is left of the drain on delivery.
+        abort |= timeout(remaining, drain_stopped(options)).await.is_err();
     }
     (closed, abort || upload_cut.load(Ordering::Relaxed))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn queued_bytes(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<libc::c_int> {
+    let mut bytes: libc::c_int = 0;
+    // SAFETY: the socket stays open for the call and bytes is the c_int TIOCOUTQ writes.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(bytes)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn drain_stopped(socket: &Socket) {
+    let mut interval = Duration::from_millis(2);
+    while queued_bytes(socket).is_ok_and(|bytes| bytes > 0) {
+        sleep(interval).await;
+        interval = (2 * interval).min(Duration::from_millis(100));
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+async fn drain_stopped(socket: &Socket) {
+    // On macOS a close with unread data still reset the peer after the last byte of the upload.
+    let _ = socket.shutdown(std::net::Shutdown::Read);
 }
 
 /// Whether `future` is done, polled once without waiting.
@@ -1060,11 +1112,7 @@ pub(crate) mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn unacknowledged(socket: &TcpStream) -> libc::c_int {
-        use std::os::fd::AsRawFd;
-        let mut bytes: libc::c_int = 0;
-        // SAFETY: `socket` is an open socket, and `bytes` is the c_int TIOCOUTQ writes, which outlives the call.
-        assert_eq!(unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) }, 0);
-        bytes
+        queued_bytes(socket).unwrap()
     }
 
     #[cfg(target_vendor = "apple")]
@@ -1877,9 +1925,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_stop_still_allows_a_reset_after_the_upload_finishes() {
+        let Relayed { mut upload, mut download, mut peer, mut control, task, session, .. } =
+            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+        upload.shutdown().await.unwrap();
+        assert_eq!(within(peer.read(&mut [0])).await.unwrap(), 0);
+        assert_eq!(session.stop_download(8, 7), RelayPacket::Ok { id: 8 });
+        assert_eq!(within(download.read(&mut [0])).await.unwrap(), 0);
+        control.end(true).await;
+        ends(task, WAIT).await;
+        assert_eq!(session.relay.metrics.get(Counter::TcpResets), 1);
+        #[cfg(target_os = "linux")]
+        expect_peer_reset(&peer).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tcp_stop_bounds_the_wait_for_an_upload_queued_in_the_kernel() {
+        // The whole upload fits in the relay's send buffer but not in the peer's receive window.
+        let (connection, peer) = pair(true).await;
+        SockRef::from(&connection).set_send_buffer_size(256 * 1024).unwrap();
+        let Relayed { mut upload, mut download, peer, control, task, session, .. } =
+            relayed(Probe::open(), (connection, peer), NO_RTT).await;
+        assert_eq!(session.stop_download(8, 7), RelayPacket::Ok { id: 8 });
+        assert_eq!(within(download.read(&mut [0])).await.unwrap(), 0);
+        upload.write_all(&answer(UNREAD)).await.unwrap();
+        upload.shutdown().await.unwrap();
+        control.requests.send(ClientPacket::TcpClose { id: 9, socket: 7 }).await.unwrap();
+        let started = Instant::now();
+        ends(task, DRAIN_LIMIT + Duration::from_secs(2)).await;
+        assert!(started.elapsed() >= DRAIN_LIMIT);
+        let end = within(count_until_end(peer)).await;
+        assert_eq!(end.expect_err("a stalled upload must reset").kind(), ErrorKind::ConnectionReset);
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[tokio::test]
+    async fn tcp_stop_preserves_an_upload_while_the_peer_still_sends_and_reads_late() {
+        for close in [false, true] {
+            let Relayed { mut upload, mut download, mut peer, mut control, task, session, .. } =
+                relayed(Probe::open(), pair(false).await, NO_RTT).await;
+            assert_eq!(session.stop_download(8, 7), RelayPacket::Ok { id: 8 });
+            assert_eq!(within(download.read(&mut [0])).await.unwrap(), 0);
+            peer.write_all(b"still sending").await.unwrap();
+            let body = answer(512 * 1024);
+            upload.write_all(&body[..1]).await.unwrap();
+            let sent = body.clone();
+            let writer = tokio::spawn(async move {
+                upload.write_all(&sent[1..]).await.unwrap();
+                upload.shutdown().await.unwrap();
+            });
+            if close {
+                control.requests.send(ClientPacket::TcpClose { id: 9, socket: 7 }).await.unwrap();
+            }
+            sleep(Duration::from_millis(100)).await;
+            let mut received = Vec::new();
+            let end = within(peer.read_to_end(&mut received)).await;
+            within(writer).await.unwrap();
+            assert!(received == body && end.is_ok(), "close {close}, received {} bytes, end {end:?}", received.len());
+            if close {
+                assert_eq!(within(control.replies.recv()).await, Some(RelayPacket::Ok { id: 9 }));
+            } else {
+                control.end(false).await;
+            }
+            ends(task, WAIT).await;
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[tokio::test]
+    async fn tcp_stop_releases_an_idle_upload_when_the_peer_resets_later() {
+        let Relayed { mut download, peer, upload: _upload, task, session, control: _control, .. } =
+            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+        assert_eq!(session.stop_download(8, 7), RelayPacket::Ok { id: 8 });
+        assert_eq!(within(download.read(&mut [0])).await.unwrap(), 0);
+        reset(peer);
+        ends(task, PEER_RESET_CLOSE_LIMIT + WAIT).await;
+        assert!(!session.watched());
+    }
+
+    #[tokio::test]
     async fn tcp_stop_interrupts_a_paced_download_but_the_upload_keeps_its_place() {
         let (policy, gate) = Probe::gated(false);
-        let Relayed { mut upload, mut download, mut peer, task, session, control: _control, .. } =
+        let Relayed { mut upload, mut download, mut peer, task, session, mut control, .. } =
             relayed(policy.clone(), pair(false).await, NO_RTT).await;
         peer.write_all(b"x").await.unwrap();
         testing::settled("download waiting for the policy", || policy.asked() == [0, 1]).await;
@@ -1890,9 +2018,24 @@ pub(crate) mod tests {
         upload.shutdown().await.unwrap();
         gate.send(true).unwrap();
         assert_eq!(within(peer.read_u8()).await.unwrap(), b'y');
+        assert_eq!(within(peer.read(&mut [0])).await.unwrap(), 0);
+        control.end(false).await;
         ends(task, WAIT).await;
         assert_eq!(policy.asked(), [1, 1]);
         assert!(!session.watched());
+    }
+
+    #[tokio::test]
+    async fn tcp_stop_during_a_peer_reset_finishes_before_releasing_the_upload() {
+        let Relayed { mut control, mut download, peer, upload: _upload, task, session, events } =
+            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+        reset(peer);
+        assert_eq!(within(control.replies.frames.recv()).await, Some(RelayFrame::PeerReset { socket: 7, bytes: 0 }));
+        assert_eq!(session.stop_download(8, 7), RelayPacket::Ok { id: 8 });
+        assert_eq!(within(download.read(&mut [0])).await.unwrap(), 0);
+        control.end(false).await;
+        ends(task, WAIT).await;
+        assert_eq!(*events.lock().unwrap(), ["download finished", "download reset", "upload dropped"]);
     }
 
     #[tokio::test]
@@ -2123,9 +2266,14 @@ pub(crate) mod tests {
         ends(task, WAIT).await;
         assert_eq!(session.relay.metrics.get(Counter::TcpResets), 1);
         #[cfg(target_os = "linux")]
+        expect_peer_reset(&peer).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn expect_peer_reset(peer: &TcpStream) {
         within(async {
             loop {
-                if let Some(error) = SockRef::from(&peer).take_error().unwrap() {
+                if let Some(error) = SockRef::from(peer).take_error().unwrap() {
                     assert!(matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe), "{error}");
                     break;
                 }
