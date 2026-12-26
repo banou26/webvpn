@@ -649,22 +649,36 @@ fn queued_bytes(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<libc::c_i
 
 #[cfg(target_vendor = "apple")]
 fn queued_bytes(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<libc::c_int> {
-    let (mut bytes, mut size): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
-    // SAFETY: the socket stays open and bytes is a c_int of size bytes for the duration of the call.
+    // getpeername returns EINVAL after both FINs even with 147820 bytes still queued on macOS.
+    // Only TCPS_CLOSED (0) means those bytes can no longer be sent.
+    // SAFETY: the fields are integers. Zero the whole struct since the kernel may write only its prefix.
+    let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+    let mut size = size_of::<libc::tcp_connection_info>() as libc::socklen_t;
+    // SAFETY: the socket and the buffer of size bytes stay valid throughout the call.
     let read = unsafe {
-        libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NWRITE, (&raw mut bytes).cast(), &mut size)
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_CONNECTION_INFO,
+            (&raw mut info).cast(),
+            &mut size,
+        )
     };
     if read < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(bytes)
+    Ok(if info.tcpi_state == 0 { 0 } else { info.tcpi_snd_sbbytes as libc::c_int })
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 async fn drain_stopped(socket: &Socket) {
     let mut interval = Duration::from_millis(2);
-    // Linux can keep the queue count after a reset, even when a write has consumed SO_ERROR.
-    while queued_bytes(socket).is_ok_and(|bytes| bytes > 0) && socket.peer_addr().is_ok() {
+    while queued_bytes(socket).is_ok_and(|bytes| bytes > 0) {
+        // Linux can keep the queue count after a reset, even when a write has consumed SO_ERROR.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if socket.peer_addr().is_err() {
+            break;
+        }
         sleep(interval).await;
         interval = (2 * interval).min(Duration::from_millis(100));
     }
@@ -1986,7 +2000,7 @@ pub(crate) mod tests {
         expect_peer_reset(&peer).await;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     #[tokio::test]
     async fn tcp_stop_does_not_wait_for_an_acknowledgement_after_a_reset() {
         let (mut connection, peer) = pair(true).await;
@@ -1998,6 +2012,30 @@ pub(crate) mod tests {
         // The first read or write consumes the error. Linux can still report unsent bytes afterwards.
         assert_eq!(within(connection.read(&mut [0])).await.unwrap_err().kind(), ErrorKind::ConnectionReset);
         timeout(Duration::from_secs(1), drain_stopped(&socket)).await.expect("the peer is gone");
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[tokio::test]
+    async fn tcp_stop_delivers_the_upload_when_the_peer_finishes_first() {
+        let (connection, peer) = pair(true).await;
+        SockRef::from(&connection).set_send_buffer_size(512 * 1024).unwrap();
+        let Relayed { mut upload, mut download, mut peer, mut control, task, session, .. } =
+            relayed(Probe::open(), (connection, peer), NO_RTT).await;
+        assert_eq!(session.stop_download(8, 7), RelayPacket::Ok { id: 8 });
+        assert_eq!(within(download.read(&mut [0])).await.unwrap(), 0);
+        peer.write_all(b"reply").await.unwrap();
+        peer.shutdown().await.unwrap();
+        until_sent(&peer).await;
+        let body = answer(256 * 1024);
+        within(upload.write_all(&body)).await.unwrap();
+        upload.shutdown().await.unwrap();
+        control.requests.send(ClientPacket::TcpClose { id: 9, socket: 7 }).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        let mut received = Vec::new();
+        let end = within(peer.read_to_end(&mut received)).await;
+        assert!(received == body && end.is_ok(), "received {} bytes, end {end:?}", received.len());
+        assert_eq!(within(control.replies.recv()).await, Some(RelayPacket::Ok { id: 9 }));
+        ends(task, WAIT).await;
     }
 
     #[cfg(target_os = "linux")]
