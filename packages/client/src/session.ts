@@ -191,10 +191,11 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
       throw closeError({ code: CloseCode.VERSION_MISMATCH, reason })
     }
     const writer = control.writable.getWriter()
-    await writer.write(encodeClientPacket(hello(0, options.agent ?? AGENT)))
-    return { next, writer, features: relayHello.features }
+    const agreed = carrier.releaseStream ? relayHello.features & Feature.SOCKET_END : 0
+    await writer.write(encodeClientPacket(hello(agreed, options.agent ?? AGENT)))
+    return { next, writer, features: relayHello.features, agreed }
   }
-  const { next, writer, features } = await within(
+  const { next, writer, features, agreed } = await within(
     Promise.race([setup(), carrier.closed.then((info) => { throw closeError(info) })]),
     SETUP_TIMEOUT_MS,
     ErrorCode.TIMED_OUT,
@@ -415,7 +416,7 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
     onPeerReset: (socket, told) => {
       // The mux delivers the reset after the data. A watch here would hold every finished stream whose reader
       // took the last byte without asking for the end.
-      if (carrier.kind === 'websocket') return noop
+      if (!(agreed & Feature.SOCKET_END)) return noop
       peerResets.set(socket, told)
       return () => { peerResets.delete(socket) }
     },

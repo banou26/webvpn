@@ -337,6 +337,19 @@ impl SendHalf for SendStream {
         let _ = self.reset(http3_code(reset::CLOSED));
     }
 
+    // quinn 0.11.12 keeps a stopped() waiter until the session ends if we time out and reset the stream
+    // (quinn-rs/quinn#2998). Its priority lookup returns ClosedStream once the FIN and all bytes are acknowledged,
+    // without registering a waiter. The connection can acknowledge a FIN that was already on its way too.
+    async fn finish_close(&mut self, rtt: Duration) {
+        let stream = self.quic_stream_mut();
+        let _ = stream.finish();
+        let mut interval = rtt.clamp(Duration::from_millis(5), Duration::from_millis(100));
+        while stream.priority().is_ok() {
+            tokio::time::sleep(interval).await;
+            interval = (2 * interval).min(Duration::from_millis(100));
+        }
+    }
+
     /// Resolves once the client stopped the stream or the connection ended, as a client does once it read the `Bye`.
     /// QUIC's acknowledgement of the bytes is not enough: a refused session's close came 0.1 ms behind it on loopback,
     /// and Chromium 156 then dropped the acknowledged stream before the page saw it, in 1 of 5 sessions (measured
@@ -1070,6 +1083,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn socket_end_finishes_tcp_and_udp_on_close_but_a_peer_reset_still_fails_the_stream() {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let served = served(local(), Config::default());
+        let connection = served.connect().await.unwrap();
+        let (send, recv) = within(connection.accept_bi()).await.unwrap();
+        let mut control = Control { send, recv, buf: Vec::new() };
+        let RelayPacket::Hello(hello) = control.next().await else { panic!("missing hello") };
+        let bit = webvpn_proto::features::SOCKET_END;
+        assert_ne!(hello.features & bit, 0);
+        control.send(ClientPacket::Hello(Hello::new(bit, "client under test"))).await;
+
+        for reset in [false, true] {
+            let socket = tcp_connect(&mut control, 1, remote).await;
+            let (mut peer, _) = within(listener.accept()).await.unwrap();
+            let (_send, mut recv) = socket_stream(&connection, socket).await;
+            peer.write_all(b"last").await.unwrap();
+            within(recv.read_exact(&mut [0; 4])).await.unwrap();
+            let close = if reset {
+                ClientPacket::TcpReset { id: 2, socket }
+            } else {
+                ClientPacket::TcpClose { id: 2, socket }
+            };
+            assert_eq!(control.ask(close).await, RelayPacket::Ok { id: 2 });
+            assert_eq!(within(recv.read(&mut [0; 1])).await.unwrap(), None);
+        }
+
+        let bind = ClientPacket::UdpBind { id: 1, local: loopback() };
+        let RelayPacket::Socket { socket, .. } = control.ask(bind).await else { panic!("the bind failed") };
+        let (mut send, mut recv) = socket_stream(&connection, socket).await;
+        within(send.write_all(&socket.to_be_bytes())).await.unwrap();
+        assert_eq!(control.ask(ClientPacket::UdpClose { id: 2, socket }).await, RelayPacket::Ok { id: 2 });
+        assert_eq!(within(recv.read(&mut [0; 1])).await.unwrap(), None);
+
+        let listen = ClientPacket::TcpListen { id: 3, local: loopback() };
+        let RelayPacket::Socket { local, .. } = control.ask(listen).await else { panic!("the listen failed") };
+        let peer = within(tokio::net::TcpStream::connect(local)).await.unwrap();
+        let RelayPacket::Accepted { socket, .. } = control.next().await else { panic!("no accepted socket") };
+        let (_send, mut recv) = socket_stream(&connection, socket).await;
+        socket2::SockRef::from(&peer).set_linger(Some(Duration::ZERO)).unwrap();
+        drop(peer);
+        // The original decoder skips PeerReset, and the stream itself still carries the error.
+        assert_eq!(control.next().await, RelayPacket::Unknown { kind: 0x13 });
+        assert_eq!(reset_code(&mut recv).await, http3_code(reset::PEER_RESET).into_inner());
+    }
+
+    #[tokio::test]
     async fn a_client_s_reset_of_its_side_of_a_socket_s_stream_is_a_half_close_toward_the_peer() {
         let listener = TcpListener::bind(loopback()).await.unwrap();
         let remote = listener.local_addr().unwrap();
@@ -1699,6 +1759,28 @@ mod tests {
         let held = crate::testing::live() - before;
         assert!(held <= 2 * BUFFER, "{SENT} bytes of datagrams nothing read hold {held} bytes");
         assert!(connection.close_reason().is_none(), "the relay closed the connection");
+    }
+
+    #[tokio::test]
+    async fn a_finish_cut_short_keeps_no_waiter_per_stream() {
+        let (transport, _client) = connected(quinn::TransportConfig::default()).await;
+        let mut held = 0;
+        for _ in 0..32 {
+            let (mut send, _recv) = within(transport.open_bi()).await.unwrap();
+            send.quic_stream_mut().finish().unwrap();
+            // The connection runs on this thread, so the FIN cannot be acknowledged during this poll.
+            let before = crate::testing::live();
+            {
+                let mut finish = std::pin::pin!(send.finish_close(Duration::from_millis(20)));
+                assert!(finish.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            }
+            if crate::testing::live() > before {
+                held += 1;
+            }
+            send.abandon();
+        }
+        // Allow a timer or a runtime queue to allocate once. A stopped() waiter allocates on every stream.
+        assert!(held < 4, "{held} of 32 cancelled waits kept memory");
     }
 
     #[tokio::test]

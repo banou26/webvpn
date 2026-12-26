@@ -355,15 +355,14 @@ pub(crate) async fn bind<T: Transport, S: Session>(
     };
 
     drop(download);
-    if closing.is_some() {
-        if let Some(stream) = stream.as_mut() {
-            stream.abandon();
-        }
-    }
-    drop((upload_pump, upload_reader));
-    // The port is free before the close is answered, so a client may bind it again at once.
+    drop(upload_pump);
+    // Free the port first, but count the socket until the stream has ended.
     drop(bound_port);
     drop(udp);
+    if let (Some(_), Some(stream)) = (closing, stream.as_mut()) {
+        session.close_stream(stream).await;
+    }
+    drop(upload_reader);
     session.release(socket);
     if let Some(id) = closing {
         session.reply(RelayPacket::Ok { id }).await;
@@ -850,6 +849,7 @@ mod tests {
                 policy: Arc::new(self.policy),
                 relay: self.relay,
                 replies,
+                socket_end: false,
                 udp_carrier: self.carrier,
                 upload_budget: Arc::new(Semaphore::new(self.budget)),
                 lookup_slots: None,
@@ -1606,6 +1606,8 @@ mod tests {
     #[tokio::test]
     async fn a_close_ends_the_socket_and_its_stream_and_frees_the_port_before_it_is_answered() {
         let (mut harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
+        let sender = harness.requests.clone();
+        let last = sender.try_reserve().unwrap();
         // A full reply queue holds the answer back, so the port must be free while the answer still waits.
         let mut held = 0;
         while harness.handle.replies.try_send(RelayPacket::Draining.into()).is_ok() {
@@ -1617,7 +1619,11 @@ mod tests {
             assert_eq!(harness.reply().await, RelayPacket::Draining);
         }
         assert_eq!(harness.reply().await, RelayPacket::Ok { id: 2 });
+        // The session's last try_send reserved its slot before the queue closed and fills it afterwards.
+        timeout(WAIT, sender.closed()).await.unwrap();
+        last.send(ClientPacket::UdpClose { id: 3, socket: SOCKET });
         assert!(harness.ended().await.is_ok());
+        assert_eq!(harness.replies.try_recv(), Ok(RelayPacket::Ok { id: 3 }));
         let read = timeout(WAIT, stream.recv.read(&mut [0; 1])).await.expect("the stream ends in time");
         assert_eq!(read.unwrap(), 0);
     }

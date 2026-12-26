@@ -15,6 +15,8 @@ export const Feature = {
   IP: 1 << 4,
   /** `pace`. */
   PACE: 1 << 5,
+  /** Echo to read closed TCP and UDP streams to their end and receive early TCP peer reset notices. */
+  SOCKET_END: 1 << 6,
 } as const
 
 /** Why a request failed, as an `error` reply carries it. A code not named here is treated as `OTHER`. */

@@ -32,6 +32,9 @@ pub mod features {
     pub const IP: u32 = 1 << 4;
     /// `Pace`.
     pub const PACE: u32 = 1 << 5;
+    /// A client that reads closed TCP and UDP streams to the end echoes this bit. The relay may then finish them in
+    /// order on a client close, and send `PeerReset` ahead of a peer's reset.
+    pub const SOCKET_END: u32 = 1 << 6;
 }
 
 /// The first frame each side writes: the relay first, then the client.
@@ -39,7 +42,7 @@ pub mod features {
 pub struct Hello {
     pub major: u8,
     pub minor: u8,
-    /// Bits of [`features`]. A client sends 0.
+    /// Bits of [`features`]. A client sends 0 or echoes [`features::SOCKET_END`] if offered.
     pub features: u32,
     /// Names the implementation for a person reading a log. Nothing may branch on it.
     pub agent: String,

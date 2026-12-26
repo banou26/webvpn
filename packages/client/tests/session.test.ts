@@ -5,7 +5,7 @@ import type { FakeRelay } from './relay'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { WebVpnError } from '../src'
-import { concat, drain, u32 } from '../src/context'
+import { concat, u32 } from '../src/context'
 import { dnsQuery } from '../src/dns'
 import {
   CloseCode,
@@ -69,6 +69,12 @@ describe('the hello exchange', () => {
     expect(relay.packets).toHaveLength(1)
     expect(session.features).toBe(Feature.LISTEN | Feature.DNS)
     expect(session.carrier).toBe('webtransport')
+  })
+
+  it('echoes only SOCKET_END when offered over WebTransport', async () => {
+    const offered = Feature.DNS | Feature.SOCKET_END | 0x1000
+    expect((await opened(offered)).clientHello).toEqual(hello(Feature.SOCKET_END, 'test client'))
+    expect((await opened(offered, 'websocket')).clientHello).toEqual(hello(0, 'test client'))
   })
 
   it('closes the session with PROTOCOL_ERROR when the relay does not start with its hello', async () => {
@@ -416,7 +422,7 @@ describe('a TCP socket', () => {
   })
 
   it('leaves its stream once it read all the relay counted before the peer\'s reset, and tells of the reset then', async () => {
-    const { relay, session } = await opened()
+    const { relay, session } = await opened(Feature.SOCKET_END)
     const { socket, stream } = await connected(relay, session)
     const reader = socket.readable.getReader()
     stream.write(Uint8Array.of(1, 2))
@@ -435,7 +441,7 @@ describe('a TCP socket', () => {
   })
 
   it('tells of a peer\'s reset that came ahead of its stream, behind the bytes that came with the id', async () => {
-    const { relay, session } = await opened()
+    const { relay, session } = await opened(Feature.SOCKET_END)
     const connecting = session.tcpConnect(SITE)
     await answer(relay, (id) => ({ type: 'socket', id, socket: 5, local: RELAY_END, remote: SITE }))
     relay.send({ type: 'peerReset', socket: 5, bytes: 1 })
@@ -481,24 +487,49 @@ describe('a TCP socket', () => {
     expect(await reader.read()).toEqual({ done: true, value: undefined })
   })
 
-  it('closes with TcpClose, leaves its stream ahead of the Ok, resolves on it and ends its readable cleanly', async () => {
-    const { relay, session } = await opened()
+  it('drains a closed socket through the last byte and the FIN even while the app holds a reader', async () => {
+    const { relay, session } = await opened(Feature.SOCKET_END)
     const { socket, stream } = await connected(relay, session)
     const reader = socket.readable.getReader()
     const closing = socket.close()
     const request = await relay.next()
     expect(request).toEqual({ type: 'tcpClose', id: idOf(request), socket: 5 })
     expect(await isPending(closing)).toBe(true)
-    // the relay's reset of the stream comes right behind its answer
-    expect(stream.seen.cancelled).toBe(true)
+    expect(stream.seen.cancelled).toBe(false)
+    stream.write(new Uint8Array(64 * 1024))
+    await settle()
+    expect(stream.desiredSize()).toBe(1)
     relay.send({ type: 'ok', id: idOf(request) })
     await closing
+    stream.write(Uint8Array.of(1))
+    await settle()
+    expect(stream.desiredSize()).toBe(1)
+    stream.finish()
     expect(await reader.read()).toEqual({ done: true, value: undefined })
     expect(await isPending(socket.reset())).toBe(false)
     // which in Firefox cuts the end of what was written before the close
     expect(stream.seen.aborted).toBe(false)
     // the hello, the connect and the one close
     expect(relay.packets).toHaveLength(3)
+  })
+
+  it('keeps the close behind an upload and its queued finish', async () => {
+    const { relay, session } = await opened(Feature.SOCKET_END)
+    const { socket, stream } = await connected(relay, session)
+    const resume = stream.holdWrites()
+    const writer = socket.writable.getWriter()
+    const upload = Promise.all([writer.write(Uint8Array.of(1)), writer.write(Uint8Array.of(2)), writer.close()])
+    const closing = socket.close()
+    await settle()
+    expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect'])
+    resume()
+    const request = await relay.next()
+    expect(request.type).toBe('tcpClose')
+    expect(stream.received()).toEqual(Uint8Array.of(1, 2))
+    expect(stream.seen.finished).toBe(true)
+    relay.send({ type: 'ok', id: idOf(request) })
+    stream.finish()
+    await Promise.all([upload, closing])
   })
 
   it('reads the relay\'s reset of code 0 as a clean end', async () => {
@@ -722,37 +753,23 @@ describe('a UDP socket over WebTransport', () => {
     expect((await udp.readable.getReader().read()).done).toBe(true)
   })
 
-  it('closes with UdpClose, leaves its stream ahead of the Ok, and resolves closed as the client\'s', async () => {
-    const { relay, session } = await opened()
+  it('drains a closed UDP stream through its last split frame, then releases it', async () => {
+    const { relay, session } = await opened(Feature.SOCKET_END)
     const udp = await bound(relay, session)
     const stream = relay.open(7)
     await settle()
     const closing = udp.close()
-    await settle()
-    expect(stream.seen.cancelled).toBe(true)
     expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ type: 'udpClose', socket: 7 })
     await closing
     expect(await udp.closed).toEqual({ by: 'client' })
-  })
-
-  it('leaves the rest of a closed UDP stream to the drain, even across a split frame', async () => {
-    const { relay, session } = await opened()
-    relay.carrier.leave = drain
-    const udp = await bound(relay, session)
-    const stream = relay.open(7)
-    await settle()
-    const closing = udp.close()
     const frame = encodeFramedUdpPacket({ socket: 7, remote: SITE, data: u32(0xffffffff) })
-    // Two competing reads would take alternate chunks and mistake the last four bytes for a length.
-    stream.write(frame)
     stream.write(frame.subarray(0, -4))
     stream.write(frame.subarray(-4))
     await settle()
     expect(stream.seen.cancelled).toBe(false)
     expect(stream.desiredSize()).toBe(1)
     stream.finish()
-    await answer(relay, (id) => ({ type: 'ok', id }))
-    await closing
+    expect((await udp.readable.getReader().read()).done).toBe(true)
   })
 
   it('resolves closed as the session\'s when the session ends', async () => {

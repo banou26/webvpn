@@ -1,7 +1,7 @@
 import type { Context } from './context.js'
 import type { Address, TcpOption } from './protocol/index.js'
 
-import { EMPTY, noop, ok, streamErrorCode, WebVpnError, within } from './context.js'
+import { drain, EMPTY, noop, ok, streamErrorCode, WebVpnError, within } from './context.js'
 import { ErrorCode, ResetCode } from './protocol/index.js'
 
 // Firefox 151 fails a stream's upload as the relay resets its download, and that error came up to 20 ms ahead of the
@@ -43,10 +43,9 @@ export type TcpSocket = {
   writable: WritableStream<Uint8Array>,
   setOption: (option: TcpOption) => Promise<void>,
   /**
-   * Ends the connection in order: the relay sends the peer what it holds of this side, then closes. It resolves before
-   * the peer has it all, so closing the session right after may cut the end. Over the WebSocket mux it first waits up
-   * to 10 seconds for the write in flight to go out, since that write may wait for credit. After a peer reset, once the
-   * relay reads no more of the writes, that wait lasts until the relay resets the stream, and `reset` goes at once.
+   * Ends the connection in order. Waits up to 10 seconds for pending writes and a queued finish, then asks the
+   * relay to close. It resolves before the peer has it all, so closing the session right after may cut the end.
+   * A `reset` during the wait goes at once.
    */
   close: () => Promise<void>,
   /** Ends the connection with a reset toward the peer, dropping what was not sent. */
@@ -57,9 +56,8 @@ const STREAM_MS = 30_000
 
 const peerReset = () => new WebVpnError(ErrorCode.CONNECTION_RESET, 'the peer reset the connection')
 
-// The WebSocket mux holds part of a write back until the relay's credit, so a TcpClose sent at once would reach the
-// relay ahead of those bytes, and the relay stops passing on a closed socket's bytes once they pause for about 100 ms,
-// or after 5 s. So a close first waits for the write in flight, as long as the session waits for an answer.
+// The control stream can overtake the upload. Even writer.ready can resolve between a write and the finish
+// behind it. A close waits for both, up to the same bound as a control reply.
 const CLOSE_WAIT_MS = 10_000
 
 /** The TCP socket that a `socket` reply or an `accepted` notice names, once its stream arrived. */
@@ -91,11 +89,11 @@ export const tcpSocket = async (
   // watched on the reader rather than in pull, so a write learns of the peer's reset on a socket nobody reads
   reader.closed.then(() => endDownload(false), (error) => endDownload(streamErrorCode(error) === ResetCode.PEER_RESET))
   downloadEnd.then(unheard)
-  // a stream that gave all the peer sent is left before the relay resets it (see `leave` in webtransport.ts)
+  // a stream that gave all the peer sent is left before the relay resets it (see `releaseStream` in webtransport.ts)
   checkReset = () => {
     if (taken !== carried) return
     endDownload(true)
-    context.carrier.leave(reader)
+    context.carrier.releaseStream?.(reader)
   }
   checkReset()
   let controller!: ReadableStreamDefaultController<Uint8Array>
@@ -132,15 +130,14 @@ export const tcpSocket = async (
     cancel: (reason) => reader.cancel(reason),
   }, { highWaterMark: 0 })
 
-  // Chrome 156 counts a stream's unread bytes against the whole session's flow-control window: 1 MiB left unread in
-  // each of 14 to 22 closed sockets stalled every stream, then Chrome closed the session (2026-11-06). So the rest of
-  // the stream is dropped, even under a reader that holds the lock and stopped reading.
+  // A cancel that crosses a FIN with bytes unread can exhaust the whole session's window. In Chromium 159 the
+  // download and UDP socket beside 64 KiB replies stopped after 190 closes. Read to the end even if the app stopped.
   const stopReading = async (asked: Promise<void>) => {
     stopped = true
     try {
       controller.close()
     } catch {}
-    await context.carrier.leave(reader)
+    await drain(reader)
     // The relay reads no more of this side either. Over WebTransport, where Firefox 157 then cut the end of uploads
     // already written, the relay stops this side itself.
     if (context.carrier.kind === 'websocket') {
@@ -168,11 +165,23 @@ export const tcpSocket = async (
   // Firefox 157 never settles a WebTransport write that waited for the peer when the session ended, nor one that was
   // aborted before the peer reads again, so the write in flight is failed from here too.
   let cut = noop
-  const passed = (sent: Promise<void>) => new Promise<void>((resolve, reject) => {
-    cut = reject
-    sent.then(resolve, reject)
-    if (context.ended()) cut()
-  }).catch(failed).finally(context.own(socket, { notice: noop, end: () => cut() }))
+  let pending: Promise<void> | undefined
+  const passed = (sent: Promise<void>) => {
+    const unown = context.own(socket, { notice: noop, end: () => cut() })
+    pending = new Promise<void>((resolve, reject) => {
+      cut = reject
+      sent.then(resolve, reject)
+      if (context.ended()) cut()
+    }).catch(failed).finally(() => {
+      pending = undefined
+      unown()
+    })
+    return pending
+  }
+  // The writable starts its next queued operation as soon as the previous one settles.
+  const flushed = async () => {
+    while (pending && !ending) await pending
+  }
   const writable = new WritableStream<Uint8Array>({
     // passed on at once: the sink's abort runs only once the write in flight settled, which may wait for credit
     start: (controller) => {
@@ -191,7 +200,6 @@ export const tcpSocket = async (
   const end = (type: 'tcpClose' | 'tcpReset') => ending ??= (async () => {
     if (context.ended()) return
     const asked = context.request({ type, socket }, ok)
-    // not once the relay answered, since its reset of the stream comes right behind that answer
     stopReading(asked)
     try {
       await asked
@@ -209,8 +217,8 @@ export const tcpSocket = async (
     setOption: (option) => context.request({ type: 'tcpSetOption', socket, option }, ok),
     // outside `end`, so that a reset asked for during the wait goes at once
     close: async () => {
-      if (!ending && context.carrier.kind === 'websocket') {
-        await within(writer.ready, CLOSE_WAIT_MS, ErrorCode.TIMED_OUT, 'the write did not go out').catch(noop)
+      if (!ending && pending && !context.ended()) {
+        await within(flushed(), CLOSE_WAIT_MS, ErrorCode.TIMED_OUT, 'the write did not go out').catch(noop)
       }
       return end('tcpClose')
     },

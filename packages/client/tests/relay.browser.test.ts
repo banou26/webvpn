@@ -2,7 +2,7 @@ import type { ConnectOptions, Session } from '../src'
 import type { RelayInfo } from './browser/rig'
 
 import { commands, server } from 'vite-plus/test/browser'
-import { afterEach, describe, expect, inject, it } from 'vite-plus/test'
+import { afterEach, describe, expect, inject, it, vi } from 'vite-plus/test'
 
 import { CloseCode, connect, dnsAddresses, dnsQuery, ErrorCode, Feature, formatIp, WebVpnError } from '../src'
 
@@ -133,7 +133,7 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
     expect(await limited(outcome(open.writer.write(Uint8Array.of(1))))).toMatchObject({ closeCode: CloseCode.NORMAL })
   })
 
-  // A reset can keep a stream alive in Chromium. Cancelling as the stream ends can cost Firefox a stream slot.
+  // Chromium keeps a receive stream reset by the relay for as long as the session stays open.
   it('opens many more sockets than it holds at once, and keeps no stream of those that ended', async () => {
     const session = await opened()
     const [held, udp] = [await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp }), await session.udpBind({ ip: LOOPBACK, port: 0 })]
@@ -151,18 +151,22 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
       }
       if (at % 2) expect(await outcome(readText(socket.readable))).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
       else expect(await readText(socket.readable, 'echo')).toBe('echo')
-      await socket.close()
+      if (at % 8 === 2) await socket.reset()
+      else await socket.close()
     }
     for (let from = 0; from < 120; from += 20) await Promise.all(Array.from({ length: 20 }, (_, at) => ended(from + at)))
     if (server.browser === 'chromium') {
-      const kept = await commands.keptStreams()
-      if (transport === 'webtransport') {
-        // The counter must see at least the control stream and the TCP socket we kept open.
-        expect(kept).toBeGreaterThanOrEqual(2)
-        expect(kept).toBeLessThan(10)
-      }
       expect(finished).toHaveLength(30)
-      expect(finished.filter((ref) => ref.deref()).length).toBeLessThan(3)
+      // The relay answers a close before draining the upload. Let the last streams finish on the same session.
+      await vi.waitFor(async () => {
+        const kept = await commands.keptStreams()
+        if (transport === 'webtransport') {
+          // The counter must see at least the control stream and the TCP socket we kept open.
+          expect(kept).toBeGreaterThanOrEqual(2)
+          expect(kept).toBeLessThan(10)
+        }
+        expect(finished.filter((ref) => ref.deref()).length).toBeLessThan(3)
+      }, { interval: 200, timeout: 5000 })
     }
     await held.writable.getWriter().write(encoder.encode('still here'))
     expect(await readText(held.readable, 'still here')).toBe('still here')
@@ -185,6 +189,29 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
     expect(await limited(dialed)).toBe('from the page')
     await listener.close()
     expect(await listener.closed).toEqual({ by: 'client' })
+  })
+
+  it('preserves resets and queued writes after the peer has finished its side', async () => {
+    const session = await opened()
+    const listener = await session.tcpListen({ ip: LOOPBACK, port: 0 })
+    const connections = listener.connections.getReader()
+    const accepted = async () => {
+      const dialed = outcome(commands.dialTcp(listener.local.port, 'from node'))
+      const { value: connection } = await limited(connections.read())
+      expect(await readText(connection!.readable)).toBe('from node')
+      return { connection: connection!, writer: connection!.writable.getWriter(), dialed }
+    }
+    for (let turn = 0; turn < 5; turn++) {
+      const { connection, writer, dialed } = await accepted()
+      await writer.write(encoder.encode('half of it'))
+      await connection.reset()
+      expect(String(await limited(dialed))).toContain('ECONNRESET')
+    }
+    const { connection, writer, dialed } = await accepted()
+    for (const word of ['one ', 'two ', 'three ', 'four']) writer.write(encoder.encode(word)).catch(() => {})
+    await connection.close()
+    expect(await limited(dialed)).toBe('one two three four')
+    await listener.close()
   })
 
   it('reaches the peer as a half close when the page aborts its side of a socket', async () => {

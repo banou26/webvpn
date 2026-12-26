@@ -40,6 +40,7 @@ const LISTENER: &str = "203.0.113.9:8080";
 fn client_packet(name: &str) -> ClientPacket {
     match name {
         "hello" => ClientPacket::Hello(Hello::new(0, "example")),
+        "hello-socket-end" => ClientPacket::Hello(Hello::new(features::SOCKET_END, "example")),
         "auth" => ClientPacket::Auth { id: 6, credential: vec![0xde, 0xad, 0xbe, 0xef] },
         "auth-clear" => ClientPacket::AuthClear { id: 6 },
         "pace" => ClientPacket::Pace { id: 17, group: 2, bytes_per_second: 1_000_000, sockets: vec![5, 9] },
@@ -136,7 +137,7 @@ fn relay_packet(name: &str) -> RelayPacket {
 #[test]
 fn client_frames_match_the_vectors_both_ways() {
     let vectors = vectors("client");
-    assert_eq!(vectors.len(), 19);
+    assert_eq!(vectors.len(), 20);
     for (name, bytes) in vectors {
         let packet = client_packet(name);
         let mut written = Vec::new();

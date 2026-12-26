@@ -4,6 +4,7 @@
 # which a client of this version reads as a hello of another version, and refuses (spec/protocol.md, What every
 # version keeps).
 client hello             00000000115756504e0001000000006578616d706c65
+client hello-socket-end  00000000115756504e0001000000406578616d706c65
 client auth              010000000800000006deadbeef
 client auth-clear        020000000400000006
 client pace              03000000140000001100000002000f42400000000500000009

@@ -88,7 +88,6 @@ export const udpSocket = (context: Context, { socket, local }: Opened): UdpSocke
   const queue: UdpDatagram[] = []
   let unread = 0
   let wake: (() => void) | undefined
-  let download: SocketStream['reader'] | undefined
   let uplink: WritableStreamDefaultWriter<Uint8Array> | undefined
   let uplinkBytes = 0
 
@@ -138,9 +137,10 @@ export const udpSocket = (context: Context, { socket, local }: Opened): UdpSocke
   const readStream = async ({ head, reader }: SocketStream) => {
     const take = framed(decodeFramed)
     try {
-      // Once the drain takes over, another read here would skip part of the next frame.
-      for (let chunk = head; !done;) {
-        for (const { packet } of take(chunk)) if (packet) deliver(packet)
+      for (let chunk = head; ;) {
+        if (!done) {
+          for (const { packet } of take(chunk)) if (packet) deliver(packet)
+        }
         const { value, done: ended } = await reader.read()
         if (ended) return
         chunk = value
@@ -160,9 +160,7 @@ export const udpSocket = (context: Context, { socket, local }: Opened): UdpSocke
   // over WebTransport the relay opens one stream both ways for the socket after its reply; over the mux one toward
   // the client only, before the reply
   context.claim(socket).then((stream) => {
-    download = stream.reader
-    if (done) context.carrier.leave(download)
-    else readStream(stream)
+    readStream(stream)
     if (stream.writable) useUplink(stream.writable)
   }, noop)
   const { openUni } = context.carrier
@@ -202,7 +200,6 @@ export const udpSocket = (context: Context, { socket, local }: Opened): UdpSocke
     context.retire(socket)
     drop()
     wake?.()
-    if (download) context.carrier.leave(download)
     uplink?.close().catch(noop)
     finish(by)
   }

@@ -63,7 +63,9 @@ A relay may require a credential. Until the client presents one, the relay answe
 
 A relay may close, once the credential is given up, what the session could not open without it: a listener, a UDP socket or an IP tunnel. Each ends as when the relay closes it: its `closed` resolves with `{ by: 'relay', code: ErrorCode.AUTH_REQUIRED }`. `webvpnd` closes nothing. A relay built on the `webvpn-server` library closes only listeners and tunnels, and only those its rules keep from a session without a credential. They end after `clearAuth()` resolved. A connection the page already took from a listener's `connections` stays open; as at any end of a listener, the client closes those it had not handed out. A page that needs a listener or a tunnel again presents a credential and opens it again.
 
-`session.features` holds the bits of the relay's hello: `Feature.LISTEN`, `Feature.DNS`, `Feature.AUTH`, `Feature.AUTH_REQUIRED`, `Feature.IP` and `Feature.PACE`. A call that needs a feature the relay does not offer rejects with `UNSUPPORTED`, and the client sends nothing.
+`session.features` holds the bits of the relay's hello. They include `Feature.LISTEN`, `Feature.DNS`, `Feature.AUTH`, `Feature.AUTH_REQUIRED`, `Feature.IP`, `Feature.PACE` and `Feature.SOCKET_END`. A call that needs a feature the relay does not offer rejects with `UNSUPPORTED`, and the client sends nothing.
+
+Starting with `@webvpn/client` 0.5.10, the client automatically agrees to `SOCKET_END` over WebTransport when the relay offers it. This lets a browser free the streams of closed connections while the session stays open. It still reports a peer reset as `CONNECTION_RESET` after the last bytes it received. Earlier clients and relays keep their usual close behavior.
 
 ### How fast the relay may send
 
@@ -121,7 +123,7 @@ A request refused with `NO_STREAM` was not opened: the session holds as many str
 
 - `readable` carries the peer's bytes, and ends when the peer finished its side.
 - `writable` carries bytes to the peer. Closing it is a half close: the peer reads the end, and `readable` stays open.
-- `close()` ends the connection in order, and `reset()` ends it with a reset toward the peer. After either, `readable` ends. Over the WebSocket, `close()` first waits up to 10 seconds for the write in flight to go out. After a peer reset, once the relay reads no more of the writes (below), that wait lasts until the relay resets the socket, and `reset()` goes at once.
+- `close()` ends the connection in order, and `reset()` ends it with a reset toward the peer. After either, `readable` ends. `close()` first waits up to 10 seconds for pending writes and a queued finish. Calling `reset()` during that wait sends the reset at once.
 - `setOption(option)` sets an option, such as `{ type: 'noDelay', value: true }`: `noDelay`, `ttl`, `keepAlive`, `sendBufferSize` or `recvBufferSize`.
 - `local` is the relay's end of the connection, and `remote` the peer's.
 

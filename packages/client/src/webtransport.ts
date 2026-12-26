@@ -69,9 +69,8 @@ export const webTransportCarrier = async (transport: WebTransport, readyTimeoutM
     },
     openUni: () => transport.createUnidirectionalStream(),
     // Chromium (156 and 159, measured 2026-12-27) keeps a stream that the relay reset until the session ends, about 5
-    // KB each, and lets go of one that was cancelled before the reset came. So a stream is cancelled as soon as nobody
-    // waits for more of it.
-    leave: (reader) => cancel(reader).catch(noop),
+    // KB each, and lets go of one that was cancelled before the reset came. Only safe after the last byte.
+    releaseStream: (reader) => cancel(reader).catch(noop),
     closed,
     close,
   }

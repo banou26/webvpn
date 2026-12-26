@@ -62,6 +62,8 @@ pub(crate) struct SessionHandle<T: Transport, S: Session> {
     pub relay: Arc<Shared>,
     /// Frames for the client's control stream, written in order by the session.
     pub replies: mpsc::Sender<RelayFrame>,
+    /// Both hellos contained `SOCKET_END`. The client reads each socket's stream to the end even after a close.
+    pub socket_end: bool,
     pub udp_carrier: UdpCarrier,
     /// The bytes of client UDP packets the session may hold queued.
     pub upload_budget: Arc<Semaphore>,
@@ -177,9 +179,10 @@ pub(crate) async fn run<T: Transport, S: Session>(
         closing = cut(&relay) => Err(closing),
     };
     drop((setup.permit, setup.share));
-    if let Err(closing) = greeted {
-        return closing.close(&*transport, control.as_mut().map(|(send, _)| send)).await;
-    }
+    let socket_end = match greeted {
+        Ok(socket_end) => socket_end,
+        Err(closing) => return closing.close(&*transport, control.as_mut().map(|(send, _)| send)).await,
+    };
     let (send, mut reader) = control.expect("a greeting holds the control stream");
     relay.metrics.count(Counter::Sessions);
     if udp_carrier == UdpCarrier::UniStreamRequired {
@@ -213,6 +216,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
             policy: Arc::new(policy),
             relay: relay.clone(),
             replies,
+            socket_end,
             udp_carrier,
             upload_budget: Arc::new(Semaphore::new(UDP_UPLOAD_QUEUED_BYTES_BUDGET)),
             lookup_slots,
@@ -410,12 +414,15 @@ async fn greet<T: Transport>(
     uploads: &Uploads,
     control: &mut Option<ControlStream<T>>,
     hello: Hello,
-) -> Result<(), Closing> {
+) -> Result<bool, Closing> {
+    let offered = hello.features;
     let (send, recv) = transport.control_stream().await.map_err(|_| Closing::SETUP_FAILED)?;
     let (send, reader) = control.insert((send, ControlReader { recv: uploads.count(recv), buf: Vec::new() }));
     write(send, &RelayPacket::Hello(hello).into()).await.map_err(|_| Closing::SETUP_FAILED)?;
     match reader.next().await {
-        Ok(Some(ClientPacket::Hello(hello))) if hello.compatible() => Ok(()),
+        Ok(Some(ClientPacket::Hello(hello))) if hello.compatible() => {
+            Ok(hello.features & offered & webvpn_proto::features::SOCKET_END != 0)
+        }
         Ok(Some(ClientPacket::Hello(_))) => {
             Err(Closing(close::VERSION_MISMATCH, "the client's version does not suit the relay"))
         }
@@ -459,6 +466,17 @@ impl<R: AsyncRead + Unpin> ControlReader<R> {
 }
 
 impl<T: Transport, S: Session> SessionHandle<T, S> {
+    /// Called after a client close, before the upload is dropped so its stop cannot overtake the finish.
+    pub(crate) async fn close_stream(&self, download: &mut impl SendHalf) {
+        if self.socket_end {
+            let rtt = self.transport.rtt();
+            if tokio::time::timeout(crate::tcp::end_grace(rtt), download.finish_close(rtt)).await.is_ok() {
+                return;
+            }
+        }
+        download.abandon();
+    }
+
     /// Queues a frame for the control stream. The writer task drains the queue, so this waits only on the client
     /// reading its control stream.
     pub(crate) async fn reply(&self, packet: RelayPacket) {
@@ -550,10 +568,11 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
 
     /// Answers the requests left in a socket's queue once its task reads it no more, as the session answers a request
     /// for a socket that is gone: `Ok` for one that ends a socket, `UNKNOWN_SOCKET` for any other. The queue is closed
-    /// first, so the session answers every later request itself.
+    /// first, so the session answers every later request itself. A concurrent `try_send` may have reserved
+    /// space without writing yet. Only `recv` returning `None` says no such request is left.
     pub(crate) async fn answer_left(&self, requests: &mut mpsc::Receiver<ClientPacket>) {
         requests.close();
-        while let Ok(request) = requests.try_recv() {
+        while let Some(request) = requests.recv().await {
             if let Some(answer) = answer_as_gone(request) {
                 self.reply(answer).await;
             }
@@ -1516,7 +1535,7 @@ mod tests {
         for (listen, auth, offered) in offers {
             let config = Config { agent: "relay under test".into(), listen, ..Config::default() };
             let harness = Harness::start(config, auth, UdpCarrier::Bidi).await;
-            assert_eq!(harness.hello, Hello::new(offered, "relay under test"));
+            assert_eq!(harness.hello, Hello::new(offered | features::SOCKET_END, "relay under test"));
         }
     }
 
@@ -2414,6 +2433,7 @@ mod tests {
             policy: Arc::new(Probe::default()),
             relay: Shared::new(Config::default()),
             replies,
+            socket_end: false,
             udp_carrier: UdpCarrier::Bidi,
             upload_budget: Arc::new(Semaphore::new(UDP_UPLOAD_QUEUED_BYTES_BUDGET)),
             lookup_slots: None,

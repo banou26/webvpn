@@ -117,6 +117,14 @@ pub trait SendHalf: AsyncWrite + Unpin + Send + 'static {
     /// side without a read.
     fn abandon(&mut self) {}
 
+    /// Ends the download of a TCP or UDP socket a client with `SOCKET_END` closed. The client reads to the end, so
+    /// a carrier may finish in order. Wait for delivery before the relay drops the upload. The relay calls
+    /// [`abandon`](Self::abandon) if the wait times out. The default keeps the usual close.
+    fn finish_close(&mut self, _rtt: Duration) -> impl Future<Output = ()> + Send {
+        self.abandon();
+        std::future::ready(())
+    }
+
     /// Resolves once the client read what was written on the stream, as far as the carrier can tell. The relay calls it
     /// on the control stream after its `Bye`, within a bound, and closes the session once it resolved, so a carrier
     /// whose close can overtake what was written waits here. The default resolves at once, which suits a carrier whose

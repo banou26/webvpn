@@ -52,6 +52,7 @@ const LISTENER = v4('203.0.113.9', 8080)
 
 const clientPackets: Record<string, ClientPacket> = {
   'hello': hello(0, 'example'),
+  'hello-socket-end': hello(Feature.SOCKET_END, 'example'),
   'auth': { type: 'auth', id: 6, credential: Uint8Array.of(0xde, 0xad, 0xbe, 0xef) },
   'auth-clear': { type: 'authClear', id: 6 },
   'pace': { type: 'pace', id: 17, group: 2, bytesPerSecond: 1_000_000, sockets: [5, 9] },
@@ -121,7 +122,7 @@ const relayPackets: Record<string, RelayFrame> = {
 
 it('client frames match the vectors both ways', () => {
   const group = vectors('client')
-  expect(group).toHaveLength(19)
+  expect(group).toHaveLength(20)
   for (const { name, bytes } of group) {
     const packet = clientPackets[name]
     expect(packet, name).toBeDefined()

@@ -66,11 +66,8 @@ export type Carrier = {
   heard?: () => number,
   /** Opens a stream toward the relay only, on a carrier that has such streams. */
   openUni?: () => Promise<WritableStream<Uint8Array>>,
-  /**
-   * Drops what is left of a stream the relay is about to end, so that the carrier lets go of it. Resolves once the
-   * stream ended for this side. Never rejects.
-   */
-  leave: (reader: ReadableStreamDefaultReader<Uint8Array>) => Promise<void>,
+  /** Releases a stream after its last byte, ahead of a peer reset. A carrier that offers it can use `SOCKET_END`. */
+  releaseStream?: (reader: ReadableStreamDefaultReader<Uint8Array>) => void,
   /**
    * Resolves once, with the first of the close this side asked for and the end the relay or the network caused. An
    * end that carried no session close code reads as `LOST`. Never rejects.

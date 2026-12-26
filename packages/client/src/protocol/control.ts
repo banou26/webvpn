@@ -23,7 +23,7 @@ export type Hello = {
   type: 'hello'
   major: number
   minor: number
-  /** Bits of `Feature`. A client sends 0. */
+  /** Bits of `Feature`. A client sends 0 or echoes `SOCKET_END` if offered. */
   features: number
   /** Names the implementation for a person reading a log. Nothing may branch on it. */
   agent: string

@@ -1,7 +1,7 @@
 import type { Carrier, CloseInfo, Duplex } from '../src/context'
 import type { Address, ClientPacket, Hello, RelayFrame, UdpPacket } from '../src/protocol'
 
-import { concat, drain, framed, u32 } from '../src/context'
+import { concat, framed, u32 } from '../src/context'
 import {
   decodeClientPacket,
   decodeMuxFrame,
@@ -159,7 +159,7 @@ export const fakeRelay = (kind: Carrier['kind'] = 'webtransport') => {
         return uplink.writable
       }
       : undefined,
-    leave: (reader) => kind === 'webtransport' ? reader.cancel().catch(() => {}) : drain(reader),
+    releaseStream: kind === 'webtransport' ? (reader) => reader.cancel().catch(() => {}) : undefined,
     closed,
     close: (code, reason) => {
       settleClosed({ code, reason })

@@ -91,7 +91,7 @@ Type `0x00` in both directions.
 | --- | --- | --- |
 | `magic` | 4 bytes | `WVPN` |
 | `major`, `minor` | `u8`, `u8` | the version, `0`, `1` |
-| `features` | `u32` | a bit set; a client sends 0 |
+| `features` | `u32` | a set of bits. A client sends 0 or echoes `SOCKET_END` if offered. |
 | `agent` | the rest, UTF-8, at most 255 bytes | names the implementation for a person; nothing branches on it |
 
 A receiver reads the version first, then at most 255 bytes of `agent`, and never fails on its encoding.
@@ -106,6 +106,7 @@ Feature bits a relay sets:
 | 3 | `AUTH_REQUIRED` | no socket, tunnel or `DnsQuery` request until an `Auth` succeeded; it answers `AUTH_REQUIRED` before that |
 | 4 | `IP` | `IpOpen`, `IpClose` |
 | 5 | `PACE` | `Pace` |
+| 6 | `SOCKET_END` | The client can read closed TCP and UDP streams to the end and receive `PeerReset`. |
 
 A client sends a request only when the relay set its bit. Unknown bits are ignored.
 
@@ -219,16 +220,19 @@ socket id is complete; a client discards such a stream.
   relay's side.
 - The client resetting its side of the stream is a half close too: the peer reads a clean end, and what the reset
   dropped never reaches it. A client resets the connection with `TcpReset`.
-- A peer that resets the connection makes the relay reset its side of the stream with code 1. The relay may also
-  send `PeerReset` after `Socket` or `Accepted` on the control stream. Its `bytes` counts the bytes the relay wrote to
-  the socket's stream after the id, modulo 4294967296. The notice may arrive before the stream, after its reset or
-  never. A client ignores it for a socket it no longer holds.
+- A peer that resets the connection makes the relay reset its side of the stream with code 1. With `SOCKET_END` in both
+  hellos the relay may also send `PeerReset` after `Socket` or `Accepted` on the control stream. Its `bytes` counts
+  the bytes the relay wrote to the socket's stream after the id, modulo 4294967296. The notice may arrive before the
+  stream, after its reset or never. A client ignores it for a socket it no longer holds.
 - A client that gets `PeerReset` and has received all those bytes may stop reading the stream and report the reset
   after the last byte. A browser may then free the stream sooner. If the count could be a whole multiple of
   4294967296 bytes ahead, keep reading until the stream resets.
 - `TcpClose` ends the socket in order. `TcpReset` ends it with a reset toward the peer and drops what was not sent.
-  Both are answered `Ok`, and the relay then ends its side of the stream: over WebTransport with a reset of code 0,
-  over the mux with `FIN`. For a socket that is closed already, or gone, they are answered `Ok` and do nothing.
+  Both are answered `Ok`. For a socket that is closed already, or gone, they do nothing.
+- On a client close or reset, the relay ends its side of the stream with a reset of code 0 over WebTransport, or
+  with `FIN` over the mux. With `SOCKET_END` in both hellos the relay may finish the WebTransport stream in order
+  instead. The client reads the stream to its end as soon as it asks to close. The reply and the end may arrive in
+  either order. A `TcpReset` still resets the TCP connection to the peer.
 - When the session ends, the relay closes its connections in order, also those it still delivers to after a
   `TcpClose`: a peer reads a clean end, though what the relay had not delivered by then never reaches it.
 
@@ -297,6 +301,8 @@ A stream that carries datagrams starts with the socket id and then repeats `[u32
    stream for each UDP socket of the session, and stops any other stream a client opens: one whose first four bytes
    are not the id of a UDP socket the session holds, one more for a socket it already reads one for, and one whose id
    is not complete within 5 seconds.
+4. With `SOCKET_END` in both hellos, the client reads the relay's stream to the end even after `UdpClose`.
+   The relay may finish that stream in order or reset it with code 0.
 
 A reliable stream under UDP is deliberate: a browser paces and drops WebTransport datagrams, which a protocol on top
 reads as loss on the path.
