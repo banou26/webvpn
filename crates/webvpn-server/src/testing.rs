@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Result};
 use tokio::io::{duplex, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::{timeout, Instant};
-use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket};
+use webvpn_proto::{ClientPacket, ErrorCode, RelayFrame, RelayPacket};
 
 use crate::policy::Refusal;
 use crate::transport::{SendHalf, Transport};
@@ -25,6 +25,26 @@ pub(crate) const WAIT: Duration = Duration::from_secs(5);
 
 /// The bytes each direction of a stream holds unread before its writer waits.
 pub(crate) const STREAM_BUFFER: usize = 64 * 1024;
+
+/// A socket's control frames. Read `frames` directly when expecting an optional notice.
+pub(crate) struct Replies {
+    pub frames: mpsc::Receiver<RelayFrame>,
+}
+
+impl Replies {
+    fn packet(frame: RelayFrame) -> RelayPacket {
+        let RelayFrame::Packet(packet) = frame else { panic!("unexpected notice: {frame:?}") };
+        packet
+    }
+
+    pub async fn recv(&mut self) -> Option<RelayPacket> {
+        self.frames.recv().await.map(Self::packet)
+    }
+
+    pub fn try_recv(&mut self) -> Result<RelayPacket, mpsc::error::TryRecvError> {
+        self.frames.try_recv().map(Self::packet)
+    }
+}
 
 /// Resolves once `done` holds, and fails the test, naming `what`, if it does not within [`WAIT`].
 pub(crate) async fn settled(what: &str, done: impl Fn() -> bool) {

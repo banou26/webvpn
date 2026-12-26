@@ -121,7 +121,7 @@ fn registration<T: Transport, S: Session>(
         // try_send: this runs on the session's own loop, which must never wait on the client reading its control
         // stream, so a full queue drops the notice
         refused: Box::new(move |refusal| {
-            let _ = replies.try_send(RelayPacket::AcceptRefused { listener, code: refusal.code, remote });
+            let _ = replies.try_send(RelayPacket::AcceptRefused { listener, code: refusal.code, remote }.into());
         }),
     }
 }
@@ -158,7 +158,7 @@ mod tests {
     /// A listener of a relay whose own address is `PUBLIC`, after it answered its `TcpListen`.
     struct Listening<S: Session> {
         session: Arc<SessionHandle<MemoryTransport, S>>,
-        replies: mpsc::Receiver<RelayPacket>,
+        replies: testing::Replies,
         requests: mpsc::Sender<ClientPacket>,
         registered: mpsc::Receiver<RegisterSocket>,
         task: JoinHandle<Result<()>>,
@@ -219,7 +219,7 @@ mod tests {
         let wanted = port(&first.answer);
         // The reply queue is full once the first unlisten is answered, so the task then waits to answer the second.
         while first.session.replies.capacity() > 1 {
-            first.session.replies.try_send(RelayPacket::Draining).unwrap();
+            first.session.replies.try_send(RelayPacket::Draining.into()).unwrap();
         }
         for id in [2, 3] {
             first.requests.send(ClientPacket::TcpUnlisten { id, socket: LISTENER }).await.unwrap();

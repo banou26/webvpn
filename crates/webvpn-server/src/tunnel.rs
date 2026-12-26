@@ -928,7 +928,7 @@ mod tests {
         let (session, mut replies) = crate::tcp::tests::handle(transport, Metered::default(), config);
         let permit = session.policy.open_socket(SocketKind::IpTunnel).unwrap();
         session.places.lock().unwrap().insert(7, (SocketKind::IpTunnel, permit, None));
-        while session.replies.try_send(RelayPacket::Draining).is_ok() {}
+        while session.replies.try_send(RelayPacket::Draining.into()).is_ok() {}
         let (requests, queue) = mpsc::channel(10);
         requests.try_send(ClientPacket::IpOpen { id: 1 }).unwrap();
         let (_end, ending) = mpsc::channel(1);

@@ -18,7 +18,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
-use webvpn_proto::{close, ClientPacket, DecodeError, ErrorCode, Hello, RelayPacket, UdpPacket, MAX_RELAY_FRAME_BYTES};
+use webvpn_proto::{
+    close, ClientPacket, DecodeError, ErrorCode, Hello, RelayFrame, RelayPacket, UdpPacket, MAX_RELAY_FRAME_BYTES,
+};
 
 use crate::dns::{self, MAX_LOOKUPS_PER_SESSION};
 use crate::held::{self, Uploads, Watched};
@@ -59,7 +61,7 @@ pub(crate) struct SessionHandle<T: Transport, S: Session> {
     pub policy: Arc<S>,
     pub relay: Arc<Shared>,
     /// Frames for the client's control stream, written in order by the session.
-    pub replies: mpsc::Sender<RelayPacket>,
+    pub replies: mpsc::Sender<RelayFrame>,
     pub udp_carrier: UdpCarrier,
     /// The bytes of client UDP packets the session may hold queued.
     pub upload_budget: Arc<Semaphore>,
@@ -190,7 +192,7 @@ pub(crate) async fn run<T: Transport, S: Session>(
         let mut send = send;
         while let Some(packet) = reply_queue.recv().await {
             carrier.write(Some(0), write(&mut send, &packet)).await?;
-            if matches!(packet, RelayPacket::Bye { .. }) {
+            if matches!(packet, RelayFrame::Packet(RelayPacket::Bye { .. })) {
                 send.deliver().await;
                 break;
             }
@@ -349,7 +351,7 @@ pub(crate) async fn refuse(transport: &impl Transport, code: u32, reason: &str) 
 /// so that a client of any version reads the `Bye`.
 async fn say_bye(send: &mut impl SendHalf, code: u32, reason: &str) -> std::io::Result<()> {
     let reason = &reason[..reason.floor_char_boundary(MAX_RELAY_FRAME_BYTES - 4)];
-    write(send, &RelayPacket::Bye { code, reason: reason.to_owned() }).await?;
+    write(send, &RelayPacket::Bye { code, reason: reason.to_owned() }.into()).await?;
     send.deliver().await;
     Ok(())
 }
@@ -411,7 +413,7 @@ async fn greet<T: Transport>(
 ) -> Result<(), Closing> {
     let (send, recv) = transport.control_stream().await.map_err(|_| Closing::SETUP_FAILED)?;
     let (send, reader) = control.insert((send, ControlReader { recv: uploads.count(recv), buf: Vec::new() }));
-    write(send, &RelayPacket::Hello(hello)).await.map_err(|_| Closing::SETUP_FAILED)?;
+    write(send, &RelayPacket::Hello(hello).into()).await.map_err(|_| Closing::SETUP_FAILED)?;
     match reader.next().await {
         Ok(Some(ClientPacket::Hello(hello))) if hello.compatible() => Ok(()),
         Ok(Some(ClientPacket::Hello(_))) => {
@@ -421,7 +423,7 @@ async fn greet<T: Transport>(
     }
 }
 
-async fn write(send: &mut (impl AsyncWrite + Unpin), packet: &RelayPacket) -> std::io::Result<()> {
+async fn write(send: &mut (impl AsyncWrite + Unpin), packet: &RelayFrame) -> std::io::Result<()> {
     let mut frame = Vec::new();
     packet.encode(&mut frame);
     send.write_all(&frame).await?;
@@ -460,7 +462,7 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
     /// Queues a frame for the control stream. The writer task drains the queue, so this waits only on the client
     /// reading its control stream.
     pub(crate) async fn reply(&self, packet: RelayPacket) {
-        let _ = self.replies.send(packet).await;
+        let _ = self.replies.send(packet.into()).await;
     }
 
     /// Sets what the client is sent at most: over everything the session holds for `group` 0, and for any other over
@@ -511,7 +513,7 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
     pub(crate) async fn tell(&self, owed: &mut VecDeque<RelayPacket>) {
         while !owed.is_empty() {
             let Ok(permit) = self.replies.reserve().await else { return };
-            permit.send(owed.pop_front().expect("a frame is owed"));
+            permit.send(owed.pop_front().expect("a frame is owed").into());
         }
     }
 
@@ -541,7 +543,7 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
         let room = if owed.is_empty() { None } else { self.replies.reserve().await.ok() };
         self.release(socket);
         if let Some(room) = room {
-            room.send(owed.pop_front().expect("a frame is owed"));
+            room.send(owed.pop_front().expect("a frame is owed").into());
             self.tell(&mut owed).await;
         }
     }
@@ -1612,7 +1614,7 @@ mod tests {
             Arc::get_mut(&mut session).expect("held once").udp_carrier = UdpCarrier::UniStreamRequired;
             let permit = policy.open_socket(SocketKind::Tcp).unwrap();
             session.places.lock().unwrap().insert(7, (SocketKind::Tcp, permit, None));
-            while session.replies.try_send(RelayPacket::Draining).is_ok() {}
+            while session.replies.try_send(RelayPacket::Draining.into()).is_ok() {}
 
             let (requests, queue) = mpsc::channel(1);
             requests.try_send(opening.clone()).unwrap();

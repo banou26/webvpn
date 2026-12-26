@@ -339,7 +339,7 @@ pub(crate) async fn bind<T: Transport, S: Session>(
                 None => break Ok(()),
             },
             permit = session.replies.reserve(), if staged.is_some() => match permit {
-                Ok(permit) => permit.send(staged.take().expect("a reply is staged")),
+                Ok(permit) => permit.send(staged.take().expect("a reply is staged").into()),
                 Err(_) => break Err(anyhow!("the session's control stream closed")),
             },
             () = &mut upload_pump => {
@@ -861,7 +861,8 @@ mod tests {
             let (datagrams, datagram_queue) = mpsc::channel(16);
             requests.send(ClientPacket::UdpBind { id: 1, local: self.local }).await.unwrap();
             let task = tokio::spawn(bind(handle.clone(), SOCKET, request_queue, datagram_queue, datagrams.clone()));
-            let mut harness = Harness { client, replies: reply_queue, requests, datagrams, handle, task };
+            let replies = testing::Replies { frames: reply_queue };
+            let mut harness = Harness { client, replies, requests, datagrams, handle, task };
             let reply = harness.reply().await;
             (harness, reply)
         }
@@ -880,7 +881,7 @@ mod tests {
     /// A socket under test, driven from its client's side.
     struct Harness<S: Session> {
         client: Client,
-        replies: mpsc::Receiver<RelayPacket>,
+        replies: testing::Replies,
         requests: mpsc::Sender<ClientPacket>,
         datagrams: mpsc::Sender<QueuedDatagram>,
         handle: Arc<SessionHandle<MemoryTransport, S>>,
@@ -1607,7 +1608,7 @@ mod tests {
         let (mut harness, local, mut stream) = Opening::new(Probe::open()).bind().await;
         // A full reply queue holds the answer back, so the port must be free while the answer still waits.
         let mut held = 0;
-        while harness.handle.replies.try_send(RelayPacket::Draining).is_ok() {
+        while harness.handle.replies.try_send(RelayPacket::Draining.into()).is_ok() {
             held += 1;
         }
         harness.requests.send(ClientPacket::UdpClose { id: 2, socket: SOCKET }).await.unwrap();

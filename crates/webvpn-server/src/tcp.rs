@@ -16,9 +16,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{sleep, timeout, timeout_at, Instant};
+use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 use tracing::debug;
-use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket, TcpOption};
+use webvpn_proto::{ClientPacket, ErrorCode, RelayFrame, RelayPacket, TcpOption};
 
 use crate::dns::{check_query, first_a_record};
 use crate::hairpin;
@@ -102,7 +102,8 @@ pub(crate) async fn connect<T: Transport, S: Session>(
         let route = hairpin::route(&session.relay.hairpin, &*session.policy, Proto::Tcp, target?)?;
         let deadline = setup_deadline.min(Instant::now() + TCP_CONNECT_TIMEOUT);
         let connected = timeout_at(deadline, TcpStream::connect(route.dial)).await;
-        connected.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into())).map_err(|failure| Refusal::from_io(&failure))
+        let connected = connected.unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()));
+        connected.and_then(Connection::new).map_err(|failure| Refusal::from_io(&failure))
     };
     let connection = match connected.await {
         Ok(connection) => connection,
@@ -125,7 +126,7 @@ pub(crate) async fn connect<T: Transport, S: Session>(
 }
 
 /// Runs a socket one of the client's listeners accepted: announces it with `Accepted`, then moves its bytes. A
-/// connection whose stream cannot be opened, or whose peer reset it before the announcement, is never announced.
+/// connection whose stream cannot be opened, or whose peer reset it before that, is never announced.
 pub(crate) async fn accepted<T: Transport, S: Session>(
     session: Arc<SessionHandle<T, S>>,
     socket: u32,
@@ -133,6 +134,7 @@ pub(crate) async fn accepted<T: Transport, S: Session>(
     connection: TcpStream,
     requests: mpsc::Receiver<ClientPacket>,
 ) -> Result<()> {
+    let connection = Connection::new(connection)?;
     let streams = open_bi_with_prefix(&session, socket, None).await?;
     run(&session, socket, Origin::Listener(listener), requests, connection, streams).await
 }
@@ -154,6 +156,25 @@ async fn resolve<T: Transport, S: Session>(
     Ok(SocketAddr::from((address, port)))
 }
 
+/// A connection with what the relay reads of it before it opens a stream for it.
+struct Connection {
+    stream: TcpStream,
+    /// A second descriptor of its kernel socket, taken before the stream is split, so that options set on it apply to
+    /// the connection. It is the last one to close, so that its close with SO_LINGER 0 sends a reset.
+    options: Socket,
+    local: SocketAddr,
+    peer: SocketAddr,
+}
+
+impl Connection {
+    /// Fails when the peer reset the connection already, which getpeername tells (ENOTCONN).
+    fn new(stream: TcpStream) -> std::io::Result<Self> {
+        let (local, peer) = (stream.local_addr()?, stream.peer_addr()?);
+        let options = SockRef::from(&stream).try_clone()?;
+        Ok(Self { stream, options, local, peer })
+    }
+}
+
 /// Whose socket is announced: the client's connect, by its request id, or one of its listeners', by its socket id.
 #[derive(Debug, Clone, Copy)]
 enum Origin {
@@ -172,7 +193,7 @@ async fn run<T, S, W, R>(
     socket: u32,
     origin: Origin,
     mut requests: mpsc::Receiver<ClientPacket>,
-    connection: TcpStream,
+    Connection { stream, options, local, peer }: Connection,
     (mut download, upload): (W, R),
 ) -> Result<()>
 where
@@ -184,30 +205,10 @@ where
     let mut upload = session.uploads.watch(upload);
     let (shed, cut) = (upload.shed(), download.carrier_reset());
     let metrics = &session.relay.metrics;
-    // A peer reset after the connect fails getpeername (ENOTCONN), and a connect is still owed its reply. The second
-    // descriptor of the connection's kernel socket is taken before the split, so options set on it apply to the
-    // connection, and it is the last one to close, so that its close with SO_LINGER 0 sends a reset.
-    let addresses = connection.local_addr().and_then(|local| Ok((local, connection.peer_addr()?)));
-    let ((local, peer), options) = match addresses.and_then(|at| Ok((at, SockRef::from(&connection).try_clone()?))) {
-        Ok(((local, peer), options)) => {
-            let hairpin = &session.relay.hairpin;
-            ((hairpin.public_spelling(local), hairpin.public_spelling(peer)), options)
-        }
-        Err(failure) => {
-            drop(connection);
-            // let go before the reply, which may wait on the client
-            download.fail();
-            drop(upload);
-            match origin {
-                Origin::Connect(id) => session.refuse_opening(socket, id, Refusal::from_io(&failure)).await,
-                Origin::Listener(_) => session.release(socket),
-            }
-            bail!("the socket could not be announced: {failure}");
-        }
-    };
+    let [local, peer] = [local, peer].map(|address| session.relay.hairpin.public_spelling(address));
     // The write half finishes as it is dropped, also where the end of the session drops this task: a close alone resets
     // a peer whose last bytes were not read.
-    let (mut peer_read, mut peer_write) = connection.into_split();
+    let (mut peer_read, mut peer_write) = stream.into_split();
     // What the client is owed and has not been told yet, in order, and the id of the client's TcpClose or TcpReset
     // until its Ok is owed: both stay here, where a reset that cuts a wait short cannot drop them.
     let mut owed = VecDeque::from([match origin {
@@ -307,10 +308,13 @@ where
         let (mut second, mut sent, turns) = (Instant::now(), 0, Turns::default());
         // set once the upload is held: how long a write may wait for the client before the stream is reset
         let mut stall: Option<Duration> = None;
+        // what the stream carries after the socket id, as `PeerReset` counts it
+        let mut bytes = 0u32;
         let peer_reset = loop {
             match peer_read.read(&mut buf).await {
                 Ok(0) => break peer_failed.load(Ordering::Relaxed),
                 Ok(n) => {
+                    bytes = bytes.wrapping_add(n as u32);
                     metrics.add(Counter::BytesDown, n as u64);
                     if inbound {
                         metrics.add(Counter::InboundBytes, n as u64);
@@ -349,7 +353,12 @@ where
             }
         };
         if peer_reset {
-            sleep(grace()).await;
+            // Told ahead of the stream's reset, so that a client that read all of it leaves the stream first: Chromium
+            // keeps what it holds of a stream that was reset until its session ends. The wait for a client that leaves
+            // its control stream unread is part of the grace.
+            let reset = Instant::now() + grace();
+            let _ = timeout_at(reset, session.replies.send(RelayFrame::PeerReset { socket, bytes })).await;
+            sleep_until(reset).await;
             to_client.fail();
         } else {
             let _ = to_client.shutdown().await;
@@ -451,7 +460,7 @@ where
                 None => requests_closed = true,
             },
             permit = session.replies.reserve(), if !owed.is_empty() => match permit {
-                Ok(permit) => permit.send(owed.pop_front().expect("an answer is owed")),
+                Ok(permit) => permit.send(owed.pop_front().expect("an answer is owed").into()),
                 Err(_) => {
                     owed.clear();
                     requests_closed = true;
@@ -460,6 +469,11 @@ where
             failed = &mut down, if !down_ended => {
                 down_ended = true;
                 download_failed = failed;
+                // A reset ends both directions. Waiting for an idle upload here would keep the socket forever,
+                // before the wait for the client's close below could even start.
+                if failed {
+                    break;
+                }
             }
             stream = &mut up, if !up_ended => {
                 up_ended = true;
@@ -602,7 +616,7 @@ pub(crate) mod tests {
         transport: T,
         policy: S,
         config: Config,
-    ) -> (Arc<SessionHandle<T, S>>, mpsc::Receiver<RelayPacket>) {
+    ) -> (Arc<SessionHandle<T, S>>, testing::Replies) {
         handle_on(Shared::new(config), transport, policy)
     }
 
@@ -611,7 +625,7 @@ pub(crate) mod tests {
         relay: Arc<Shared>,
         transport: T,
         policy: S,
-    ) -> (Arc<SessionHandle<T, S>>, mpsc::Receiver<RelayPacket>) {
+    ) -> (Arc<SessionHandle<T, S>>, testing::Replies) {
         let (replies, replied) = mpsc::channel(16);
         let lookup_slots = relay.dns.as_ref().map(|dns| dns.visitor_slots(CLIENT));
         let handle = SessionHandle {
@@ -626,7 +640,7 @@ pub(crate) mod tests {
             uploads: Default::default(),
             pace: Default::default(),
         };
-        (Arc::new(handle), replied)
+        (Arc::new(handle), testing::Replies { frames: replied })
     }
 
     /// The policy of a relay that reaches loopback addresses.
@@ -824,7 +838,7 @@ pub(crate) mod tests {
     /// The client's side of a socket's control requests.
     struct Control {
         requests: mpsc::Sender<ClientPacket>,
-        replies: mpsc::Receiver<RelayPacket>,
+        replies: testing::Replies,
     }
 
     impl Control {
@@ -898,6 +912,7 @@ pub(crate) mod tests {
         let download_half = Cut(Download(relay_download, events.clone()), cut.clone());
         let streams = (download_half, Upload(relay_upload, events.clone()));
         let held = session.clone();
+        let connection = Connection::new(connection).unwrap();
         let task = tokio::spawn(async move { run(&held, 7, Origin::Connect(1), queue, connection, streams).await });
         let announced = within(replies.recv()).await;
         assert!(matches!(announced, Some(RelayPacket::Socket { id: 1, socket: 7, .. })), "{announced:?}");
@@ -907,7 +922,7 @@ pub(crate) mod tests {
     /// Starts `connect` for `request`: the reply it sends first, its task, and the queue for its later requests.
     async fn start<T: Transport, S: Session>(
         session: &Arc<SessionHandle<T, S>>,
-        replies: &mut mpsc::Receiver<RelayPacket>,
+        replies: &mut testing::Replies,
         socket: u32,
         request: ClientPacket,
     ) -> (RelayPacket, JoinHandle<Result<()>>, mpsc::Sender<ClientPacket>) {
@@ -1312,7 +1327,7 @@ pub(crate) mod tests {
         let replies = &relayed.session.replies;
         let room = replies.capacity();
         for _ in 0..room {
-            replies.try_send(RelayPacket::Draining).unwrap();
+            replies.try_send(RelayPacket::Draining.into()).unwrap();
         }
         let requests = &relayed.control.requests;
         requests.send(ClientPacket::TcpSetOption { id: 4, socket: 7, option: TcpOption::NoDelay(true) }).await.unwrap();
@@ -1482,7 +1497,7 @@ pub(crate) mod tests {
             let streams = (download_half, Upload(relay_upload, events.clone()));
             let fill = |session: &SessionHandle<Distant, Probe>| {
                 let mut filled = 0;
-                while session.replies.try_send(RelayPacket::Draining).is_ok() {
+                while session.replies.try_send(RelayPacket::Draining.into()).is_ok() {
                     filled += 1;
                 }
                 filled
@@ -1492,7 +1507,7 @@ pub(crate) mod tests {
                 filled = fill(&session);
             }
             let (connection, peer) = pair(false).await;
-            let held = session.clone();
+            let (held, connection) = (session.clone(), Connection::new(connection).unwrap());
             let task = tokio::spawn(async move { run(&held, 7, Origin::Connect(1), queue, connection, streams).await });
             if waits != "announcement" {
                 assert!(matches!(within(replies.recv()).await, Some(RelayPacket::Socket { id: 1, .. })));
@@ -1553,7 +1568,7 @@ pub(crate) mod tests {
         let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
         session.places.lock().unwrap().insert(7, (SocketKind::Tcp, (), None));
         let mut filled = 0;
-        while session.replies.try_send(RelayPacket::Draining).is_ok() {
+        while session.replies.try_send(RelayPacket::Draining.into()).is_ok() {
             filled += 1;
         }
         let (requests, queue) = mpsc::channel(10);
@@ -1562,6 +1577,7 @@ pub(crate) mod tests {
         let (connection, _peer) = pair(false).await;
         let ((relay_download, _download), (_upload, relay_upload)) = (duplex(1024), duplex(1024));
         let (held, streams) = (session.clone(), (relay_download, relay_upload));
+        let connection = Connection::new(connection).unwrap();
         let task = tokio::spawn(async move { run(&held, 7, Origin::Listener(99), queue, connection, streams).await });
         within(async {
             while session.uploads.watching() == 0 {
@@ -1702,6 +1718,8 @@ pub(crate) mod tests {
         }
         let started = Instant::now();
         reset(peer);
+        assert_eq!(within(control.replies.frames.recv()).await, Some(RelayFrame::PeerReset { socket: 7, bytes: 32 * 1024 }));
+        assert!(events.lock().unwrap().is_empty(), "the client was told once the stream had failed");
         assert_eq!(first_event(&events).await, "download failed");
         assert!(started.elapsed() >= PEER_RESET_GRACE, "the stream failed {:?} after the reset", started.elapsed());
 
@@ -1711,6 +1729,23 @@ pub(crate) mod tests {
         within(download.read_to_end(&mut received)).await.unwrap();
         assert!(received == [2; 32 * 1024], "the client got {} other bytes than the peer's last", received.len());
         assert!(!events.lock().unwrap().contains(&"download finished"));
+    }
+
+    #[tokio::test]
+    async fn a_full_control_queue_does_not_hold_up_the_stream_reset() {
+        let Relayed { session, peer, mut control, task, events, upload: _upload, .. } =
+            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+        let room = session.replies.capacity();
+        for _ in 0..room {
+            session.replies.try_send(RelayPacket::Draining.into()).unwrap();
+        }
+        reset(peer);
+        assert_eq!(first_event(&events).await, "download failed");
+        for _ in 0..room {
+            assert_eq!(control.replies.try_recv(), Ok(RelayPacket::Draining));
+        }
+        control.end(false).await;
+        ends(task, WAIT).await;
     }
 
     // A peer that reset while the client kept writing, with the read side held by a client that does not read yet, so
@@ -1741,6 +1776,7 @@ pub(crate) mod tests {
         sleep(Duration::from_millis(300)).await;
         assert_eq!(*events.lock().unwrap(), ["download failed"], "the socket waits for the client's close");
 
+        assert!(matches!(control.replies.frames.try_recv(), Ok(RelayFrame::PeerReset { socket: 7, .. })));
         let set = ClientPacket::TcpSetOption { id: 4, socket: 7, option: TcpOption::NoDelay(true) };
         control.requests.send(set).await.unwrap();
         let answer = timeout(Duration::from_secs(2), control.replies.recv()).await.expect("an answer in time");
@@ -1749,6 +1785,19 @@ pub(crate) mod tests {
         ends(task, WAIT).await;
         assert_eq!(events.lock().unwrap().last(), Some(&"upload dropped"));
         within(writer).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_peer_reset_ends_a_socket_even_when_the_client_leaves_its_upload_open_and_idle() {
+        let Relayed { mut control, upload: _upload, peer, task, events, .. } =
+            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+        let started = Instant::now();
+        reset(peer);
+        assert_eq!(first_event(&events).await, "download failed");
+        ends(task, PEER_RESET_CLOSE_LIMIT + Duration::from_secs(2)).await;
+        assert!(started.elapsed() >= PEER_RESET_GRACE + PEER_RESET_CLOSE_LIMIT);
+        assert_eq!(*events.lock().unwrap(), ["download failed", "upload dropped"]);
+        assert_eq!(control.replies.frames.try_recv(), Ok(RelayFrame::PeerReset { socket: 7, bytes: 0 }));
     }
 
     #[tokio::test]
@@ -1763,6 +1812,7 @@ pub(crate) mod tests {
         let waited = failed.elapsed();
         assert!(waited >= PEER_RESET_CLOSE_LIMIT - Duration::from_millis(100), "it waited {waited:?} for the client");
         assert_eq!(*events.lock().unwrap(), ["download failed", "upload dropped"]);
+        assert!(matches!(control.replies.frames.try_recv(), Ok(RelayFrame::PeerReset { socket: 7, .. })));
         assert!(control.replies.try_recv().is_err(), "an end the client did not ask for answers nothing");
         within(writer).await.unwrap();
     }
@@ -1931,68 +1981,21 @@ pub(crate) mod tests {
         assert_eq!(read.expect_err("the peer saw a clean end before the reset").kind(), ErrorKind::ConnectionReset);
     }
 
-    // Linux getpeername fails with ENOTCONN once a peer's reset closed the socket.
+    // Linux getpeername fails with ENOTCONN once a peer's reset closed the socket. No stream is opened for such a
+    // connection, which the transport here would refuse with another error.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
-    async fn a_reset_before_the_announcement_answers_a_connect_with_the_error_and_announces_no_accept() {
-        for origin in [Origin::Connect(3), Origin::Listener(99)] {
-            let (mut connection, peer) = pair(false).await;
-            reset(peer);
-            let read = within(connection.read(&mut [0; 16])).await;
-            assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionReset);
-
-            let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
-            let (_requests, queue) = mpsc::channel(1);
-            let streams = (duplex(1024).0, duplex(1024).0);
-            let ended = within(run(&session, 7, origin, queue, connection, streams)).await;
-            assert!(ended.is_err(), "a reset connection is not relayed");
-            match origin {
-                Origin::Connect(_) => assert_eq!(code(&replies.try_recv().unwrap()).0, 3),
-                Origin::Listener(_) => assert!(replies.try_recv().is_err(), "{origin:?} was announced"),
-            }
-            assert_eq!(session.relay.metrics.get(Counter::InboundAnnounced), 0);
-        }
-    }
-
-    // A connect whose peer reset before its announcement lets its stream go before its answer, which waits here on a
-    // client that reads nothing on its control stream: the stream holds nothing of the client's upload meanwhile, and
-    // the socket keeps its place.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[tokio::test]
-    async fn a_reset_before_the_announcement_lets_the_stream_go_before_the_answer_waits_on_the_client() {
+    async fn a_connection_its_peer_reset_already_is_not_announced_and_gets_no_stream() {
         let (mut connection, peer) = pair(false).await;
         reset(peer);
         let read = within(connection.read(&mut [0; 16])).await;
         assert_eq!(read.unwrap_err().kind(), ErrorKind::ConnectionReset);
-        let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
-        session.places.lock().unwrap().insert(7, (SocketKind::Tcp, (), None));
-        let mut filled = 0;
-        while session.replies.try_send(RelayPacket::Draining).is_ok() {
-            filled += 1;
-        }
-        let events = Events::default();
-        let streams = (Download(duplex(1024).0, events.clone()), Upload(duplex(1024).0, events.clone()));
-        let (_requests, queue) = mpsc::channel(1);
-        let held = session.clone();
-        let task = tokio::spawn(async move { run(&held, 7, Origin::Connect(3), queue, connection, streams).await });
 
-        let let_go = timeout(WAIT, async {
-            while events.lock().unwrap().len() < 2 {
-                sleep(Duration::from_millis(5)).await;
-            }
-        });
-        let let_go = let_go.await.is_ok();
-        let seen = events.lock().unwrap().clone();
-        assert!(let_go, "the stream was held while the answer waited: {seen:?}");
-        assert_eq!(seen, ["download failed", "upload dropped"]);
-        assert!(!task.is_finished(), "the answer did not wait on the client");
-        assert!(session.watched(), "no ceiling counts the socket while its answer waits");
-        for _ in 0..filled {
-            assert_eq!(within(replies.recv()).await, Some(RelayPacket::Draining));
-        }
-        assert_eq!(code(&within(replies.recv()).await.unwrap()).0, 3);
-        assert!(!session.watched());
-        assert!(within(task).await.unwrap().is_err(), "a reset connection is not relayed");
+        let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
+        let ended = within(accepted(session.clone(), 7, 99, connection, mpsc::channel(1).1)).await;
+        let failure = ended.unwrap_err().downcast::<std::io::Error>().expect("the address was asked for first");
+        assert_eq!(failure.kind(), ErrorKind::NotConnected);
+        assert!(replies.try_recv().is_err(), "the connection was announced");
     }
 
     #[tokio::test]
