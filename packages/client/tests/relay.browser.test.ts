@@ -176,6 +176,22 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
     await udp.close()
   })
 
+  it('keeps a session moving when a close crosses the end of a large answer', async () => {
+    const session = await opened()
+    const held = await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })
+    const partial = async () => {
+      const socket = await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })
+      await socket.writable.getWriter().write(encoder.encode('answer'))
+      const { value } = await limited(socket.readable.getReader().read())
+      expect(value?.length).toBeGreaterThan(0)
+      await socket.close()
+    }
+    // More than twice Chromium's 15 MiB connection window, which a cancelled read could consume for good.
+    for (let wave = 0; wave < 16; wave++) await Promise.all(Array.from({ length: 10 }, partial))
+    await held.writable.getWriter().write(encoder.encode('still here'))
+    expect(await readText(held.readable, 'still here')).toBe('still here')
+  })
+
   it('accepts a connection on a listener', async () => {
     const session = await opened()
     const listener = await session.tcpListen({ ip: LOOPBACK, port: 0 })

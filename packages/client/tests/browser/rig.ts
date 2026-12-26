@@ -159,6 +159,7 @@ export default async ({ provide }: { provide: (key: string, value: unknown) => v
     socket.on('data', (data) => {
       if (data.toString() === 'reset') socket.resetAndDestroy()
       else if (data.toString() === 'pause') socket.pause().write('paused')
+      else if (data.toString() === 'answer') socket.end(Buffer.alloc(256 * 1024))
       else socket.write(data)
     })
     socket.on('end', () => socket.end())
