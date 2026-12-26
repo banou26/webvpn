@@ -398,11 +398,7 @@ where
                 let _ = upload_done.await;
                 sleep(PEER_RESET_CLOSE_LIMIT).await;
             } => false,
-            // Check SO_ERROR so a spurious readiness event cannot end a working upload.
-            _ = peer_read.as_ref().async_io(Interest::ERROR, || match options.take_error()? {
-                Some(_) => Ok(()),
-                None => Err(ErrorKind::WouldBlock.into()),
-            }) => {
+            () = peer_reset_after_stop(peer_read.as_ref()) => {
                 *resetting = true;
                 true
             }
@@ -473,15 +469,17 @@ where
         // The peer's kernel can acknowledge the entire upload before its application reads a byte.
         // Closing while it still writes then gave Node EPIPE and it dropped its unread input. Wait for
         // its FIN without reading any more of the cancelled download, within the same drain budget.
-        if sent_after_stop && matches!(options.peek(&mut [std::mem::MaybeUninit::uninit()]), Ok(1)) {
+        let peer = to_peer.as_ref();
+        if sent_after_stop && matches!(SockRef::from(peer).peek(&mut [std::mem::MaybeUninit::uninit()]), Ok(1)) {
             let started = Instant::now();
-            let _ = timeout(patience, peer_finished(to_peer.as_ref())).await;
+            let _ = timeout(patience, peer_finished(peer)).await;
             patience = patience.saturating_sub(started.elapsed());
         }
         (upload, patience)
     });
 
     let (mut down_ended, mut up_ended, mut requests_closed) = (false, false, false);
+    let mut remaining = DRAIN_LIMIT;
     // An answer goes out through a place reserved in its own arm, so a client that stalls its own control stream
     // cannot hold this socket's pumps.
     let (mut drain, mut abort, mut download_failed) = (false, false, false);
@@ -529,7 +527,8 @@ where
                     break;
                 }
             }
-            (stream, _) = &mut up, if !up_ended => {
+            (stream, patience) = &mut up, if !up_ended => {
+                remaining = patience;
                 up_ended = true;
                 discarding = peer_failed.load(Ordering::Relaxed);
                 finished_upload = Some(stream);
@@ -587,7 +586,6 @@ where
             session.tell(owed).await;
         }
     }
-    let mut remaining = DRAIN_LIMIT;
     if drains {
         let first_quiet = (DRAIN_FIRST_QUIET + 2 * session.transport.rtt()).min(DRAIN_QUIET);
         let _ = start_drain.send(first_quiet);
@@ -596,12 +594,32 @@ where
         // 96 whole uploads of 4 MiB from a peer (Chromium 156 and Firefox 157, measured 2026-12-23).
         remaining = up.await.1;
     }
-    if drain && stopped {
+    if drain && stopped && !peer_failed.load(Ordering::Relaxed) {
         // After TcpStop, incoming data can remain unread in the kernel. On Linux, dropping the socket now
         // reset the peer after 113152 of 524288 bytes. Only spend what is left of the drain on delivery.
         abort |= timeout(remaining, drain_stopped(options)).await.is_err();
     }
     (closed, abort || upload_cut.load(Ordering::Relaxed))
+}
+
+#[cfg(not(windows))]
+async fn peer_reset_after_stop(peer: &TcpStream) {
+    // Check SO_ERROR so a spurious readiness event cannot end a working upload.
+    let _ = peer
+        .async_io(Interest::ERROR, || match SockRef::from(peer).take_error()? {
+            Some(_) => Ok(()),
+            None => Err(ErrorKind::WouldBlock.into()),
+        })
+        .await;
+}
+
+#[cfg(windows)]
+async fn peer_reset_after_stop(peer: &TcpStream) {
+    // mio reports an established socket's reset as read closure on Windows. A peek sees the reset
+    // even after unread bytes arrived. A clean half close still allows the client to upload.
+    while peer.peek(&mut [0]).await.is_ok() {
+        sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn peer_finished(peer: &TcpStream) {
@@ -626,20 +644,34 @@ fn queued_bytes(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<libc::c_i
     Ok(bytes)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_vendor = "apple")]
+fn queued_bytes(socket: &impl std::os::fd::AsRawFd) -> std::io::Result<libc::c_int> {
+    let (mut bytes, mut size): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+    // SAFETY: the socket stays open and bytes is a c_int of size bytes for the duration of the call.
+    let read = unsafe {
+        libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NWRITE, (&raw mut bytes).cast(), &mut size)
+    };
+    if read < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(bytes)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 async fn drain_stopped(socket: &Socket) {
     let mut interval = Duration::from_millis(2);
-    while queued_bytes(socket).is_ok_and(|bytes| bytes > 0) {
+    // Linux can keep the queue count after a reset, even when a write has consumed SO_ERROR.
+    while queued_bytes(socket).is_ok_and(|bytes| bytes > 0) && socket.peer_addr().is_ok() {
         sleep(interval).await;
         interval = (2 * interval).min(Duration::from_millis(100));
     }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-async fn drain_stopped(socket: &Socket) {
     // On macOS a close with unread data still reset the peer after the last byte of the upload.
+    #[cfg(target_vendor = "apple")]
     let _ = socket.shutdown(std::net::Shutdown::Read);
 }
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+async fn drain_stopped(_socket: &Socket) {}
 
 /// Whether `future` is done, polled once without waiting.
 fn resolved(future: Pin<&mut impl Future<Output = ()>>) -> bool {
@@ -1134,21 +1166,9 @@ pub(crate) mod tests {
         .await;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     fn unacknowledged(socket: &TcpStream) -> libc::c_int {
         queued_bytes(socket).unwrap()
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn unacknowledged(socket: &TcpStream) -> libc::c_int {
-        use std::os::fd::AsRawFd;
-        let (mut bytes, mut size): (libc::c_int, _) = (0, size_of::<libc::c_int>() as libc::socklen_t);
-        // SAFETY: `socket` is an open socket, and `bytes` is a c_int of `size` bytes that outlives the call.
-        let read = unsafe {
-            libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NWRITE, (&raw mut bytes).cast(), &mut size)
-        };
-        assert_eq!(read, 0);
-        bytes
     }
 
     // elsewhere the tests do not wait
@@ -1965,6 +1985,20 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn tcp_stop_does_not_wait_for_an_acknowledgement_after_a_reset() {
+        let (mut connection, peer) = pair(true).await;
+        let socket = SockRef::from(&connection).try_clone().unwrap();
+        socket.set_send_buffer_size(256 * 1024).unwrap();
+        within(connection.write_all(&answer(UNREAD))).await.unwrap();
+        assert!(unacknowledged(&connection) > 0);
+        reset(peer);
+        // The first read or write consumes the error. Linux can still report unsent bytes afterwards.
+        assert_eq!(within(connection.read(&mut [0])).await.unwrap_err().kind(), ErrorKind::ConnectionReset);
+        timeout(Duration::from_secs(1), drain_stopped(&socket)).await.expect("the peer is gone");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn tcp_stop_bounds_the_wait_for_an_upload_queued_in_the_kernel() {
         // The whole upload fits in the relay's send buffer but not in the peer's receive window.
         let (connection, peer) = pair(true).await;
@@ -2041,7 +2075,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     #[tokio::test]
     async fn tcp_stop_releases_an_idle_upload_when_the_peer_resets_later() {
         let Relayed { mut download, peer, upload: _upload, task, session, control: _control, .. } =
