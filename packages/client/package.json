@@ -38,7 +38,7 @@
     "test:browser": "vp test run --project browser"
   },
   "dependencies": {
-    "@banou/ponyfill": "^0.0.21"
+    "@banou/ponyfill": "^0.0.22"
   },
   "devDependencies": {
     "@vitest/browser": "5.1.0",
