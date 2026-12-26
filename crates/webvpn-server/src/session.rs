@@ -12,14 +12,15 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 use webvpn_proto::{
-    close, ClientPacket, DecodeError, ErrorCode, Hello, RelayFrame, RelayPacket, UdpPacket, MAX_RELAY_FRAME_BYTES,
+    close, ClientFrame, ClientPacket, DecodeError, ErrorCode, Hello, RelayFrame, RelayPacket, UdpPacket,
+    MAX_RELAY_FRAME_BYTES,
 };
 
 use crate::dns::{self, MAX_LOOKUPS_PER_SESSION};
@@ -78,9 +79,21 @@ pub(crate) struct SessionHandle<T: Transport, S: Session> {
     pub pace: OnceLock<Pace>,
 }
 
-/// The places a session's sockets hold toward its ceilings, by socket id: each socket's kind, which the ceiling on
-/// tunnels counts, the permit the policy gave it, and the pace of the group the client put it in.
-pub(crate) type Places<P> = Arc<Mutex<HashMap<u32, (SocketKind, P, Option<Arc<Pace>>)>>>;
+/// A socket holds its permit and group membership until it ends. Stopping only the download releases neither.
+pub(crate) struct Place<P> {
+    kind: SocketKind,
+    _permit: P,
+    pace: Option<Arc<Pace>>,
+    stop_download: Option<oneshot::Sender<()>>,
+}
+
+impl<P> Place<P> {
+    pub(crate) fn new(kind: SocketKind, permit: P) -> Self {
+        Self { kind, _permit: permit, pace: None, stop_download: None }
+    }
+}
+
+pub(crate) type Places<P> = Arc<Mutex<HashMap<u32, Place<P>>>>;
 
 /// Gives back the place `socket` holds, and its permit with it, when it still holds one, and says whether it did.
 fn give_back<P>(places: &Places<P>, socket: u32) -> bool {
@@ -267,8 +280,11 @@ pub(crate) async fn run<T: Transport, S: Session>(
                     }
                 }
                 read = reader.next() => match read {
-                    Ok(Some(packet)) => {
-                        if let Err(closing) = state.dispatch(packet).await {
+                    Ok(Some(ClientFrame::TcpStop { id, socket })) => {
+                        state.handle.reply(state.handle.stop_download(id, socket)).await;
+                    }
+                    Ok(Some(frame)) => {
+                        if let Err(closing) = state.dispatch(frame.into_packet()).await {
                             break closing;
                         }
                     }
@@ -420,10 +436,10 @@ async fn greet<T: Transport>(
     let (send, reader) = control.insert((send, ControlReader { recv: uploads.count(recv), buf: Vec::new() }));
     write(send, &RelayPacket::Hello(hello).into()).await.map_err(|_| Closing::SETUP_FAILED)?;
     match reader.next().await {
-        Ok(Some(ClientPacket::Hello(hello))) if hello.compatible() => {
+        Ok(Some(ClientFrame::Packet(ClientPacket::Hello(hello)))) if hello.compatible() => {
             Ok(hello.features & offered & webvpn_proto::features::SOCKET_END != 0)
         }
-        Ok(Some(ClientPacket::Hello(_))) => {
+        Ok(Some(ClientFrame::Packet(ClientPacket::Hello(_)))) => {
             Err(Closing(close::VERSION_MISMATCH, "the client's version does not suit the relay"))
         }
         _ => Err(Closing::SETUP_FAILED),
@@ -451,9 +467,9 @@ impl<R: AsyncRead + Unpin> ControlReader<R> {
     ///
     /// The control loop polls this in a `select!` and drops it whenever another branch is ready first, so it loses
     /// nothing when dropped: `read_buf` keeps what it read, and a frame leaves the buffer only when it is returned.
-    async fn next(&mut self) -> Result<Option<ClientPacket>, DecodeError> {
+    async fn next(&mut self) -> Result<Option<ClientFrame>, DecodeError> {
         loop {
-            if let Some((packet, taken)) = ClientPacket::decode(&self.buf)? {
+            if let Some((packet, taken)) = ClientFrame::decode(&self.buf)? {
                 self.buf.drain(..taken);
                 return Ok(Some(packet));
             }
@@ -466,6 +482,33 @@ impl<R: AsyncRead + Unpin> ControlReader<R> {
 }
 
 impl<T: Transport, S: Session> SessionHandle<T, S> {
+    /// Register before announcing the socket, so a stop right behind the announcement cannot be lost.
+    pub(crate) fn watch_download(&self, socket: u32) -> Option<oneshot::Receiver<()>> {
+        if !self.socket_end {
+            return None;
+        }
+        let mut places = self.places.lock().unwrap();
+        let place = places.get_mut(&socket)?;
+        let (stop, stopped) = oneshot::channel();
+        place.stop_download = Some(stop);
+        Some(stopped)
+    }
+
+    pub(crate) fn stop_download(&self, id: u32, socket: u32) -> RelayPacket {
+        if !self.socket_end {
+            return error(id, Refusal::new(ErrorCode::UNSUPPORTED, NOT_TAKEN));
+        }
+        let stop = match self.places.lock().unwrap().get_mut(&socket) {
+            Some(place) if place.kind == SocketKind::Tcp => place.stop_download.take(),
+            Some(_) => return error(id, Refusal::new(ErrorCode::UNKNOWN_SOCKET, "no TCP socket has this id")),
+            None => None,
+        };
+        if let Some(stop) = stop {
+            let _ = stop.send(());
+        }
+        RelayPacket::Ok { id }
+    }
+
     /// Called after a client close, before the upload is dropped so its stop cannot overtake the finish.
     pub(crate) async fn close_stream(&self, download: &mut impl SendHalf) {
         if self.socket_end {
@@ -494,12 +537,12 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
             return whole.set(bytes_per_second);
         }
         let mut places = self.places.lock().unwrap();
-        let held = places.values().find_map(|(_, _, pace)| pace.as_ref().filter(|pace| pace.group == group).cloned());
+        let held = places.values().find_map(|place| place.pace.as_ref().filter(|pace| pace.group == group).cloned());
         let pace = held.unwrap_or_else(|| Arc::new(Pace::new(group)));
         pace.set(bytes_per_second);
         for socket in sockets {
-            if let Some((_, _, joined)) = places.get_mut(socket) {
-                *joined = Some(pace.clone());
+            if let Some(place) = places.get_mut(socket) {
+                place.pace = Some(pace.clone());
             }
         }
     }
@@ -508,7 +551,7 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
     /// socket's group and then over the session, and says how many. `turns` are the socket's own.
     pub(crate) async fn take_turn(&self, socket: u32, bytes: usize, turns: &Turns) -> usize {
         let Some(whole) = self.pace.get() else { return bytes };
-        let group = self.places.lock().unwrap().get(&socket).and_then(|(_, _, group)| group.clone());
+        let group = self.places.lock().unwrap().get(&socket).and_then(|place| place.pace.clone());
         let [in_group, in_session] = turns;
         let bytes = match group {
             // no more than the session lets go with it, or the group would pay twice for the rest
@@ -856,7 +899,7 @@ impl<P> Registry<P> {
         let (held, tunnels) = {
             let places = self.places.lock().unwrap();
             let tunnels = if kind == SocketKind::IpTunnel {
-                places.values().filter(|(placed, ..)| *placed == SocketKind::IpTunnel).count()
+                places.values().filter(|place| place.kind == SocketKind::IpTunnel).count()
             } else {
                 0
             };
@@ -881,7 +924,7 @@ impl<P> Registry<P> {
             }
         };
         // before the task starts, which may give the place back
-        self.places.lock().unwrap().insert(socket, (kind, permit, None));
+        self.places.lock().unwrap().insert(socket, Place::new(kind, permit));
         let abort = self.tasks.spawn(run(socket));
         self.task_sockets.insert(abort.id(), socket);
         self.sockets.insert(socket, Entry { kind, requests, datagrams, end, abort });
@@ -1073,7 +1116,7 @@ async fn accept_upload_streams<T: Transport, S: Session>(
                 handle.relay.metrics.count(Counter::ClientStreamsStopped);
             }
             Some(Ok(Some((socket, stream)))) = naming.join_next(), if !naming.is_empty() => {
-                let udp = matches!(handle.places.lock().unwrap().get(&socket), Some((SocketKind::Udp, ..)));
+                let udp = handle.places.lock().unwrap().get(&socket).is_some_and(|place| place.kind == SocketKind::Udp);
                 if !udp || read_for.values().any(|&read| read == socket) {
                     handle.relay.metrics.count(Counter::ClientStreamsStopped);
                     continue;
@@ -1465,7 +1508,7 @@ mod tests {
         let (session, replies) = crate::tcp::tests::handle(transport, crate::tcp::tests::local(), Config::default());
         for socket in 0..10 {
             let permit = session.policy.open_socket(SocketKind::Tcp).unwrap();
-            session.places.lock().unwrap().insert(socket, (SocketKind::Tcp, permit, None));
+            session.places.lock().unwrap().insert(socket, Place::new(SocketKind::Tcp, permit));
         }
         (session, (client, replies))
     }
@@ -1537,7 +1580,7 @@ mod tests {
         for (listen, auth, offered) in offers {
             let config = Config { agent: "relay under test".into(), listen, ..Config::default() };
             let harness = Harness::start(config, auth, UdpCarrier::Bidi).await;
-            assert_eq!(harness.hello, Hello::new(offered | features::SOCKET_END, "relay under test"));
+            assert_eq!(harness.hello, Hello::new(offered | features::SOCKET_END | features::TCP_STOP, "relay under test"));
         }
     }
 
@@ -1634,7 +1677,7 @@ mod tests {
             // the carrier on which a UDP socket needs its stream
             Arc::get_mut(&mut session).expect("held once").udp_carrier = UdpCarrier::UniStreamRequired;
             let permit = policy.open_socket(SocketKind::Tcp).unwrap();
-            session.places.lock().unwrap().insert(7, (SocketKind::Tcp, permit, None));
+            session.places.lock().unwrap().insert(7, Place::new(SocketKind::Tcp, permit));
             while session.replies.try_send(RelayPacket::Draining.into()).is_ok() {}
 
             let (requests, queue) = mpsc::channel(1);
@@ -2444,7 +2487,7 @@ mod tests {
             pace: OnceLock::new(),
         });
         let taken = Arc::new(AtomicUsize::new(0));
-        handle.places.lock().unwrap().insert(SOCKET, (SocketKind::Udp, Slot::take(&taken, 1).unwrap(), None));
+        handle.places.lock().unwrap().insert(SOCKET, Place::new(SocketKind::Udp, Slot::take(&taken, 1).unwrap()));
         let (queue, mut queued) = mpsc::channel(8);
         let _accepting = AbortOnDropHandle::new(tokio::spawn(accept_upload_streams(handle, queue)));
 

@@ -284,6 +284,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let metrics = &session.relay.metrics;
+    let stop_download = session.watch_download(socket);
     session.tell(owed).await;
     let inbound = matches!(origin, Origin::Listener(_));
     if inbound {
@@ -305,75 +306,88 @@ where
     let resetting = &mut reset_pending;
     let to_client = download;
     let mut down = Box::pin(async move {
-        let mut buf = vec![0; 64 * 1024];
-        // what the peer sent in the running second: an answer is less than the buffer takes, and a download more
-        let (mut second, mut sent, turns) = (Instant::now(), 0, Turns::default());
-        // set once the upload is held: how long a write may wait for the client before the stream is reset
-        let mut stall: Option<Duration> = None;
-        // what the stream carries after the socket id, as `PeerReset` counts it
-        let mut bytes = 0u32;
-        let peer_reset = loop {
-            match peer_read.read(&mut buf).await {
-                Ok(0) => break peer_failed.load(Ordering::Relaxed),
-                Ok(n) => {
-                    bytes = bytes.wrapping_add(n as u32);
-                    metrics.add(Counter::BytesDown, n as u64);
-                    if inbound {
-                        metrics.add(Counter::InboundBytes, n as u64);
-                    }
-                    let (mut paid, mut written) = (0, 0);
-                    while written < n {
-                        // a piece at a time, or what is small on another socket would wait behind the whole of each
-                        if paid == written {
-                            let piece = session.take_turn(socket, n - paid, &turns).await;
-                            session.policy.relayed(Direction::Down, piece).await;
-                            paid += piece;
-                            if second.elapsed() >= Duration::from_secs(1) {
-                                (second, sent) = (Instant::now(), 0);
-                            }
-                            sent += piece;
+        let forward = async {
+            let mut buf = vec![0; 64 * 1024];
+            // what the peer sent in the running second: an answer is less than the buffer takes, and a download more
+            let (mut second, mut sent, turns) = (Instant::now(), 0, Turns::default());
+            // set once the upload is held: how long a write may wait for the client before the stream is reset
+            let mut stall: Option<Duration> = None;
+            // what the stream carries after the socket id, as `PeerReset` counts it
+            let mut bytes = 0u32;
+            let peer_reset = loop {
+                match peer_read.read(&mut buf).await {
+                    Ok(0) => break peer_failed.load(Ordering::Relaxed),
+                    Ok(n) => {
+                        bytes = bytes.wrapping_add(n as u32);
+                        metrics.add(Counter::BytesDown, n as u64);
+                        if inbound {
+                            metrics.add(Counter::InboundBytes, n as u64);
                         }
-                        let ahead = (sent < buf.len()).then_some(paid - written);
-                        // biased, so a write the client takes always comes ahead of the wait
-                        let write = tokio::select! {
-                            biased;
-                            write = session.transport.write(ahead, to_client.write(&buf[written..paid])) => write,
-                            _ = &mut upload_held, if stall.is_none() => {
-                                stall = Some(held_wait());
-                                continue;
+                        let (mut paid, mut written) = (0, 0);
+                        while written < n {
+                            // a piece at a time, or what is small on another socket would wait behind the whole of each
+                            if paid == written {
+                                let piece = session.take_turn(socket, n - paid, &turns).await;
+                                session.policy.relayed(Direction::Down, piece).await;
+                                paid += piece;
+                                if second.elapsed() >= Duration::from_secs(1) {
+                                    (second, sent) = (Instant::now(), 0);
+                                }
+                                sent += piece;
                             }
-                            _ = sleep(stall.unwrap_or_default()), if stall.is_some() => {
-                                to_client.fail();
-                                return true;
-                            }
-                        };
-                        let Ok(taken @ 1..) = write else {
-                            // A stop can arrive just ahead of TcpReset after a half close. Keep accepting requests
-                            // while the upload runs, counting the wait from the stop even if the upload ends later.
-                            sleep(PEER_RESET_CLOSE_LIMIT).await;
-                            return false;
-                        };
-                        written += taken;
+                            let ahead = (sent < buf.len()).then_some(paid - written);
+                            // biased, so a write the client takes always comes ahead of the wait
+                            let write = tokio::select! {
+                                biased;
+                                write = session.transport.write(ahead, to_client.write(&buf[written..paid])) => write,
+                                _ = &mut upload_held, if stall.is_none() => {
+                                    stall = Some(held_wait());
+                                    continue;
+                                }
+                                _ = sleep(stall.unwrap_or_default()), if stall.is_some() => {
+                                    to_client.fail();
+                                    return true;
+                                }
+                            };
+                            let Ok(taken @ 1..) = write else {
+                                // A stop can arrive just ahead of TcpReset after a half close. Keep accepting requests
+                                // while the upload runs, counting the wait from the stop even if the upload ends later.
+                                sleep(PEER_RESET_CLOSE_LIMIT).await;
+                                return false;
+                            };
+                            written += taken;
+                        }
                     }
+                    Err(_) => break true,
                 }
-                Err(_) => break true,
+            };
+            if peer_reset {
+                // Told ahead of the stream's reset, so that a client that read all of it leaves the stream first: Chromium
+                // keeps what it holds of a stream that was reset until its session ends. The wait for a client that leaves
+                // its control stream unread is part of the grace.
+                let reset = Instant::now() + grace();
+                if session.socket_end {
+                    *resetting = true;
+                    let _ = timeout_at(reset, session.replies.send(RelayFrame::PeerReset { socket, bytes })).await;
+                }
+                sleep_until(reset).await;
+                to_client.fail();
+            } else {
+                let _ = to_client.shutdown().await;
             }
+            peer_reset
         };
-        if peer_reset {
-            // Told ahead of the stream's reset, so that a client that read all of it leaves the stream first: Chromium
-            // keeps what it holds of a stream that was reset until its session ends. The wait for a client that leaves
-            // its control stream unread is part of the grace.
-            let reset = Instant::now() + grace();
-            if session.socket_end {
-                *resetting = true;
-                let _ = timeout_at(reset, session.replies.send(RelayFrame::PeerReset { socket, bytes })).await;
-            }
-            sleep_until(reset).await;
-            to_client.fail();
-        } else {
-            let _ = to_client.shutdown().await;
+        let Some(stop) = stop_download else { return forward.await };
+        // A stop can interrupt a paced or blocked write, but never interrupts the upload. The client reads
+        // the bytes already on their way through the FIN, even after cancelling its own reader.
+        tokio::select! {
+            biased;
+            _ = stop => {}
+            reset = forward => return reset,
         }
-        peer_reset
+        let _ = to_client.shutdown().await;
+        // If the notice was already on its way, the peer is gone. Its upload still needs the reset deadline.
+        *resetting
     });
 
     let (start_drain, mut drain_started) = oneshot::channel::<Duration>();
@@ -954,7 +968,7 @@ pub(crate) mod tests {
         rtt: Duration,
     ) -> (Relayed, CancellationToken) {
         let (session, mut replies) = handle(Distant(rtt), policy, Config::default());
-        session.places.lock().unwrap().insert(7, (SocketKind::Tcp, (), None));
+        session.places.lock().unwrap().insert(7, crate::session::Place::new(SocketKind::Tcp, ()));
         let (requests, queue) = mpsc::channel(10);
         let (upload, relay_upload) = duplex(64 * 1024);
         let (relay_download, download) = duplex(64 * 1024);
@@ -1538,7 +1552,7 @@ pub(crate) mod tests {
         let twice = [false, true].into_iter().flat_map(|by_carrier| cases.clone().map(|case| (by_carrier, case)));
         for (by_carrier, (waits, asked, answers)) in twice {
             let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
-            session.places.lock().unwrap().insert(7, (SocketKind::Tcp, (), None));
+            session.places.lock().unwrap().insert(7, crate::session::Place::new(SocketKind::Tcp, ()));
             let (requests, queue) = mpsc::channel(10);
             let (mut upload, relay_upload) = duplex(64 * 1024);
             let (relay_download, _download) = duplex(64 * 1024);
@@ -1616,7 +1630,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_inbound_socket_reset_before_its_announcement_keeps_its_place_until_a_request_for_it_is_answered() {
         let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
-        session.places.lock().unwrap().insert(7, (SocketKind::Tcp, (), None));
+        session.places.lock().unwrap().insert(7, crate::session::Place::new(SocketKind::Tcp, ()));
         let mut filled = 0;
         while session.replies.try_send(RelayPacket::Draining.into()).is_ok() {
             filled += 1;
@@ -1860,6 +1874,37 @@ pub(crate) mod tests {
         ends(task, WAIT).await;
         assert_eq!(events.lock().unwrap().last(), Some(&"upload dropped"));
         within(writer).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_stop_interrupts_a_paced_download_but_the_upload_keeps_its_place() {
+        let (policy, gate) = Probe::gated(false);
+        let Relayed { mut upload, mut download, mut peer, task, session, control: _control, .. } =
+            relayed(policy.clone(), pair(false).await, NO_RTT).await;
+        peer.write_all(b"x").await.unwrap();
+        testing::settled("download waiting for the policy", || policy.asked() == [0, 1]).await;
+        assert_eq!(session.stop_download(8, 7), RelayPacket::Ok { id: 8 });
+        assert_eq!(within(download.read(&mut [0])).await.unwrap(), 0);
+        assert!(session.watched());
+        upload.write_all(b"y").await.unwrap();
+        upload.shutdown().await.unwrap();
+        gate.send(true).unwrap();
+        assert_eq!(within(peer.read_u8()).await.unwrap(), b'y');
+        ends(task, WAIT).await;
+        assert_eq!(policy.asked(), [1, 1]);
+        assert!(!session.watched());
+    }
+
+    #[tokio::test]
+    async fn stopping_a_download_during_a_peer_reset_does_not_leave_an_idle_upload() {
+        let Relayed { mut control, peer, upload: _upload, task, session, .. } =
+            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+        reset(peer);
+        assert_eq!(within(control.replies.frames.recv()).await, Some(RelayFrame::PeerReset { socket: 7, bytes: 0 }));
+        tokio::time::pause();
+        assert_eq!(session.stop_download(8, 7), RelayPacket::Ok { id: 8 });
+        ends(task, PEER_RESET_CLOSE_LIMIT + Duration::from_secs(1)).await;
+        assert!(!session.watched());
     }
 
     #[tokio::test]

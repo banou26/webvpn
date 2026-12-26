@@ -585,7 +585,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::{timeout, Instant};
     use tokio_util::task::AbortOnDropHandle;
-    use webvpn_proto::{close, ClientPacket, ErrorCode, Hello, RelayPacket, TcpOption, UdpPacket};
+    use webvpn_proto::{close, ClientFrame, ClientPacket, ErrorCode, Hello, RelayPacket, TcpOption, UdpPacket};
     use wtransport::error::{ConnectingError, ConnectionError, StreamReadError, StreamWriteError};
     use wtransport::proto::frame::Frame;
     use wtransport::proto::headers::Headers;
@@ -735,9 +735,9 @@ mod tests {
     }
 
     impl<S: AsyncWrite + Unpin, R: AsyncRead + Unpin> Control<S, R> {
-        async fn send(&mut self, packet: ClientPacket) {
+        async fn send(&mut self, packet: impl Into<ClientFrame>) {
             let mut frame = Vec::new();
-            packet.encode(&mut frame);
+            packet.into().encode(&mut frame);
             within(self.send.write_all(&frame)).await.unwrap();
         }
 
@@ -754,7 +754,7 @@ mod tests {
             .await
         }
 
-        async fn ask(&mut self, request: ClientPacket) -> RelayPacket {
+        async fn ask(&mut self, request: impl Into<ClientFrame>) -> RelayPacket {
             self.send(request).await;
             self.next().await
         }
@@ -1085,6 +1085,45 @@ mod tests {
         socket2::SockRef::from(&peer).set_linger(Some(Duration::ZERO)).unwrap();
         drop(peer);
         assert_eq!(reset_code(&mut recv).await, 0x52e4_a40f_a8dc);
+    }
+
+    #[tokio::test]
+    async fn tcp_stop_ends_only_the_download_and_needs_an_agreement_to_read_the_end() {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let served = served(local(), Config::default());
+        let (_legacy, mut old) = served.open().await;
+        assert_eq!(code(&old.ask(ClientFrame::TcpStop { id: 1, socket: 7 }).await), (1, ErrorCode::UNSUPPORTED));
+
+        let connection = served.connect().await.unwrap();
+        let (send, recv) = within(connection.accept_bi()).await.unwrap();
+        let mut control = Control { send, recv, buf: Vec::new() };
+        let RelayPacket::Hello(hello) = control.next().await else { panic!("missing hello") };
+        assert_ne!(hello.features & webvpn_proto::features::TCP_STOP, 0);
+        control.send(ClientPacket::Hello(Hello::new(webvpn_proto::features::SOCKET_END, "client under test"))).await;
+        let socket = tcp_connect(&mut control, 2, remote).await;
+        let (mut peer, _) = within(listener.accept()).await.unwrap();
+        let (mut upload, mut download) = socket_stream(&connection, socket).await;
+        peer.write_all(b"part").await.unwrap();
+        let mut bytes = [0; 4];
+        within(download.read_exact(&mut bytes)).await.unwrap();
+        assert_eq!(&bytes, b"part");
+        for id in [3, 4] {
+            assert_eq!(control.ask(ClientFrame::TcpStop { id, socket }).await, RelayPacket::Ok { id });
+        }
+        assert_eq!(within(download.read(&mut bytes)).await.unwrap(), None);
+        within(upload.write_all(b"tail")).await.unwrap();
+        within(peer.read_exact(&mut bytes)).await.unwrap();
+        assert_eq!(&bytes, b"tail");
+        let close = ClientPacket::TcpClose { id: 5, socket };
+        assert_eq!(control.ask(close).await, RelayPacket::Ok { id: 5 });
+        assert_eq!(within(peer.read(&mut bytes)).await.unwrap(), 0);
+        assert_eq!(control.ask(ClientFrame::TcpStop { id: 6, socket }).await, RelayPacket::Ok { id: 6 });
+
+        let bind = ClientPacket::UdpBind { id: 7, local: loopback() };
+        let RelayPacket::Socket { socket, .. } = control.ask(bind).await else { panic!("the bind failed") };
+        assert_eq!(code(&control.ask(ClientFrame::TcpStop { id: 8, socket }).await), (8, ErrorCode::UNKNOWN_SOCKET));
+        assert_eq!(control.ask(ClientPacket::UdpClose { id: 9, socket }).await, RelayPacket::Ok { id: 9 });
     }
 
     #[tokio::test]
