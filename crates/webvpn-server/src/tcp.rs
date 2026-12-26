@@ -303,7 +303,7 @@ where
     let mut hold = Some(hold);
     let mut reset_pending = false;
     let resetting = &mut reset_pending;
-    let to_client = &mut *download;
+    let to_client = download;
     let mut down = Box::pin(async move {
         let mut buf = vec![0; 64 * 1024];
         // what the peer sent in the running second: an answer is less than the buffer takes, and a download more
@@ -517,13 +517,10 @@ where
         };
         *close = timeout(PEER_RESET_CLOSE_LIMIT, client_close).await.unwrap_or(None);
     }
-    // The client may stop reading as soon as it gets PeerReset. Waiting for a FIN it can no longer acknowledge
-    // kept every stream slot busy after 97 resets in Chromium. There is no peer left to drain the upload to.
+    // There is no peer left to drain the upload to. A client closing before it read all the bytes still
+    // needs an orderly finish. A client that already stopped its stream needs no acknowledgement.
     if reset_pending && close.is_some() {
-        if !download_failed {
-            download.fail();
-        }
-        return (false, abort);
+        return (!download_failed, abort);
     }
     // A drain keeps its place until the task ends, so it can answer at once. Otherwise a negotiated finish must
     // keep the place until the stream ends. In that case run() sends the Ok just after giving the place back.
@@ -1798,14 +1795,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_close_right_after_the_reset_notice_needs_no_finish_acknowledgement() {
+    async fn a_close_right_after_the_reset_notice_skips_the_drain_but_still_ends_the_stream() {
         let Relayed { mut control, peer, upload: _upload, task, events, .. } =
             relayed(Probe::open(), pair(false).await, NO_RTT).await;
         reset(peer);
         assert_eq!(within(control.replies.frames.recv()).await, Some(RelayFrame::PeerReset { socket: 7, bytes: 0 }));
+        tokio::time::pause();
         control.end(false).await;
-        ends(task, WAIT).await;
-        assert_eq!(*events.lock().unwrap(), ["download failed", "upload dropped"]);
+        ends(task, DRAIN_FIRST_QUIET / 2).await;
+        assert_eq!(*events.lock().unwrap(), ["download reset", "upload dropped"]);
     }
 
     #[tokio::test]

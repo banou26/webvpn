@@ -9,7 +9,9 @@
 
 use std::future::{poll_fn, Future};
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -343,6 +345,12 @@ impl SendHalf for SendStream {
     async fn finish_close(&mut self, rtt: Duration) {
         let stream = self.quic_stream_mut();
         let _ = stream.finish();
+        // quinn also returns Ok when the client already stopped the stream. In that case no FIN went out.
+        // An empty write distinguishes Stopped from ClosedStream without waiting for send credit.
+        let probe = poll_fn(|cx| Poll::Ready(Pin::new(&mut *stream).poll_write(cx, &[]))).await;
+        if matches!(probe, Poll::Ready(Err(quinn::WriteError::Stopped(_)))) {
+            return self.abandon();
+        }
         let mut interval = rtt.clamp(Duration::from_millis(5), Duration::from_millis(100));
         while stream.priority().is_ok() {
             tokio::time::sleep(interval).await;
@@ -1759,6 +1767,18 @@ mod tests {
         let held = crate::testing::live() - before;
         assert!(held <= 2 * BUFFER, "{SENT} bytes of datagrams nothing read hold {held} bytes");
         assert!(connection.close_reason().is_none(), "the relay closed the connection");
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_client_stopped_needs_no_finish_acknowledgement() {
+        let (transport, raw) = connected(quinn::TransportConfig::default()).await;
+        let (mut send, _recv) = within(transport.open_bi()).await.unwrap();
+        let (_upload, mut download) = raw.accept().await;
+        let code = quinn::VarInt::from_u32(42);
+        download.stop(code).unwrap();
+        assert_eq!(within(send.quic_stream_mut().stopped()).await.unwrap(), Some(code));
+        let mut finish = std::pin::pin!(send.finish_close(Duration::from_millis(20)));
+        assert!(finish.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
     }
 
     #[tokio::test]
