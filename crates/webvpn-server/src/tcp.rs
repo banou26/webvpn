@@ -15,7 +15,7 @@ use socket2::{SockRef, Socket, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 use tracing::debug;
 use webvpn_proto::{ClientPacket, ErrorCode, RelayFrame, RelayPacket, TcpOption};
@@ -304,7 +304,7 @@ where
     let mut hold = Some(hold);
     let mut reset_pending = false;
     let resetting = &mut reset_pending;
-    let upload_done = &Notify::new();
+    let (finish_upload, upload_done) = oneshot::channel();
     let stop = stop_download.as_ref();
     let to_client = download;
     let mut down = Box::pin(async move {
@@ -395,7 +395,7 @@ where
         // our upload. Give the peer time to read after the upload finishes, and keep taking a close or reset.
         tokio::select! {
             () = async {
-                upload_done.notified().await;
+                let _ = upload_done.await;
                 sleep(PEER_RESET_CLOSE_LIMIT).await;
             } => false,
             // Check SO_ERROR so a spurious readiness event cannot end a working upload.
@@ -418,6 +418,7 @@ where
         let mut quiet: Option<Duration> = None;
         // how much longer a drain may wait for the peer
         let mut patience = DRAIN_LIMIT;
+        let mut sent_after_stop = false;
         loop {
             // biased, so bytes already there always come ahead of the quiet limit
             let read = tokio::select! {
@@ -458,6 +459,9 @@ where
                     return (upload, Duration::ZERO);
                 };
                 written += taken;
+                if !sent_after_stop {
+                    sent_after_stop = stop.is_some_and(|token| token.is_cancelled());
+                }
             }
         }
         if resolved(cut.as_mut()) {
@@ -465,6 +469,15 @@ where
             return (upload, Duration::ZERO);
         }
         let _ = to_peer.shutdown().await;
+        let _ = finish_upload.send(());
+        // The peer's kernel can acknowledge the entire upload before its application reads a byte.
+        // Closing while it still writes then gave Node EPIPE and it dropped its unread input. Wait for
+        // its FIN without reading any more of the cancelled download, within the same drain budget.
+        if sent_after_stop && matches!(options.peek(&mut [std::mem::MaybeUninit::uninit()]), Ok(1)) {
+            let started = Instant::now();
+            let _ = timeout(patience, peer_finished(to_peer.as_ref())).await;
+            patience = patience.saturating_sub(started.elapsed());
+        }
         (upload, patience)
     });
 
@@ -518,7 +531,6 @@ where
             }
             (stream, _) = &mut up, if !up_ended => {
                 up_ended = true;
-                upload_done.notify_one();
                 discarding = peer_failed.load(Ordering::Relaxed);
                 finished_upload = Some(stream);
             }
@@ -535,7 +547,7 @@ where
 
     drop(down);
     // The control stream can deliver TcpStop and TcpClose together. The close may be polled first.
-    let stopped = stop_download.is_some_and(|token| token.is_cancelled());
+    let stopped = stop.is_some_and(|token| token.is_cancelled());
     session.tell(owed).await;
     if download_failed && close.is_none() && !requests_closed {
         let client_close = async {
@@ -590,6 +602,18 @@ where
         abort |= timeout(remaining, drain_stopped(options)).await.is_err();
     }
     (closed, abort || upload_cut.load(Ordering::Relaxed))
+}
+
+async fn peer_finished(peer: &TcpStream) {
+    // With data still queued, readable stays set until the peer's FIN or reset adds another flag.
+    let mut interval = Duration::from_millis(2);
+    while let Ok(ready) = peer.ready(Interest::READABLE | Interest::ERROR).await {
+        if ready.is_read_closed() || ready.is_error() {
+            break;
+        }
+        sleep(interval).await;
+        interval = (2 * interval).min(Duration::from_millis(100));
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1961,6 +1985,30 @@ pub(crate) mod tests {
 
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     #[tokio::test]
+    async fn tcp_stop_keeps_a_peer_that_writes_before_reading_a_small_upload() {
+        let Relayed { mut upload, mut download, mut peer, mut control, task, session, .. } =
+            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+        assert_eq!(session.stop_download(8, 7), RelayPacket::Ok { id: 8 });
+        assert_eq!(within(download.read(&mut [0])).await.unwrap(), 0);
+        peer.write_all(b"more").await.unwrap();
+        until_sent(&peer).await;
+        upload.write_all(b"x").await.unwrap();
+        upload.shutdown().await.unwrap();
+        assert_eq!(within(peer.peek(&mut [0])).await.unwrap(), 1);
+        control.end(false).await;
+        // A write error can close the peer's reader before it has read even a single acknowledged byte.
+        for _ in 0..3 {
+            sleep(Duration::from_millis(50)).await;
+            peer.write_all(b"more").await.unwrap();
+        }
+        assert_eq!(within(peer.read_u8()).await.unwrap(), b'x');
+        assert_eq!(within(peer.read(&mut [0])).await.unwrap(), 0);
+        peer.shutdown().await.unwrap();
+        ends(task, Duration::from_secs(2)).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[tokio::test]
     async fn tcp_stop_preserves_an_upload_while_the_peer_still_sends_and_reads_late() {
         for close in [false, true] {
             let Relayed { mut upload, mut download, mut peer, mut control, task, session, .. } =
@@ -1983,6 +2031,7 @@ pub(crate) mod tests {
             let end = within(peer.read_to_end(&mut received)).await;
             within(writer).await.unwrap();
             assert!(received == body && end.is_ok(), "close {close}, received {} bytes, end {end:?}", received.len());
+            peer.shutdown().await.unwrap();
             if close {
                 assert_eq!(within(control.replies.recv()).await, Some(RelayPacket::Ok { id: 9 }));
             } else {
