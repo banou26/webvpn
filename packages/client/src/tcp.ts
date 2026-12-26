@@ -48,8 +48,9 @@ export type TcpSocket = {
   setOption: (option: TcpOption) => Promise<void>,
   /**
    * Ends the connection in order. Waits up to 10 seconds for pending writes and a queued finish, then asks the
-   * relay to close. It resolves before the peer has it all, so closing the session right after may cut the end.
-   * A `reset` during the wait goes at once.
+   * relay to close. A `reset` during the wait goes at once. Closing the session right after, or closing the
+   * socket while the peer still sends, may cut the end of an upload. Wait for the peer's acknowledgement
+   * before closing if delivery matters.
    */
   close: () => Promise<void>,
   /** Ends the connection with a reset toward the peer, dropping what was not sent. */

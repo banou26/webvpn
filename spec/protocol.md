@@ -200,9 +200,9 @@ listeners, UDP sockets and [IP tunnels](#ip-tunnels) share them. A relay that ru
 A client ignores `Closed` for a socket id it does not hold: a socket that fails as it opens may be told so.
 
 A socket counts toward the relay's limits until the answer to the request that closes it, or until `Closed`, so a
-client at a limit may open its next socket once it read either. A TCP socket closed with `TcpClose` counts until the
-relay has delivered to the peer what the client sent. The peer may keep the relay waiting for 5 seconds in all, and is
-reset then. A client that must open its next socket at once sends `TcpReset`.
+client at a limit may open its next socket once it read either. A TCP socket closed with `TcpClose` still counts
+while the relay passes on the last bytes of the upload. The peer may keep the relay waiting for 5 seconds in all,
+and is reset then. A client that must open its next socket at once sends `TcpReset`.
 
 A relay may reset a socket's stream when it holds more of its clients' upload unread than it allows, and close the
 session with `HELD_UPLOAD` when the session keeps more room for unread upload than its share while the relay is short
@@ -241,6 +241,10 @@ socket id is complete; a client discards such a stream.
   4294967296 bytes ahead, keep reading until the stream resets.
 - `TcpClose` ends the socket in order. `TcpReset` ends it with a reset toward the peer and drops what was not sent.
   Both are answered `Ok`. For a socket that is closed already, or gone, they do nothing.
+- The reply to `TcpClose` confirms the request. To confirm delivery, wait for an acknowledgement from the peer
+  before closing. A peer that keeps sending as the socket closes can lose the end of the upload. The relay
+  also stops waiting for the client's bytes after a gap of one second, sooner if none have arrived yet and
+  the round trip is short.
 - On a client close or reset, the relay ends its side of the stream with a reset of code 0 over WebTransport, or
   with `FIN` over the mux. With `SOCKET_END` in both hellos the relay may finish the WebTransport stream in order
   instead. The client reads the stream to its end as soon as it asks to close. The reply and the end may arrive in
