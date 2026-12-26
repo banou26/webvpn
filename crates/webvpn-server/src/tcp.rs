@@ -182,6 +182,14 @@ enum Origin {
     Listener(u32),
 }
 
+enum DownloadEnd {
+    Finished,
+    /// The client stopped reading. Its upload can still be active, and its close or reset may be on the way.
+    Stopped,
+    /// The peer reset the connection. No more of the upload can reach it.
+    Reset,
+}
+
 /// Announces the socket, then moves its bytes both ways until both ended or the client closed it.
 ///
 /// The session may reset the socket to hold less of the relay's budget ([`Watched::shed`]) wherever its task waits,
@@ -342,10 +350,10 @@ where
                             }
                             _ = sleep(stall.unwrap_or_default()), if stall.is_some() => {
                                 to_client.fail();
-                                return true;
+                                return DownloadEnd::Reset;
                             }
                         };
-                        let Ok(taken @ 1..) = write else { return false };
+                        let Ok(taken @ 1..) = write else { return DownloadEnd::Stopped };
                         written += taken;
                     }
                 }
@@ -360,10 +368,11 @@ where
             let _ = timeout_at(reset, session.replies.send(RelayFrame::PeerReset { socket, bytes })).await;
             sleep_until(reset).await;
             to_client.fail();
+            DownloadEnd::Reset
         } else {
             let _ = to_client.shutdown().await;
+            DownloadEnd::Finished
         }
-        peer_reset
     });
 
     let (start_drain, mut drain_started) = oneshot::channel::<Duration>();
@@ -425,17 +434,17 @@ where
         upload
     });
 
-    let (mut down_ended, mut up_ended, mut requests_closed) = (false, false, false);
+    let (mut download_end, mut up_ended, mut requests_closed) = (None, false, false);
     // An answer goes out through a place reserved in its own arm, so a client that stalls its own control stream
     // cannot hold this socket's pumps.
-    let (mut drain, mut abort, mut download_failed) = (false, false, false);
+    let (mut drain, mut abort) = (false, false);
     // the client's stream once the upload ended
     let mut finished_upload = None;
     // Set while the stream is held after a failed write to the peer: what the client still sends on it is read and
     // dropped, so that the stream's credit goes on and a write of the client's does not wait on a peer that is gone,
     // until PEER_RESET_DISCARD_BYTES are dropped. The download is then told that the upload is held.
     let (mut discarding, mut dropped) = (false, 0);
-    while !(down_ended && up_ended) {
+    while download_end.is_none() || !up_ended {
         tokio::select! {
             request = requests.recv(), if !requests_closed && owed.is_empty() => match request {
                 Some(ClientPacket::TcpClose { id, .. }) => {
@@ -466,12 +475,10 @@ where
                     requests_closed = true;
                 }
             },
-            failed = &mut down, if !down_ended => {
-                down_ended = true;
-                download_failed = failed;
-                // A reset ends both directions. Waiting for an idle upload here would keep the socket forever,
-                // before the wait for the client's close below could even start.
-                if failed {
+            end = &mut down, if download_end.is_none() => {
+                download_end = Some(end);
+                // A peer reset ends both directions. An idle upload could otherwise keep this socket forever.
+                if matches!(download_end, Some(DownloadEnd::Reset)) {
                     break;
                 }
             }
@@ -493,11 +500,18 @@ where
 
     drop(down);
     session.tell(owed).await;
-    if download_failed && close.is_none() && !requests_closed {
+    // A client that finished its upload can stop the download just ahead of TcpReset. Dropping the connection
+    // here would turn that reset into a clean end for the peer.
+    if matches!(download_end, Some(DownloadEnd::Stopped | DownloadEnd::Reset)) && close.is_none() && !requests_closed {
         let client_close = async {
             while let Some(request) = requests.recv().await {
                 match request {
-                    ClientPacket::TcpClose { id, .. } | ClientPacket::TcpReset { id, .. } => return Some(id),
+                    ClientPacket::TcpClose { id, .. } => return Some(id),
+                    ClientPacket::TcpReset { id, .. } => {
+                        abort = true;
+                        metrics.count(Counter::TcpResets);
+                        return Some(id);
+                    }
                     // the socket moves no more bytes, so it is answered as one that is gone
                     other => {
                         owed.extend(answer_as_gone(other));
@@ -762,7 +776,11 @@ pub(crate) mod tests {
 
     impl AsyncWrite for Download {
         fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-            Pin::new(&mut self.0).poll_write(cx, buf)
+            let result = Pin::new(&mut self.0).poll_write(cx, buf);
+            if matches!(result, Poll::Ready(Err(_))) {
+                self.1.lock().unwrap().push("download stopped");
+            }
+            result
         }
 
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -1969,6 +1987,32 @@ pub(crate) mod tests {
         assert_eq!(end.expect_err("the peer saw a clean end").kind(), ErrorKind::ConnectionReset);
         assert_eq!(session.relay.metrics.get(Counter::TcpResets), 1);
         within(writer).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_download_stopped_after_a_half_close_still_honours_the_clients_reset() {
+        let Relayed { mut control, mut upload, download, mut peer, task, session, events } =
+            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+        upload.shutdown().await.unwrap();
+        assert_eq!(within(peer.read(&mut [0; 1])).await.unwrap(), 0);
+        // STOP_SENDING can reach a blocked write ahead of TcpReset on the control stream.
+        drop(download);
+        peer.write_all(b"last").await.unwrap();
+        assert_eq!(first_event(&events).await, "download stopped");
+        control.end(true).await;
+        ends(task, WAIT).await;
+        assert_eq!(session.relay.metrics.get(Counter::TcpResets), 1);
+        #[cfg(target_os = "linux")]
+        within(async {
+            loop {
+                if let Some(error) = SockRef::from(&peer).take_error().unwrap() {
+                    assert!(matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe), "{error}");
+                    break;
+                }
+                sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
