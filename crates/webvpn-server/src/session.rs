@@ -470,7 +470,9 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
     pub(crate) async fn close_stream(&self, download: &mut impl SendHalf) {
         if self.socket_end {
             let rtt = self.transport.rtt();
-            if tokio::time::timeout(crate::tcp::end_grace(rtt), download.finish_close(rtt)).await.is_ok() {
+            // The client may have a full receive window to drain. With ten 1 MiB replies at a time, Chromium
+            // 159 kept 10 to 16 of 200 streams at 250 ms plus two round trips, and one with a second to finish.
+            if tokio::time::timeout(Duration::from_secs(1), download.finish_close(rtt)).await.is_ok() {
                 return;
             }
         }
