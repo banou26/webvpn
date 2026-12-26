@@ -11,7 +11,7 @@ mod udp;
 mod wire;
 
 pub use control::{
-    features, ClientPacket, Hello, RelayPacket, MAGIC, MAX_AGENT_BYTES, MAX_CLIENT_FRAME_BYTES,
+    features, ClientPacket, Hello, RelayFrame, RelayPacket, MAGIC, MAX_AGENT_BYTES, MAX_CLIENT_FRAME_BYTES,
     MAX_RELAY_FRAME_BYTES, VERSION,
 };
 pub use error::{close, reset, DecodeError, ErrorCode};

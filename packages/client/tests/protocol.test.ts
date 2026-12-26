@@ -1,4 +1,4 @@
-import type { Address, ClientPacket, Hello, RelayPacket } from '../src'
+import type { Address, ClientPacket, Hello, RelayFrame, RelayPacket } from '../src'
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -10,6 +10,7 @@ import {
   decodeClientPacket,
   decodeIpFrame,
   decodeMuxFrame,
+  decodeRelayFrame,
   decodeRelayPacket,
   decodeUdpPacket,
   encodeClientPacket,
@@ -89,7 +90,7 @@ const PUBLIC_V6 = Uint8Array.of(0x20, 0x01, 0x0d, 0xb8, ...new Uint8Array(11), 9
 /** The shortest hello of a later version, which a client of this version reads as a hello of another version. */
 const LATER_HELLO: Hello = { type: 'hello', major: 0, minor: 2, features: 0, agent: '' }
 
-const relayPackets: Record<string, RelayPacket> = {
+const relayPackets: Record<string, RelayFrame> = {
   'hello': hello(Feature.LISTEN | Feature.DNS, 'webvpnd'),
   'hello-later': LATER_HELLO,
   'ok': { type: 'ok', id: 7 },
@@ -113,6 +114,7 @@ const relayPackets: Record<string, RelayPacket> = {
   'accepted': { type: 'accepted', listener: 6, socket: 7, local: LISTENER, remote: RELAY_PORT },
   'accept-refused': { type: 'acceptRefused', listener: 6, code: ErrorCode.CAPACITY, remote: RELAY_PORT },
   'closed': { type: 'closed', socket: 9, code: ErrorCode.CAPACITY },
+  'peer-reset': { type: 'peerReset', socket: 9, bytes: 123_456 },
   'draining': { type: 'draining' },
   'bye': { type: 'bye', code: CloseCode.RESTARTING, reason: 'the relay is stopping' },
 }
@@ -130,12 +132,14 @@ it('client frames match the vectors both ways', () => {
 
 it('relay frames match the vectors both ways', () => {
   const group = vectors('relay')
-  expect(group).toHaveLength(14)
+  expect(group).toHaveLength(15)
   for (const { name, bytes } of group) {
     const packet = relayPackets[name]
     expect(packet, name).toBeDefined()
     expect(hex(encodeRelayPacket(packet!)), name).toBe(hex(bytes))
-    expect(decodeRelayPacket(bytes), name).toEqual({ packet, taken: bytes.byteLength })
+    expect(decodeRelayFrame(bytes), name).toEqual({ packet, taken: bytes.byteLength })
+    const original = name === 'peer-reset' ? { type: 'unknown', kind: 0x13 } : packet
+    expect(decodeRelayPacket(bytes), name).toEqual({ packet: original, taken: bytes.byteLength })
   }
 })
 
@@ -179,12 +183,12 @@ it('a frame is read only once it is whole, at every cut, and leaves the next one
   const draining = Uint8Array.of(0x20, 0, 0, 0, 0)
   for (const { name, bytes } of vectors('relay')) {
     for (let cut = 0; cut < bytes.byteLength; cut++) {
-      expect(decodeRelayPacket(bytes.subarray(0, cut)), `${name} cut at ${cut}`).toBeUndefined()
+      expect(decodeRelayFrame(bytes.subarray(0, cut)), `${name} cut at ${cut}`).toBeUndefined()
     }
     const two = new Uint8Array(bytes.byteLength + draining.byteLength)
     two.set(bytes)
     two.set(draining, bytes.byteLength)
-    expect(decodeRelayPacket(two)?.taken, name).toBe(bytes.byteLength)
+    expect(decodeRelayFrame(two)?.taken, name).toBe(bytes.byteLength)
     expect(decodeRelayPacket(two.subarray(bytes.byteLength))).toEqual({ packet: { type: 'draining' }, taken: 5 })
   }
 })
@@ -287,7 +291,7 @@ it('a udp payload over the limit is refused from its length', () => {
 it('a control packet holds copies, so the bytes it was read from may be reused', () => {
   for (const { name, bytes } of vectors('relay')) {
     const source = bytes.slice()
-    const decoded = decodeRelayPacket(source)
+    const decoded = decodeRelayFrame(source)
     source.fill(0xff)
     expect(decoded?.packet, name).toEqual(relayPackets[name])
   }

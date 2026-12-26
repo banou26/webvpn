@@ -111,6 +111,7 @@ mod relay {
     pub const ACCEPTED: u8 = 0x10;
     pub const ACCEPT_REFUSED: u8 = 0x11;
     pub const CLOSED: u8 = 0x12;
+    pub const PEER_RESET: u8 = 0x13;
     pub const DRAINING: u8 = 0x20;
     pub const BYE: u8 = 0x21;
 }
@@ -282,7 +283,8 @@ impl ClientPacket {
     }
 }
 
-/// A control frame a relay sends: a reply, which starts with the request's `id`, or a notice.
+/// A reply or notice in the original set of relay packets. To keep exhaustive matches working, optional notices
+/// added later decode as [`Unknown`](Self::Unknown). Use [`RelayFrame`] to read those notices too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayPacket {
     Hello(Hello),
@@ -321,7 +323,7 @@ pub enum RelayPacket {
     /// session close code it closes with, from `webvpn_proto::close`, and `reason` is for a person. A client takes the
     /// session's code from it, since a carrier may not show its own close to the client.
     Bye { code: u32, reason: String },
-    /// A type this crate does not name, which a client skips.
+    /// A type outside this set, which a client skips.
     Unknown { kind: u8 },
 }
 
@@ -444,6 +446,48 @@ impl RelayPacket {
             kind => Self::Unknown { kind },
         };
         Ok(Some((packet, taken)))
+    }
+}
+
+/// A control frame from the relay, including optional notices. A client skips any it does not know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RelayFrame {
+    /// A reply or notice understood by the original decoder.
+    Packet(RelayPacket),
+    /// The TCP peer reset the connection. `bytes` counts the bytes the relay wrote after the socket id, modulo
+    /// 2^32. The stream may arrive later. The client reports the reset after the last byte.
+    PeerReset { socket: u32, bytes: u32 },
+}
+
+impl From<RelayPacket> for RelayFrame {
+    fn from(packet: RelayPacket) -> Self {
+        Self::Packet(packet)
+    }
+}
+
+impl RelayFrame {
+    /// Appends one frame.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Packet(packet) => packet.encode(out),
+            Self::PeerReset { socket, bytes } => {
+                let at = open(out);
+                put_u32(out, *socket);
+                put_u32(out, *bytes);
+                seal(out, at, relay::PEER_RESET);
+            }
+        }
+    }
+
+    /// Reads one frame and its length from the front of `buf`. Returns `None` until the whole frame is there.
+    pub fn decode(buf: &[u8]) -> Result<Option<(Self, usize)>, DecodeError> {
+        if buf.first() != Some(&relay::PEER_RESET) {
+            return Ok(RelayPacket::decode(buf)?.map(|(packet, taken)| (Self::Packet(packet), taken)));
+        }
+        let Some((_, body, taken)) = split(buf, MAX_RELAY_FRAME_BYTES)? else { return Ok(None) };
+        let mut r = Reader(body);
+        Ok(Some((Self::PeerReset { socket: r.u32()?, bytes: r.u32()? }, taken)))
     }
 }
 

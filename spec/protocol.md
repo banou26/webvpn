@@ -146,6 +146,7 @@ Any request may be answered by `Error` instead.
 | `0x10` | `Accepted` | `listener u32`, `socket u32`, `local Address`, `remote Address` |
 | `0x11` | `AcceptRefused` | `listener u32`, `code u16`, `remote Address` |
 | `0x12` | `Closed` | `socket u32`, `code u16` |
+| `0x13` | `PeerReset` | `socket u32`, `bytes u32` |
 | `0x20` | `Draining` | nothing |
 | `0x21` | `Bye` | `code u32`, a session close code, then `reason`, the rest, UTF-8, for a person |
 
@@ -218,7 +219,13 @@ socket id is complete; a client discards such a stream.
   relay's side.
 - The client resetting its side of the stream is a half close too: the peer reads a clean end, and what the reset
   dropped never reaches it. A client resets the connection with `TcpReset`.
-- A peer that resets the connection makes the relay reset its side of the stream with code 1.
+- A peer that resets the connection makes the relay reset its side of the stream with code 1. The relay may also
+  send `PeerReset` after `Socket` or `Accepted` on the control stream. Its `bytes` counts the bytes the relay wrote to
+  the socket's stream after the id, modulo 4294967296. The notice may arrive before the stream, after its reset or
+  never. A client ignores it for a socket it no longer holds.
+- A client that gets `PeerReset` and has received all those bytes may stop reading the stream and report the reset
+  after the last byte. A browser may then free the stream sooner. If the count could be a whole multiple of
+  4294967296 bytes ahead, keep reading until the stream resets.
 - `TcpClose` ends the socket in order. `TcpReset` ends it with a reset toward the peer and drops what was not sent.
   Both are answered `Ok`, and the relay then ends its side of the stream: over WebTransport with a reset of code 0,
   over the mux with `FIN`. For a socket that is closed already, or gone, they are answered `Ok` and do nothing.

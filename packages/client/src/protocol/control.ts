@@ -75,7 +75,7 @@ export type ClientPacket =
   /** A type this package does not name. A relay answers `id`, when the body held one, with `UNSUPPORTED`. */
   | { type: 'unknown', kind: number, id?: number }
 
-/** A control frame a relay sends: a reply, which carries the request's `id`, or a notice. */
+/** The original set of relay packets. Optional notices added later decode as `unknown` here. */
 export type RelayPacket =
   | Hello
   /** The request was done and has nothing to return. */
@@ -118,8 +118,14 @@ export type RelayPacket =
    * not show its own close to the page.
    */
   | { type: 'bye', code: number, reason: string }
-  /** A type this package does not name, which a client skips. */
+  /** A type outside this set, which a client skips. */
   | { type: 'unknown', kind: number }
+
+/** A control frame from the relay, including optional notices. A client skips any it does not know. */
+export type RelayFrame =
+  | RelayPacket
+  /** The TCP peer reset the connection. `bytes` counts the bytes the relay wrote after the socket id, modulo 2^32. */
+  | { type: 'peerReset', socket: number, bytes: number }
 
 const CLIENT = {
   hello: 0x00,
@@ -153,6 +159,7 @@ const RELAY = {
   accepted: 0x10,
   acceptRefused: 0x11,
   closed: 0x12,
+  peerReset: 0x13,
   draining: 0x20,
   bye: 0x21,
 } as const
@@ -297,7 +304,7 @@ export const decodeClientPacket = (bytes: Uint8Array) => {
 }
 
 /** The packet as one frame. */
-export const encodeRelayPacket = (packet: RelayPacket) => {
+export const encodeRelayPacket = (packet: RelayFrame) => {
   const w = open(packet.type === 'unknown' ? packet.kind : RELAY[packet.type])
   switch (packet.type) {
     case 'hello':
@@ -332,6 +339,9 @@ export const encodeRelayPacket = (packet: RelayPacket) => {
       break
     case 'closed':
       w.u32(packet.socket).u16(packet.code)
+      break
+    case 'peerReset':
+      w.u32(packet.socket).u32(packet.bytes)
       break
     case 'bye':
       w.u32(packet.code).put(encoder.encode(packet.reason))
@@ -379,4 +389,13 @@ const readRelayPacket = (kind: number, r: Reader): RelayPacket => {
 export const decodeRelayPacket = (bytes: Uint8Array) => {
   const frame = split(bytes, MAX_RELAY_FRAME_BYTES)
   return frame && { packet: readRelayPacket(frame.kind, frame.body), taken: frame.taken }
+}
+
+/** Like `decodeRelayPacket`, with optional notices such as `peerReset` decoded as well. */
+export const decodeRelayFrame = (bytes: Uint8Array): { packet: RelayFrame, taken: number } | undefined => {
+  if (bytes[0] !== RELAY.peerReset) return decodeRelayPacket(bytes)
+  const frame = split(bytes, MAX_RELAY_FRAME_BYTES)
+  if (!frame) return
+  const { body, taken } = frame
+  return { packet: { type: 'peerReset', socket: body.u32(), bytes: body.u32() }, taken }
 }

@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 
 use webvpn_proto::{
-    close, features, ip, mux, ClientPacket, DecodeError, ErrorCode, Hello, RelayPacket, TcpOption, UdpOption, UdpPacket,
-    MAX_CLIENT_FRAME_BYTES, MAX_UDP_PAYLOAD_BYTES, VERSION,
+    close, features, ip, mux, ClientPacket, DecodeError, ErrorCode, Hello, RelayFrame, RelayPacket, TcpOption, UdpOption,
+    UdpPacket, MAX_CLIENT_FRAME_BYTES, MAX_UDP_PAYLOAD_BYTES, VERSION,
 };
 
 const VECTORS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/vectors/v0.txt"));
@@ -149,13 +149,20 @@ fn client_frames_match_the_vectors_both_ways() {
 #[test]
 fn relay_frames_match_the_vectors_both_ways() {
     let vectors = vectors("relay");
-    assert_eq!(vectors.len(), 14);
+    assert_eq!(vectors.len(), 15);
     for (name, bytes) in vectors {
-        let packet = relay_packet(name);
+        let packet = if name == "peer-reset" {
+            assert_eq!(RelayPacket::decode(&bytes), Ok(Some((RelayPacket::Unknown { kind: 0x13 }, bytes.len()))));
+            RelayFrame::PeerReset { socket: 9, bytes: 123_456 }
+        } else {
+            let packet = relay_packet(name);
+            assert_eq!(RelayPacket::decode(&bytes), Ok(Some((packet.clone(), bytes.len()))), "{name} read");
+            RelayFrame::Packet(packet)
+        };
         let mut written = Vec::new();
         packet.encode(&mut written);
         assert_eq!(hex(&written), hex(&bytes), "{name} written");
-        assert_eq!(RelayPacket::decode(&bytes), Ok(Some((packet, bytes.len()))), "{name} read");
+        assert_eq!(RelayFrame::decode(&bytes), Ok(Some((packet, bytes.len()))), "{name} read");
     }
 }
 
@@ -208,11 +215,11 @@ fn data_packets_match_the_vectors_both_ways() {
 fn a_frame_is_read_only_once_it_is_whole_and_leaves_the_next_one() {
     for (name, bytes) in vectors("relay") {
         for cut in 0..bytes.len() {
-            assert_eq!(RelayPacket::decode(&bytes[..cut]), Ok(None), "{name} cut at {cut}");
+            assert_eq!(RelayFrame::decode(&bytes[..cut]), Ok(None), "{name} cut at {cut}");
         }
         let mut two = bytes.clone();
         two.extend_from_slice(&[0x20, 0, 0, 0, 0]);
-        let (_, taken) = RelayPacket::decode(&two).unwrap().unwrap();
+        let (_, taken) = RelayFrame::decode(&two).unwrap().unwrap();
         assert_eq!(taken, bytes.len(), "{name}");
         assert_eq!(RelayPacket::decode(&two[taken..]), Ok(Some((RelayPacket::Draining, 5))));
     }
