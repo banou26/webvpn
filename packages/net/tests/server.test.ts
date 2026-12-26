@@ -176,18 +176,22 @@ describe('connections', () => {
       const socket = await accepted
       const log: string[] = []
       for (const event of ['connect', 'finish', 'end']) socket.on(event, () => log.push(`${event} ${flags(socket)}`))
+      const ended = new Promise((resolve) => socket.once('end', resolve))
       const closed = new Promise((resolve) => socket.once('close', resolve))
       socket.on('close', (hadError) => log.push(`close ${hadError} ${flags(socket)}`))
       socket.resume()
       peer.end()
-      await wait(10)
-      log.push(`mid ${flags(socket)}`)
-      socket.end()
+      if (allowHalfOpen) {
+        await ended
+        // An automatic end would run on the next tick. The socket must still take a reply after that.
+        await wait(0)
+        expect(flags(socket)).toBe('d=0 r=0 w=1')
+        socket.end('reply')
+      }
       await closed
+      expect(peer.received()).toBe(allowHalfOpen ? 'reply' : '')
       // and an accepted socket emits no 'connect', as in Node
-      expect(log).toEqual(allowHalfOpen
-        ? ['end d=0 r=0 w=1', 'mid d=0 r=0 w=1', 'finish d=0 r=0 w=0', 'close false d=1 r=0 w=0']
-        : ['end d=0 r=0 w=1', 'finish d=0 r=0 w=0', 'close false d=1 r=0 w=0', 'mid d=1 r=0 w=0'])
+      expect(log).toEqual(['end d=0 r=0 w=1', 'finish d=0 r=0 w=0', 'close false d=1 r=0 w=0'])
       server.close()
     }
   })
