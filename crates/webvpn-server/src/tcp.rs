@@ -469,10 +469,9 @@ where
         // The peer's kernel can acknowledge the entire upload before its application reads a byte.
         // Closing while it still writes then gave Node EPIPE and it dropped its unread input. Wait for
         // its FIN without reading any more of the cancelled download, within the same drain budget.
-        let peer = to_peer.as_ref();
-        if sent_after_stop && matches!(SockRef::from(peer).peek(&mut [std::mem::MaybeUninit::uninit()]), Ok(1)) {
+        if sent_after_stop {
             let started = Instant::now();
-            let _ = timeout(patience, peer_finished(peer)).await;
+            let _ = timeout(patience, peer_finished(to_peer.as_ref())).await;
             patience = patience.saturating_sub(started.elapsed());
         }
         (upload, patience)
@@ -623,6 +622,10 @@ async fn peer_reset_after_stop(peer: &TcpStream) {
 }
 
 async fn peer_finished(peer: &TcpStream) {
+    // Between two writes the receive queue can be empty. Give the next write the first quiet interval.
+    if !matches!(timeout(DRAIN_FIRST_QUIET, peer.peek(&mut [0])).await, Ok(Ok(1))) {
+        return;
+    }
     // With data still queued, readable stays set until the peer's FIN or reset adds another flag.
     let mut interval = Duration::from_millis(2);
     while let Ok(ready) = peer.ready(Interest::READABLE | Interest::ERROR).await {
@@ -2019,6 +2022,28 @@ pub(crate) mod tests {
 
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     #[tokio::test]
+    async fn tcp_stop_gives_a_peer_time_to_write_after_the_upload_finishes() {
+        let Relayed { mut upload, mut download, mut peer, mut control, task, session, .. } =
+            relayed(Probe::open(), pair(false).await, NO_RTT).await;
+        assert_eq!(session.stop_download(8, 7), RelayPacket::Ok { id: 8 });
+        assert_eq!(within(download.read(&mut [0])).await.unwrap(), 0);
+        upload.write_all(b"x").await.unwrap();
+        upload.shutdown().await.unwrap();
+        assert_eq!(within(peer.peek(&mut [0])).await.unwrap(), 1);
+        control.end(false).await;
+        peer.write_all(b"next").await.unwrap();
+        until_sent(&peer).await;
+        sleep(Duration::from_millis(150)).await;
+        assert!(!task.is_finished(), "the peer is still writing");
+        assert_eq!(within(peer.read_u8()).await.unwrap(), b'x');
+        assert_eq!(within(peer.read(&mut [0])).await.unwrap(), 0);
+        // Never finish the peer's write side. The drain must still end on its own.
+        tokio::time::pause();
+        ends(task, DRAIN_LIMIT + Duration::from_secs(1)).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[tokio::test]
     async fn tcp_stop_keeps_a_peer_that_writes_before_reading_a_small_upload() {
         let Relayed { mut upload, mut download, mut peer, mut control, task, session, .. } =
             relayed(Probe::open(), pair(false).await, NO_RTT).await;
@@ -2090,7 +2115,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn tcp_stop_interrupts_a_paced_download_but_the_upload_keeps_its_place() {
         let (policy, gate) = Probe::gated(false);
-        let Relayed { mut upload, mut download, mut peer, task, session, mut control, .. } =
+        let Relayed { mut upload, mut download, mut peer, task, session, control: _control, .. } =
             relayed(policy.clone(), pair(false).await, NO_RTT).await;
         peer.write_all(b"x").await.unwrap();
         testing::settled("download waiting for the policy", || policy.asked() == [0, 1]).await;
@@ -2102,8 +2127,8 @@ pub(crate) mod tests {
         gate.send(true).unwrap();
         assert_eq!(within(peer.read_u8()).await.unwrap(), b'y');
         assert_eq!(within(peer.read(&mut [0])).await.unwrap(), 0);
-        control.end(false).await;
-        ends(task, WAIT).await;
+        tokio::time::pause();
+        ends(task, PEER_RESET_CLOSE_LIMIT + Duration::from_secs(1)).await;
         assert_eq!(policy.asked(), [1, 1]);
         assert!(!session.watched());
     }

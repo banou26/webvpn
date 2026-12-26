@@ -129,9 +129,10 @@ A request refused with `NO_STREAM` was not opened: the session holds as many str
 
 To end both directions, call `close()` or `reset()` directly. To keep uploading over WebTransport after you
 stop reading, cancel the reader. With client 0.5.10 and a relay that offers `TCP_STOP` and `SOCKET_END`,
-the relay stops sending the reply and the browser reads through any bytes already in flight. Older relays
-use the browser's native cancellation, which can cost the session room for other sockets. Over the WebSocket
-mux, cancelling the reader ends both directions.
+the relay stops sending the reply and the browser reads through any bytes already in flight. The first
+write after cancellation waits for the relay to answer the stop request. Older relays use the browser's
+native cancellation, which can cost the session room for other sockets. Over the WebSocket mux, cancelling
+the reader ends both directions.
 
 For confirmation of delivery, keep the reader open, finish the upload with `writer.close()` and read the peer's
 acknowledgement before calling `socket.close()`. If you already cancelled the reader, you cannot read that

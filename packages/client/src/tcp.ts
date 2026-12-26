@@ -13,8 +13,9 @@ const PEER_RESET_WAIT_MS = 1000
  * A TCP connection through the relay, from `Session.tcpConnect` or a listener.
  *
  * On WebTransport, cancelling the reader stops the download and leaves the upload open. With `TCP_STOP`
- * and `SOCKET_END`, the relay ends its stream in order while the client discards bytes in flight. To end both
- * directions use `close` or `reset` directly. Cancelling a WebSocket mux stream ends both directions.
+ * and `SOCKET_END`, the relay ends its stream in order while the client discards bytes in flight. The first
+ * write after cancellation waits for the relay's reply to the stop. To end both directions use `close` or
+ * `reset` directly. Cancelling a WebSocket mux stream ends both directions.
  *
  * `readable` carries the peer's bytes and ends when the peer finished its side. It errors with a `WebVpnError` of
  * `CONNECTION_RESET` when the peer reset the connection, and with the session's error when the session ended first.
@@ -91,6 +92,7 @@ export const tcpSocket = async (
   let closing = false
   let ending: Promise<void> | undefined
   let draining: Promise<void> | undefined
+  let beforeWrite: (() => Promise<void>) | undefined
   const discard = () => draining ??= drain(reader)
   let endDownload!: (byPeerReset: boolean) => void
   const downloadEnd = new Promise<boolean>((resolve) => { endDownload = resolve })
@@ -141,7 +143,7 @@ export const tcpSocket = async (
       if (context.carrier.kind !== 'webtransport') return reader.cancel(reason)
       // Cancelling just the read side stops the download and leaves the upload open. Give a close or reset
       // in this turn precedence, even when the close still has to wait for the upload.
-      setTimeout(async () => {
+      const stop = async () => {
         if (closing || ending || context.ended()) return
         if (context.canStopDownload) {
           const asked = context.request({ type: 'tcpStop', socket }, ok)
@@ -154,7 +156,14 @@ export const tcpSocket = async (
           }
         }
         reader.cancel(reason).catch(noop)
-      })
+      }
+      // The upload and the stop travel on different streams. If the app keeps writing, the relay must
+      // know about the stop first so a close behind the upload gives a peer that still sends time to read.
+      if (context.canStopDownload) {
+        let asked: Promise<void> | undefined
+        beforeWrite = () => asked ??= stop().finally(() => { beforeWrite = undefined })
+      }
+      setTimeout(beforeWrite ?? stop)
     },
   }, { highWaterMark: 0 })
 
@@ -219,7 +228,13 @@ export const tcpSocket = async (
         cut()
       }, { once: true })
     },
-    write: (chunk) => passed(writer.write(chunk)),
+    write: (chunk) => {
+      if (!beforeWrite) return passed(writer.write(chunk))
+      return passed(beforeWrite().then(() => {
+        if (ending || context.ended()) throw new WebVpnError(ErrorCode.OTHER, 'the socket is closed')
+        return writer.write(chunk)
+      }))
+    },
     close: () => passed(writer.close()),
     abort: (reason) => { writer.abort(reason).catch(noop) },
   })

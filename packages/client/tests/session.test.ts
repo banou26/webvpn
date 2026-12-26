@@ -557,6 +557,49 @@ describe('a TCP socket', () => {
     await close
   })
 
+  it('orders the first upload after a cancelled read behind the stop, without waiting for a timer', async () => {
+    vi.useFakeTimers()
+    const { relay, session } = await opened(Feature.SOCKET_END | Feature.TCP_STOP)
+    const { socket, stream } = await connected(relay, session)
+    await socket.readable.cancel()
+    const writer = socket.writable.getWriter()
+    const upload = Promise.all([writer.write(Uint8Array.of(1)), writer.write(Uint8Array.of(2)), writer.close()])
+    const close = socket.close()
+    await settle()
+    expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpStop'])
+    const stop = await relay.next()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(stream.received()).toHaveLength(0)
+    expect(await isPending(upload)).toBe(true)
+    relay.send({ type: 'ok', id: idOf(stop) })
+    await upload
+    expect(stream.received()).toEqual(Uint8Array.of(1, 2))
+    expect(stream.seen.finished).toBe(true)
+    const request = await answer(relay, (id) => ({ type: 'ok', id }))
+    expect(request.type).toBe('tcpClose')
+    stream.finish()
+    await close
+    expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpStop', 'tcpClose'])
+  })
+
+  it('drops an upload waiting for the stop when the app resets the socket', async () => {
+    vi.useFakeTimers()
+    const { relay, session } = await opened(Feature.SOCKET_END | Feature.TCP_STOP)
+    const { socket, stream } = await connected(relay, session)
+    await socket.readable.cancel()
+    const write = outcome(socket.writable.getWriter().write(Uint8Array.of(1)))
+    const stop = await relay.next()
+    expect(stop.type).toBe('tcpStop')
+    const reset = socket.reset()
+    expect((await answer(relay, (id) => ({ type: 'ok', id }))).type).toBe('tcpReset')
+    stream.finish()
+    await reset
+    relay.send({ type: 'ok', id: idOf(stop) })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(await write).toBeInstanceOf(WebVpnError)
+    expect(stream.received()).toHaveLength(0)
+  })
+
   it('stops the reader locally if the relay refuses to stop the download', async () => {
     vi.useFakeTimers()
     const { relay, session } = await opened(Feature.SOCKET_END | Feature.TCP_STOP)
