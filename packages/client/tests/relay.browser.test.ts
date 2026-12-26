@@ -137,19 +137,32 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
   it('opens many more sockets than it holds at once, and keeps no stream of those that ended', async () => {
     const session = await opened()
     const [held, udp] = [await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp }), await session.udpBind({ ip: LOOPBACK, port: 0 })]
+    const finished: WeakRef<ReadableStream<Uint8Array>>[] = []
     const ended = async (at: number) => {
       const socket = await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })
-      await socket.writable.getWriter().write(encoder.encode(at % 2 ? 'reset' : 'echo'))
+      const writer = socket.writable.getWriter()
+      await writer.write(encoder.encode(at % 2 ? 'reset' : 'echo'))
+      if (at % 4 === 0) {
+        // A reader can stop after the last byte without ever asking for the end behind it.
+        await writer.close()
+        expect(await readText(socket.readable, 'echo')).toBe('echo')
+        finished.push(new WeakRef(socket.readable))
+        return
+      }
       if (at % 2) expect(await outcome(readText(socket.readable))).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
       else expect(await readText(socket.readable, 'echo')).toBe('echo')
       await socket.close()
     }
     for (let from = 0; from < 120; from += 20) await Promise.all(Array.from({ length: 20 }, (_, at) => ended(from + at)))
-    if (transport === 'webtransport' && server.browser === 'chromium') {
+    if (server.browser === 'chromium') {
       const kept = await commands.keptStreams()
-      // The counter must see at least the control stream and the TCP socket we kept open.
-      expect(kept).toBeGreaterThanOrEqual(2)
-      expect(kept).toBeLessThan(10)
+      if (transport === 'webtransport') {
+        // The counter must see at least the control stream and the TCP socket we kept open.
+        expect(kept).toBeGreaterThanOrEqual(2)
+        expect(kept).toBeLessThan(10)
+      }
+      expect(finished).toHaveLength(30)
+      expect(finished.filter((ref) => ref.deref()).length).toBeLessThan(3)
     }
     await held.writable.getWriter().write(encoder.encode('still here'))
     expect(await readText(held.readable, 'still here')).toBe('still here')

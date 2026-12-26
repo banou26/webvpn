@@ -135,7 +135,7 @@ export const tcpSocket = async (
   // Chrome 156 counts a stream's unread bytes against the whole session's flow-control window: 1 MiB left unread in
   // each of 14 to 22 closed sockets stalled every stream, then Chrome closed the session (2026-11-06). So the rest of
   // the stream is dropped, even under a reader that holds the lock and stopped reading.
-  const stopReading = async () => {
+  const stopReading = async (asked: Promise<void>) => {
     stopped = true
     try {
       controller.close()
@@ -144,6 +144,8 @@ export const tcpSocket = async (
     // The relay reads no more of this side either. Over WebTransport, where Firefox 157 then cut the end of uploads
     // already written, the relay stops this side itself.
     if (context.carrier.kind === 'websocket') {
+      // A mux abort ahead of the answer can finish the peer's upload before the relay processes TcpReset.
+      await asked.catch(noop)
       writer.abort(new WebVpnError(ErrorCode.OTHER, 'the socket is closed')).catch(noop)
     }
   }
@@ -190,7 +192,7 @@ export const tcpSocket = async (
     if (context.ended()) return
     const asked = context.request({ type, socket }, ok)
     // not once the relay answered, since its reset of the stream comes right behind that answer
-    stopReading()
+    stopReading(asked)
     try {
       await asked
     } catch (error) {

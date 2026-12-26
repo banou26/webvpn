@@ -589,6 +589,22 @@ describe('the WebSocket mux', () => {
     expect(requests(sockets[1]!).map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpReset'])
   })
 
+  it('keeps a mux abort behind the reply to TcpReset when the peer finished first', async () => {
+    const socket = new FakeSocket()
+    const tcp = await tcpOver(socket, 1 << 20)
+    socket.receive(MuxKind.FIN, 7)
+    expect((await tcp.readable.getReader().read()).done).toBe(true)
+    const resetting = tcp.reset()
+    await settle()
+    const request = requests(socket).at(-1)!
+    if (request.type !== 'tcpReset') throw new Error('the reset was not sent')
+    expect(socket.frames(MuxKind.RESET, 7)).toHaveLength(0)
+    socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket({ type: 'ok', id: request.id }))
+    await resetting
+    await settle()
+    expect(socket.frames(MuxKind.RESET, 7)).toHaveLength(1)
+  })
+
   it('stops a TCP socket\'s upload once the relay ended the stream of the closed socket', async () => {
     const socket = new FakeSocket()
     const tcp = await tcpOver(socket, 4 * 1024 * 1024)

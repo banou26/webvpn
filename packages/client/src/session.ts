@@ -413,6 +413,9 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
       }
     },
     onPeerReset: (socket, told) => {
+      // The mux delivers the reset after the data. A watch here would hold every finished stream whose reader
+      // took the last byte without asking for the end.
+      if (carrier.kind === 'websocket') return noop
       peerResets.set(socket, told)
       return () => { peerResets.delete(socket) }
     },
