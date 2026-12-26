@@ -67,6 +67,11 @@ export type Carrier = {
   /** Opens a stream toward the relay only, on a carrier that has such streams. */
   openUni?: () => Promise<WritableStream<Uint8Array>>,
   /**
+   * Drops what is left of a stream the relay is about to end, so that the carrier lets go of it. Resolves once the
+   * stream ended for this side. Never rejects.
+   */
+  leave: (reader: ReadableStreamDefaultReader<Uint8Array>) => Promise<void>,
+  /**
    * Resolves once, with the first of the close this side asked for and the end the relay or the network caused. An
    * end that carried no session close code reads as `LOST`. Never rejects.
    */
@@ -127,6 +132,11 @@ export type Context = {
   closingIp: (asked: Promise<unknown>) => void,
   /** Hands the notices and UDP packets of `socket` to `owner`, until the call it returns. */
   own: (socket: number, owner: Owner) => () => void,
+  /**
+   * Calls `told` with the bytes the stream of the TCP socket `socket` carries, once the relay said that the peer reset
+   * the connection, until the call it returns.
+   */
+  onPeerReset: (socket: number, told: (bytes: number) => void) => () => void,
   /** Why the session ended, once it did. */
   ended: () => WebVpnError | undefined,
   /** The bytes of UDP packets the session holds unread, across its sockets. */
@@ -163,6 +173,13 @@ export const within = <T>(promise: Promise<T>, ms: number, code: number, message
     timer = setTimeout(() => reject(new WebVpnError(code, message)), ms)
   })
   return Promise.race([promise, late]).finally(() => clearTimeout(timer))
+}
+
+/** Reads a stream to its end and drops what it gives. Never rejects. */
+export const drain = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
+  try {
+    while (!(await reader.read()).done) {}
+  } catch {}
 }
 
 export const unexpected = (reply: RelayPacket) => new WebVpnError(ErrorCode.OTHER, `the relay answered with ${reply.type}`)

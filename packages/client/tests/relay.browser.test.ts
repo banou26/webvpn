@@ -1,7 +1,7 @@
 import type { ConnectOptions, Session } from '../src'
 import type { RelayInfo } from './browser/rig'
 
-import { commands } from 'vite-plus/test/browser'
+import { commands, server } from 'vite-plus/test/browser'
 import { afterEach, describe, expect, inject, it } from 'vite-plus/test'
 
 import { CloseCode, connect, dnsAddresses, dnsQuery, ErrorCode, Feature, formatIp, WebVpnError } from '../src'
@@ -131,6 +131,32 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
     session.close()
     expect(await limited(open.failed)).toMatchObject({ closeCode: CloseCode.NORMAL })
     expect(await limited(outcome(open.writer.write(Uint8Array.of(1))))).toMatchObject({ closeCode: CloseCode.NORMAL })
+  })
+
+  // A reset can keep a stream alive in Chromium. Cancelling as the stream ends can cost Firefox a stream slot.
+  it('opens many more sockets than it holds at once, and keeps no stream of those that ended', async () => {
+    const session = await opened()
+    const [held, udp] = [await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp }), await session.udpBind({ ip: LOOPBACK, port: 0 })]
+    const ended = async (at: number) => {
+      const socket = await session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })
+      await socket.writable.getWriter().write(encoder.encode(at % 2 ? 'reset' : 'echo'))
+      if (at % 2) expect(await outcome(readText(socket.readable))).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+      else expect(await readText(socket.readable, 'echo')).toBe('echo')
+      await socket.close()
+    }
+    for (let from = 0; from < 120; from += 20) await Promise.all(Array.from({ length: 20 }, (_, at) => ended(from + at)))
+    if (transport === 'webtransport' && server.browser === 'chromium') {
+      const kept = await commands.keptStreams()
+      // The counter must see at least the control stream and the TCP socket we kept open.
+      expect(kept).toBeGreaterThanOrEqual(2)
+      expect(kept).toBeLessThan(10)
+    }
+    await held.writable.getWriter().write(encoder.encode('still here'))
+    expect(await readText(held.readable, 'still here')).toBe('still here')
+    const ping = { remote: { ip: LOOPBACK, port: echo.udp }, data: encoder.encode('still here') }
+    await udp.writable.getWriter().write(ping)
+    expect((await limited(udp.readable.getReader().read())).value).toEqual(ping)
+    await udp.close()
   })
 
   it('accepts a connection on a listener', async () => {

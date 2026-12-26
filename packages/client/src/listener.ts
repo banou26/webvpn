@@ -5,8 +5,6 @@ import type { TcpSocket } from './tcp.js'
 import { noop, ok } from './context.js'
 import { tcpSocket } from './tcp.js'
 
-const ACCEPTED_STREAM_MS = 30_000
-
 /**
  * A port the relay listens on for the client, from `Session.tcpListen`. Each connection the relay accepts comes on
  * `connections`, in order; one the relay turned away (`AcceptRefused`) is not told. The listener stops at its own
@@ -62,20 +60,15 @@ export const tcpListener = (context: Context, { socket, local }: Opened): TcpLis
     finish(by)
   }
 
-  const accept = async (accepted: { socket: number, local: Address, remote: Address }) => {
-    try {
-      const connection = tcpSocket(context, accepted, await context.claim(accepted.socket, ACCEPTED_STREAM_MS))
-      if (done) return connection.close().catch(noop)
-      waiting.push(connection)
-      wake?.()
-    } catch {
-      context.release('tcp', accepted.socket)
-    }
+  const accept = (connection: TcpSocket) => {
+    if (done) return connection.close().catch(noop)
+    waiting.push(connection)
+    wake?.()
   }
 
   const unown = context.own(socket, {
     notice: (packet) => {
-      if (packet.type === 'accepted') accept(packet)
+      if (packet.type === 'accepted') tcpSocket(context, packet).then(accept, noop)
       if (packet.type === 'closed') stop({ by: 'relay', code: packet.code })
     },
     end: () => stop({ by: 'session' }),

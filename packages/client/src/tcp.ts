@@ -1,4 +1,4 @@
-import type { Context, SocketStream } from './context.js'
+import type { Context } from './context.js'
 import type { Address, TcpOption } from './protocol/index.js'
 
 import { EMPTY, noop, ok, streamErrorCode, WebVpnError, within } from './context.js'
@@ -53,6 +53,8 @@ export type TcpSocket = {
   reset: () => Promise<void>,
 }
 
+const STREAM_MS = 30_000
+
 const peerReset = () => new WebVpnError(ErrorCode.CONNECTION_RESET, 'the peer reset the connection')
 
 // The WebSocket mux holds part of a write back until the relay's credit, so a TcpClose sent at once would reach the
@@ -60,18 +62,42 @@ const peerReset = () => new WebVpnError(ErrorCode.CONNECTION_RESET, 'the peer re
 // or after 5 s. So a close first waits for the write in flight, as long as the session waits for an answer.
 const CLOSE_WAIT_MS = 10_000
 
-export const tcpSocket = (
+/** The TCP socket that a `socket` reply or an `accepted` notice names, once its stream arrived. */
+export const tcpSocket = async (
   context: Context,
   { socket, local, remote }: { socket: number, local: Address, remote: Address },
-  { head, reader, writable: upload }: SocketStream,
-): TcpSocket => {
-  let closing = false
+): Promise<TcpSocket> => {
+  // what was read of the stream after its id, and what it carries in all once the relay told of the peer's reset
+  let taken = 0
+  let carried: number | undefined
+  let checkReset = noop
+  // heard before the stream is awaited, so a notice that comes first is not missed
+  const unheard = context.onPeerReset(socket, (bytes) => {
+    carried = bytes
+    checkReset()
+  })
+  const stream = await context.claim(socket, STREAM_MS).catch((error: unknown) => {
+    unheard()
+    context.release('tcp', socket)
+    throw error
+  })
+  const { reader } = stream
+  let { head } = stream
+  taken = head.byteLength
   let stopped = false
   let ending: Promise<void> | undefined
-  let downloadEnded!: (error?: unknown) => void
-  const downloadEnd = new Promise<unknown>((resolve) => { downloadEnded = resolve })
+  let endDownload!: (byPeerReset: boolean) => void
+  const downloadEnd = new Promise<boolean>((resolve) => { endDownload = resolve })
   // watched on the reader rather than in pull, so a write learns of the peer's reset on a socket nobody reads
-  reader.closed.then(() => downloadEnded(), downloadEnded)
+  reader.closed.then(() => endDownload(false), (error) => endDownload(streamErrorCode(error) === ResetCode.PEER_RESET))
+  downloadEnd.then(unheard)
+  // a stream that gave all the peer sent is left before the relay resets it (see `leave` in webtransport.ts)
+  checkReset = () => {
+    if (taken !== carried) return
+    endDownload(true)
+    context.carrier.leave(reader)
+  }
+  checkReset()
   let controller!: ReadableStreamDefaultController<Uint8Array>
   // the session's error when its end is why a stream failed, which a browser tells of a moment after the failure
   const cause = async (error: unknown) => {
@@ -91,14 +117,15 @@ export const tcpSocket = (
       try {
         const { value, done } = await reader.read()
         if (stopped) return
-        if (done) return controller.close()
+        if (done) return taken === carried ? controller.error(peerReset()) : controller.close()
+        taken = (taken + value.byteLength) >>> 0
         controller.enqueue(value)
+        checkReset()
       } catch (error) {
         if (stopped) return
         const code = streamErrorCode(error)
         if (code === ResetCode.PEER_RESET) return controller.error(peerReset())
-        // the relay resets its side with code 0 once the client closed the socket, which is no error to the reader
-        if (closing || code === ResetCode.CLOSED) return controller.close()
+        if (code === ResetCode.CLOSED) return controller.close()
         controller.error(await cause(error))
       }
     },
@@ -106,19 +133,14 @@ export const tcpSocket = (
   }, { highWaterMark: 0 })
 
   // Chrome 156 counts a stream's unread bytes against the whole session's flow-control window: 1 MiB left unread in
-  // each of 14 to 22 closed sockets stalled every stream, then Chrome closed the session (2026-11-06). So the stream
-  // is read to its end and dropped, even under a reader that holds the lock and stopped reading. Not cancelled:
-  // Firefox 151 and 158 free a stream only once they read its end, and a cancel lost one in up to 39 of 48 sockets
-  // closed as that end landed.
+  // each of 14 to 22 closed sockets stalled every stream, then Chrome closed the session (2026-11-06). So the rest of
+  // the stream is dropped, even under a reader that holds the lock and stopped reading.
   const stopReading = async () => {
-    if (stopped) return
     stopped = true
     try {
       controller.close()
     } catch {}
-    try {
-      while (!(await reader.read()).done) {}
-    } catch {}
+    await context.carrier.leave(reader)
     // The relay reads no more of this side either. Over WebTransport, where Firefox 157 then cut the end of uploads
     // already written, the relay stops this side itself.
     if (context.carrier.kind === 'websocket') {
@@ -126,7 +148,7 @@ export const tcpSocket = (
     }
   }
 
-  const writer = upload!.getWriter()
+  const writer = stream.writable!.getWriter()
   let signal: AbortSignal | undefined
   const failed = async (error: unknown): Promise<never> => {
     // an abort fails with the caller's reason at once, as the session's end does with its error: the wait below only
@@ -137,9 +159,9 @@ export const tcpSocket = (
     // past the bytes ahead of the reset
     if (streamErrorCode(error) === ResetCode.PEER_RESET) throw peerReset()
     let timer: ReturnType<typeof setTimeout> | undefined
-    const end = await Promise.race([downloadEnd, new Promise((resolve) => { timer = setTimeout(resolve, PEER_RESET_WAIT_MS) })])
+    const byPeerReset = await Promise.race([downloadEnd, new Promise((resolve) => { timer = setTimeout(resolve, PEER_RESET_WAIT_MS) })])
     clearTimeout(timer)
-    throw streamErrorCode(end) === ResetCode.PEER_RESET ? peerReset() : await cause(error)
+    throw byPeerReset ? peerReset() : await cause(error)
   }
   // Firefox 157 never settles a WebTransport write that waited for the peer when the session ended, nor one that was
   // aborted before the peer reads again, so the write in flight is failed from here too.
@@ -165,16 +187,15 @@ export const tcpSocket = (
 
   // close and reset share it, so a socket sends at most one of them
   const end = (type: 'tcpClose' | 'tcpReset') => ending ??= (async () => {
-    closing = true
     if (context.ended()) return
+    const asked = context.request({ type, socket }, ok)
+    // not once the relay answered, since its reset of the stream comes right behind that answer
+    stopReading()
     try {
-      await context.request({ type, socket }, ok)
+      await asked
     } catch (error) {
       if (!context.ended()) throw error
-      return
     }
-    // only once the relay answered, so that it sends no more of what nobody would read
-    stopReading()
   })()
 
   return {

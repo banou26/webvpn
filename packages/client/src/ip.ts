@@ -2,7 +2,7 @@ import type { ClosedBy, Context, SocketStream } from './context.js'
 import type { RelayPacket } from './protocol/index.js'
 
 import { formatIp } from './address.js'
-import { framed, noop, ok, unexpected, WebVpnError } from './context.js'
+import { drain, framed, noop, ok, unexpected, WebVpnError } from './context.js'
 import { decodeIpFrame, encodeIpFrame, ErrorCode, MIN_MTU } from './protocol/index.js'
 
 // A socket of the stack sends what its window allows in one turn of the event loop, before the carrier takes any of
@@ -164,17 +164,14 @@ export const ipTunnel = async (context: Context, reply: RelayPacket): Promise<Ip
     cancel: () => close().catch(noop),
   }, { highWaterMark: 0 })
 
-  // the stream is read to its end once nobody will read it, as a TCP socket's is (see `stopReading` in tcp.ts)
+  // Read to its end once nobody will read it (see `stopReading` in tcp.ts). Not left as a TCP socket's stream is: a
+  // relay ends a tunnel whose stream was stopped, and what the client sent last could then stay behind.
   shut = () => {
     try {
       controller.close()
     } catch {}
     writer.close().catch(noop)
-    void (async () => {
-      try {
-        while (!(await reader.read()).done) {}
-      } catch {}
-    })()
+    drain(reader)
   }
   if (done) shut()
 

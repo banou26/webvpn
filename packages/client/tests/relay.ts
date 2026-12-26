@@ -1,7 +1,7 @@
 import type { Carrier, CloseInfo, Duplex } from '../src/context'
-import type { Address, ClientPacket, Hello, RelayPacket, UdpPacket } from '../src/protocol'
+import type { Address, ClientPacket, Hello, RelayFrame, UdpPacket } from '../src/protocol'
 
-import { concat, framed, u32 } from '../src/context'
+import { concat, drain, framed, u32 } from '../src/context'
 import {
   decodeClientPacket,
   decodeMuxFrame,
@@ -159,6 +159,7 @@ export const fakeRelay = (kind: Carrier['kind'] = 'webtransport') => {
         return uplink.writable
       }
       : undefined,
+    leave: (reader) => kind === 'webtransport' ? reader.cancel().catch(() => {}) : drain(reader),
     closed,
     close: (code, reason) => {
       settleClosed({ code, reason })
@@ -176,7 +177,7 @@ export const fakeRelay = (kind: Carrier['kind'] = 'webtransport') => {
     streams,
     /** Opens the control stream, as the relay's first stream. */
     start: () => incoming.enqueue({ readable: control.readable, writable: controlUp }),
-    send: (packet: RelayPacket) => control.write(encodeRelayPacket(packet)),
+    send: (packet: RelayFrame) => control.write(encodeRelayPacket(packet)),
     write: (bytes: Uint8Array) => control.write(bytes),
     endControl: () => control.finish(),
     /** The client's next control frame. */

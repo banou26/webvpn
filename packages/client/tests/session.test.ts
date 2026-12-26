@@ -5,7 +5,7 @@ import type { FakeRelay } from './relay'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { WebVpnError } from '../src'
-import { concat, u32 } from '../src/context'
+import { concat, drain, u32 } from '../src/context'
 import { dnsQuery } from '../src/dns'
 import {
   CloseCode,
@@ -415,6 +415,38 @@ describe('a TCP socket', () => {
     expect(error).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
   })
 
+  it('leaves its stream once it read all the relay counted before the peer\'s reset, and tells of the reset then', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    const reader = socket.readable.getReader()
+    stream.write(Uint8Array.of(1, 2))
+    expect((await reader.read()).value).toEqual(Uint8Array.of(1, 2))
+    const reading = reader.read()
+    relay.send({ type: 'peerReset', socket: 5, bytes: 3 })
+    await settle()
+    expect(stream.seen.cancelled).toBe(false)
+    stream.write(Uint8Array.of(3))
+    expect((await reading).value).toEqual(Uint8Array.of(3))
+    await settle()
+    expect(stream.seen.cancelled).toBe(true)
+    expect(await outcome(reader.read())).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+    stream.breakWrites(new Error('error writing data'))
+    expect(await outcome(socket.writable.getWriter().write(Uint8Array.of(1)))).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+  })
+
+  it('tells of a peer\'s reset that came ahead of its stream, behind the bytes that came with the id', async () => {
+    const { relay, session } = await opened()
+    const connecting = session.tcpConnect(SITE)
+    await answer(relay, (id) => ({ type: 'socket', id, socket: 5, local: RELAY_END, remote: SITE }))
+    relay.send({ type: 'peerReset', socket: 5, bytes: 1 })
+    await settle()
+    const stream = relay.open(5, true, Uint8Array.of(0, 0, 0, 5, 7))
+    const reader = (await connecting).readable.getReader()
+    expect(stream.seen.cancelled).toBe(true)
+    expect((await reader.read()).value).toEqual(Uint8Array.of(7))
+    expect(await outcome(reader.read())).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+  })
+
   it('fails a write with CONNECTION_RESET when the upload fails just ahead of the peer\'s reset', async () => {
     const { relay, session } = await opened()
     const { socket, stream } = await connected(relay, session)
@@ -449,7 +481,7 @@ describe('a TCP socket', () => {
     expect(await reader.read()).toEqual({ done: true, value: undefined })
   })
 
-  it('closes with TcpClose, resolves on its Ok, ends its readable cleanly and drops the rest', async () => {
+  it('closes with TcpClose, leaves its stream ahead of the Ok, resolves on it and ends its readable cleanly', async () => {
     const { relay, session } = await opened()
     const { socket, stream } = await connected(relay, session)
     const reader = socket.readable.getReader()
@@ -457,13 +489,11 @@ describe('a TCP socket', () => {
     const request = await relay.next()
     expect(request).toEqual({ type: 'tcpClose', id: idOf(request), socket: 5 })
     expect(await isPending(closing)).toBe(true)
-    // the relay's reset of code 0 can come ahead of its answer
-    stream.write(new Uint8Array(100))
+    // the relay's reset of the stream comes right behind its answer
+    expect(stream.seen.cancelled).toBe(true)
     relay.send({ type: 'ok', id: idOf(request) })
     await closing
     expect(await reader.read()).toEqual({ done: true, value: undefined })
-    await vi.waitFor(() => expect(stream.desiredSize()).toBe(1))
-    stream.reset(ResetCode.CLOSED)
     expect(await isPending(socket.reset())).toBe(false)
     // which in Firefox cuts the end of what was written before the close
     expect(stream.seen.aborted).toBe(false)
@@ -501,12 +531,15 @@ describe('a TCP socket', () => {
     expect(stream.desiredSize()).toBeLessThan(-14)
   })
 
-  it('errors its readable with the session\'s error when the session ends', async () => {
+  it('keeps the session\'s error on the readable even if the socket is closed afterwards', async () => {
     const { relay, session } = await opened()
     const { socket } = await connected(relay, session)
+    const other = await connected(relay, session, 6)
     relay.close(CloseCode.RESTARTING, 'the relay is stopping')
     expect(await outcome(socket.readable.getReader().read())).toMatchObject({ code: ErrorCode.OTHER })
     expect(await session.closed).toEqual({ code: CloseCode.RESTARTING, reason: 'the relay is stopping' })
+    await other.socket.close()
+    expect(await outcome(other.socket.readable.getReader().read())).toMatchObject({ closeCode: CloseCode.RESTARTING })
   })
 
   it('fails the write in flight and later ones with the session\'s error, though the browser never settles them', async () => {
@@ -689,13 +722,37 @@ describe('a UDP socket over WebTransport', () => {
     expect((await udp.readable.getReader().read()).done).toBe(true)
   })
 
-  it('closes with UdpClose, and resolves closed as the client\'s', async () => {
+  it('closes with UdpClose, leaves its stream ahead of the Ok, and resolves closed as the client\'s', async () => {
     const { relay, session } = await opened()
     const udp = await bound(relay, session)
+    const stream = relay.open(7)
+    await settle()
     const closing = udp.close()
+    await settle()
+    expect(stream.seen.cancelled).toBe(true)
     expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ type: 'udpClose', socket: 7 })
     await closing
     expect(await udp.closed).toEqual({ by: 'client' })
+  })
+
+  it('leaves the rest of a closed UDP stream to the drain, even across a split frame', async () => {
+    const { relay, session } = await opened()
+    relay.carrier.leave = drain
+    const udp = await bound(relay, session)
+    const stream = relay.open(7)
+    await settle()
+    const closing = udp.close()
+    const frame = encodeFramedUdpPacket({ socket: 7, remote: SITE, data: u32(0xffffffff) })
+    // Two competing reads would take alternate chunks and mistake the last four bytes for a length.
+    stream.write(frame)
+    stream.write(frame.subarray(0, -4))
+    stream.write(frame.subarray(-4))
+    await settle()
+    expect(stream.seen.cancelled).toBe(false)
+    expect(stream.desiredSize()).toBe(1)
+    stream.finish()
+    await answer(relay, (id) => ({ type: 'ok', id }))
+    await closing
   })
 
   it('resolves closed as the session\'s when the session ends', async () => {

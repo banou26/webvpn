@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process'
+import type { Page } from 'playwright'
 
 import { execFileSync, spawn } from 'node:child_process'
 import { createSocket } from 'node:dgram'
@@ -22,6 +23,7 @@ declare module 'vitest/browser' {
     startRelay: (env?: Record<string, string>) => Promise<RelayInfo>,
     stopRelay: (id: number) => Promise<void>,
     dialTcp: (port: number, text: string) => Promise<string>,
+    keptStreams: () => Promise<number>,
   }
 }
 
@@ -91,8 +93,29 @@ const stopRelay = async (id: number) => {
   await limited(exited, 'the relay\'s stop')
 }
 
+/** How many streams the relay opened Chromium still holds for the page, once it collected its garbage. */
+const keptStreams = async (page: Page) => {
+  const cdp = await page.context().newCDPSession(page)
+  try {
+    const parts: string[] = []
+    cdp.on('HeapProfiler.addHeapSnapshotChunk', ({ chunk }) => parts.push(chunk))
+    // a snapshot collects the garbage first
+    await cdp.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false })
+    const { snapshot, nodes, strings } = JSON.parse(parts.join('')) as
+      { snapshot: { meta: { node_fields: string[] } }, nodes: number[], strings: string[] }
+    const fields = snapshot.meta.node_fields
+    const name = strings.indexOf('blink::IncomingStream')
+    let kept = 0
+    for (let at = fields.indexOf('name'); at < nodes.length; at += fields.length) if (nodes[at] === name) kept++
+    return kept
+  } finally {
+    await cdp.detach()
+  }
+}
+
 /** Commands a test in the page runs in Node. */
 export const commands = {
+  keptStreams: ({ page }: { page: Page }) => keptStreams(page),
   startRelay: (_: unknown, env?: Record<string, string>) => startRelay(env),
   stopRelay: (_: unknown, id: number) => stopRelay(id),
   /** Connects to a port on loopback, sends `text`, finishes, and answers with all it read before the peer's end. */

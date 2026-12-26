@@ -1,6 +1,6 @@
 import type { Carrier, CloseInfo, Duplex } from './context.js'
 
-import { createWritable, setOutgoingMaxBufferedDatagrams } from '@banou/ponyfill/webtransport'
+import { cancel, createWritable, setOutgoingMaxBufferedDatagrams } from '@banou/ponyfill/webtransport'
 
 import { noop, within } from './context.js'
 import { CloseCode, ErrorCode } from './protocol/index.js'
@@ -68,6 +68,10 @@ export const webTransportCarrier = async (transport: WebTransport, readyTimeoutM
       if ((datagrams.desiredSize ?? 0) > -DATAGRAM_BACKLOG) datagrams.write(packet).catch(noop)
     },
     openUni: () => transport.createUnidirectionalStream(),
+    // Chromium (156 and 159, measured 2026-12-27) keeps a stream that the relay reset until the session ends, about 5
+    // KB each, and lets go of one that was cancelled before the reset came. So a stream is cancelled as soon as nobody
+    // waits for more of it.
+    leave: (reader) => cancel(reader).catch(noop),
     closed,
     close,
   }

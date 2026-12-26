@@ -1,7 +1,7 @@
 import type { Carrier, CloseInfo, Context, Opened, Opens, Owner, Request, SocketStream } from './context.js'
 import type { IpTunnel } from './ip.js'
 import type { TcpListener } from './listener.js'
-import type { Address, ClientPacket, RelayPacket } from './protocol/index.js'
+import type { Address, ClientPacket, RelayFrame, RelayPacket } from './protocol/index.js'
 import type { TcpSocket } from './tcp.js'
 import type { UdpSocket } from './udp.js'
 
@@ -12,7 +12,7 @@ import { tcpListener } from './listener.js'
 import {
   CloseCode,
   compatible,
-  decodeRelayPacket,
+  decodeRelayFrame,
   decodeUdpPacket,
   encodeClientPacket,
   ErrorCode,
@@ -144,6 +144,7 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
   const parked = new Map<number, { stream: SocketStream, timer: ReturnType<typeof setTimeout> }>()
   const claims = new Map<number, { resolve: (stream: SocketStream) => void, reject: (error: WebVpnError) => void }>()
   const owners = new Map<number, Owner>()
+  const peerResets = new Map<number, (bytes: number) => void>()
   let announceDraining!: () => void
   const draining = new Promise<void>((resolve) => { announceDraining = resolve })
   let lastId = 0
@@ -158,7 +159,7 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
       dispose(stream)
     }
     for (const owner of [...owners.values()]) owner.end()
-    for (const map of [pending, claims, parked, owners, late, retired]) map.clear()
+    for (const map of [pending, claims, parked, owners, peerResets, late, retired]) map.clear()
   }
   carrier.closed.then(end)
   const fail = (code: number, reason: string) => carrier.close(code, reason)
@@ -168,8 +169,8 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
     const { value: control } = await incoming.read()
     if (!control) throw new WebVpnError(ErrorCode.OTHER, 'the relay opened no control stream')
     const reader = control.readable.getReader()
-    const take = framed(decodeRelayPacket)
-    const backlog: RelayPacket[] = []
+    const take = framed(decodeRelayFrame)
+    const backlog: RelayFrame[] = []
     const next = async () => {
       while (!backlog.length) {
         const { value, done } = await reader.read()
@@ -380,6 +381,9 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
           case 'closed':
             notify(packet.socket, packet)
             break
+          case 'peerReset':
+            peerResets.get(packet.socket)?.(packet.bytes)
+            break
           case 'draining':
             announceDraining()
             break
@@ -407,6 +411,10 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
       return () => {
         if (owners.get(socket) === owner) owners.delete(socket)
       }
+    },
+    onPeerReset: (socket, told) => {
+      peerResets.set(socket, told)
+      return () => { peerResets.delete(socket) }
     },
     ended: () => ended,
     unread: { bytes: 0 },
@@ -449,12 +457,7 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
         offered(Feature.DNS, 'names')
         packet = { type: 'tcpConnectName', port: target.port, query: dnsQuery(target.name, 'A') }
       }
-      const socket = await request(packet, connected, { timeoutMs: CONNECT_TIMEOUT_MS, opens: 'tcp' })
-      const stream = await claim(socket.socket, UNCLAIMED_STREAM_MS).catch((error: unknown) => {
-        release('tcp', socket.socket)
-        throw error
-      })
-      return tcpSocket(context, socket, stream)
+      return request(packet, (reply) => tcpSocket(context, connected(reply)), { timeoutMs: CONNECT_TIMEOUT_MS, opens: 'tcp' })
     },
     tcpListen: async (local) => {
       offered(Feature.LISTEN, 'listeners')

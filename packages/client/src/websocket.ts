@@ -1,6 +1,6 @@
 import type { Carrier, CloseInfo, Duplex } from './context.js'
 
-import { closeError, readU32, u32, WebVpnError, within } from './context.js'
+import { closeError, drain, readU32, u32, WebVpnError, within } from './context.js'
 import {
   CloseCode,
   CONTROL_STREAM,
@@ -312,6 +312,8 @@ export const webSocketCarrier = async (socket: WebSocket): Promise<Carrier> => {
     },
     buffered: () => socket.bufferedAmount,
     heard: () => messages,
+    // not cancelled, since the client's reset of a stream ends its own side too
+    leave: drain,
     closed,
     close,
   }
