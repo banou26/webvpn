@@ -67,6 +67,8 @@ A relay may close, once the credential is given up, what the session could not o
 
 ### How fast the relay may send
 
+These examples require `@webvpn/client` 0.5.10 or later and a relay that offers `Feature.PACE`.
+
 `session.pace({ bytesPerSecond, group, sockets })` says how much the relay may send the page a second, and 0 lifts it. Without a `group` it is for the whole session. A group is a number the page picks, any but 0, for some of its sockets, which it lists by their `id`: they share its speed, also when they already run, and a socket is in one group at a time.
 
 ```js
@@ -122,6 +124,10 @@ A request refused with `NO_STREAM` was not opened: the session holds as many str
 - `close()` ends the connection in order, and `reset()` ends it with a reset toward the peer. After either, `readable` ends. Over the WebSocket, `close()` first waits up to 10 seconds for the write in flight to go out. After a peer reset, once the relay reads no more of the writes (below), that wait lasts until the relay resets the socket, and `reset()` goes at once.
 - `setOption(option)` sets an option, such as `{ type: 'noDelay', value: true }`: `noDelay`, `ttl`, `keepAlive`, `sendBufferSize` or `recvBufferSize`.
 - `local` is the relay's end of the connection, and `remote` the peer's.
+
+If the last bytes of an upload matter, await the write and the peer's acknowledgement before calling `close()`.
+The relay gives bytes already in flight time to arrive. A gap of one second during that drain ends it, and the
+first bytes have a shorter wait on a fast link. The peer can also close the connection while it is receiving them.
 
 A connection that does not open rejects with a `WebVpnError`, such as `CONNECTION_REFUSED`, `TIMED_OUT`, or `REFUSED` for a target the relay's policy refuses. A peer that resets the connection errors `readable` with `CONNECTION_RESET`. So does a reset from the relay itself: a relay short of room for the upload its clients sent and it could not pass on yet resets sockets of the sessions that hold more than their share of it, such as a socket whose peer stopped reading, and the peer gets a reset too. A write may still resolve after the peer's reset, although the relay drops what it wrote. Once the relay passed on the peer's last bytes and met the reset behind them, it resets the socket 250 ms plus two round trips later, at most 1 second, and 250 ms later over the WebSocket, where it measures no round trip. Over WebTransport that reset drops what `readable` has not given yet, so read `readable` within that time to get the peer's last bytes. Over the WebSocket, `readable` still gives them first. A relay that runs on Windows may not get them at all: Windows gives it none of the bytes it had not read yet when the peer reset, as [On Windows](/docs/embedding/#on-windows) says. While the peer's bytes wait for the page to read `readable`, the relay reads and drops at most 4 MiB more of the writes, which all resolve, so only `readable` tells of the reset. Past that the relay reads no more of the writes, and resets the socket once `readable` went unread for 250 ms plus two round trips, at most 1 second, or for 5 seconds over the WebSocket. Once the socket is reset, the writes fail with `CONNECTION_RESET`: at once over the WebSocket, and over WebTransport when the relay stops the upload, at most 5 seconds later.
 
