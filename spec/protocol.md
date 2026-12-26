@@ -241,10 +241,10 @@ socket id is complete; a client discards such a stream.
   4294967296 bytes ahead, keep reading until the stream resets.
 - `TcpClose` ends the socket in order. `TcpReset` ends it with a reset toward the peer and drops what was not sent.
   Both are answered `Ok`. For a socket that is closed already, or gone, they do nothing.
-- The reply to `TcpClose` confirms the request. To confirm delivery, wait for an acknowledgement from the peer
-  before closing. A peer that keeps sending as the socket closes can lose the end of the upload. The relay
-  also stops waiting for the client's bytes after a gap of one second, sooner if none have arrived yet and
-  the round trip is short.
+- The reply to `TcpClose` confirms the request. A client that needs confirmation of delivery waits for the
+  peer's acknowledgement before sending `TcpStop` or `TcpClose`. A peer that keeps sending as the socket
+  closes can lose the end of the upload. The relay also stops waiting for the client's bytes after a gap
+  of one second, sooner if none have arrived yet and the round trip is short.
 - On a client close or reset, the relay ends its side of the stream with a reset of code 0 over WebTransport, or
   with `FIN` over the mux. With `SOCKET_END` in both hellos the relay may finish the WebTransport stream in order
   instead. The client reads the stream to its end as soon as it asks to close. The reply and the end may arrive in

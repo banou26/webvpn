@@ -133,7 +133,10 @@ the relay stops sending the reply and the browser reads through any bytes alread
 use the browser's native cancellation, which can cost the session room for other sockets. Over the WebSocket
 mux, cancelling the reader ends both directions.
 
-If the last bytes of an upload matter, await the write and the peer's acknowledgement before calling `close()`.
+For confirmation of delivery, keep the reader open, finish the upload with `writer.close()` and read the peer's
+acknowledgement before calling `socket.close()`. If you already cancelled the reader, you cannot read that
+reply. Finish the writer and leave the session open so the relay has time to pass on the last bytes.
+
 The relay gives bytes already in flight time to arrive. A gap of one second during that drain ends it, and the
 first bytes have a shorter wait on a fast link. If the peer is still sending when the socket closes, it can
 lose the end of the upload even when `close()` succeeds.

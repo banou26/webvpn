@@ -49,8 +49,8 @@ export type TcpSocket = {
   /**
    * Ends the connection in order. Waits up to 10 seconds for pending writes and a queued finish, then asks the
    * relay to close. A `reset` during the wait goes at once. Closing the session right after, or closing the
-   * socket while the peer still sends, may cut the end of an upload. Wait for the peer's acknowledgement
-   * before closing if delivery matters.
+   * socket while the peer still sends, may cut the end of an upload. If you need confirmation, keep the
+   * reader open, finish the writer and read the peer's acknowledgement before closing.
    */
   close: () => Promise<void>,
   /** Ends the connection with a reset toward the peer, dropping what was not sent. */
