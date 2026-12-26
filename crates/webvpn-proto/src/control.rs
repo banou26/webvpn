@@ -35,6 +35,8 @@ pub mod features {
     /// A client that reads closed TCP and UDP streams to the end echoes this bit. The relay may then finish them in
     /// order on a client close, and send `PeerReset` ahead of a peer's reset.
     pub const SOCKET_END: u32 = 1 << 6;
+    /// A client that agreed to `SOCKET_END` can stop just the download of a TCP socket with `TcpStop`.
+    pub const TCP_STOP: u32 = 1 << 7;
 }
 
 /// The first frame each side writes: the relay first, then the client.
@@ -92,6 +94,7 @@ mod client {
     pub const TCP_CLOSE: u8 = 0x12;
     pub const TCP_RESET: u8 = 0x13;
     pub const TCP_SET_OPTION: u8 = 0x14;
+    pub const TCP_STOP: u8 = 0x15;
     pub const TCP_LISTEN: u8 = 0x20;
     pub const TCP_UNLISTEN: u8 = 0x21;
     pub const UDP_BIND: u8 = 0x30;
@@ -119,7 +122,8 @@ mod relay {
     pub const BYE: u8 = 0x21;
 }
 
-/// A control frame a client sends. `id` names the request in its reply.
+/// The original client packets. Use [`ClientFrame`] to read optional requests too.
+/// `id` names the request in its reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientPacket {
     Hello(Hello),
@@ -449,6 +453,55 @@ impl RelayPacket {
             kind => Self::Unknown { kind },
         };
         Ok(Some((packet, taken)))
+    }
+}
+
+/// A control frame from the client, including optional requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientFrame {
+    /// A hello or request understood by the original decoder.
+    Packet(ClientPacket),
+    /// Stop forwarding the TCP peer's bytes, leaving the client's upload open. Answered `Ok`.
+    TcpStop { id: u32, socket: u32 },
+}
+
+impl From<ClientPacket> for ClientFrame {
+    fn from(packet: ClientPacket) -> Self {
+        Self::Packet(packet)
+    }
+}
+
+impl ClientFrame {
+    /// What the original decoder reads. A relay can answer an optional request it does not implement
+    /// with `UNSUPPORTED` under the original request id.
+    pub fn into_packet(self) -> ClientPacket {
+        match self {
+            Self::Packet(packet) => packet,
+            Self::TcpStop { id, .. } => ClientPacket::Unknown { kind: client::TCP_STOP, id: Some(id) },
+        }
+    }
+
+    /// Appends one frame.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Packet(packet) => packet.encode(out),
+            Self::TcpStop { id, socket } => {
+                let at = open(out);
+                let kind = on_socket(out, *id, *socket, client::TCP_STOP);
+                seal(out, at, kind);
+            }
+        }
+    }
+
+    /// Reads one frame and its length from the front of `buf`. Returns `None` until the whole frame is there.
+    pub fn decode(buf: &[u8]) -> Result<Option<(Self, usize)>, DecodeError> {
+        if buf.first() != Some(&client::TCP_STOP) {
+            return Ok(ClientPacket::decode(buf)?.map(|(packet, taken)| (Self::Packet(packet), taken)));
+        }
+        let Some((_, body, taken)) = split(buf, MAX_CLIENT_FRAME_BYTES)? else { return Ok(None) };
+        let mut r = Reader(body);
+        Ok(Some((Self::TcpStop { id: r.u32()?, socket: r.u32()? }, taken)))
     }
 }
 

@@ -17,6 +17,8 @@ export const Feature = {
   PACE: 1 << 5,
   /** Echo to read closed TCP and UDP streams to their end and receive early TCP peer reset notices. */
   SOCKET_END: 1 << 6,
+  /** A client that agreed to SOCKET_END may stop a TCP download without closing the upload. */
+  TCP_STOP: 1 << 7,
 } as const
 
 /** Why a request failed, as an `error` reply carries it. A code not named here is treated as `OTHER`. */

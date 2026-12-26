@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 
 use webvpn_proto::{
-    close, features, ip, mux, ClientPacket, DecodeError, ErrorCode, Hello, RelayFrame, RelayPacket, TcpOption, UdpOption,
-    UdpPacket, MAX_CLIENT_FRAME_BYTES, MAX_UDP_PAYLOAD_BYTES, VERSION,
+    close, features, ip, mux, ClientFrame, ClientPacket, DecodeError, ErrorCode, Hello, RelayFrame, RelayPacket,
+    TcpOption, UdpOption, UdpPacket, MAX_CLIENT_FRAME_BYTES, MAX_UDP_PAYLOAD_BYTES, VERSION,
 };
 
 const VECTORS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/vectors/v0.txt"));
@@ -137,13 +137,20 @@ fn relay_packet(name: &str) -> RelayPacket {
 #[test]
 fn client_frames_match_the_vectors_both_ways() {
     let vectors = vectors("client");
-    assert_eq!(vectors.len(), 20);
+    assert_eq!(vectors.len(), 21);
     for (name, bytes) in vectors {
-        let packet = client_packet(name);
+        let (packet, original) = if name == "tcp-stop" {
+            (ClientFrame::TcpStop { id: 18, socket: 5 }, ClientPacket::Unknown { kind: 0x15, id: Some(18) })
+        } else {
+            let packet = client_packet(name);
+            (ClientFrame::Packet(packet.clone()), packet)
+        };
         let mut written = Vec::new();
         packet.encode(&mut written);
         assert_eq!(hex(&written), hex(&bytes), "{name} written");
-        assert_eq!(ClientPacket::decode(&bytes), Ok(Some((packet, bytes.len()))), "{name} read");
+        assert_eq!(packet.clone().into_packet(), original);
+        assert_eq!(ClientPacket::decode(&bytes), Ok(Some((original, bytes.len()))), "{name} read");
+        assert_eq!(ClientFrame::decode(&bytes), Ok(Some((packet, bytes.len()))), "{name} read");
     }
 }
 

@@ -12,5 +12,9 @@ offers it. Keep reading each stream to the end after asking to close its socket.
 `PeerReset`. It returns the other replies and notices as `RelayFrame::Packet`. Code that uses `RelayPacket::decode`
 can keep matching the same variants. It sees the new notice as `Unknown` and skips it by its frame length.
 
+With `SOCKET_END` agreed and `features::TCP_STOP` offered, `ClientFrame::TcpStop` ends just a TCP download.
+Keep reading through the end of the stream and discard the remaining bytes. Use `ClientFrame::decode` on the relay
+to read the request. The original `ClientPacket::decode` still returns `Unknown` with the request id.
+
 Version 0 of the protocol is not stable: a new minor version of this crate may change the wire, apart from
 [what every version keeps](https://webvpn.dev/docs/protocol/#what-every-version-keeps).

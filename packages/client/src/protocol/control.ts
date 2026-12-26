@@ -36,7 +36,7 @@ export const hello = (features: number, agent: string): Hello => ({ type: 'hello
 export const compatible = (peer: Hello) =>
   peer.major === VERSION.major && (peer.major !== 0 || peer.minor === VERSION.minor)
 
-/** A control frame a client sends. `id` names the request in its reply. */
+/** The original client packets. Optional requests decode as `unknown` here. */
 export type ClientPacket =
   | Hello
   /** Presents a credential, whose bytes the relay's operator defines. Answered `ok`. */
@@ -74,6 +74,12 @@ export type ClientPacket =
   | { type: 'ipClose', id: number, socket: number }
   /** A type this package does not name. A relay answers `id`, when the body held one, with `UNSUPPORTED`. */
   | { type: 'unknown', kind: number, id?: number }
+
+/** A control frame from the client, including optional requests. */
+export type ClientFrame =
+  | ClientPacket
+  /** Stop forwarding the TCP peer's bytes and keep the upload open. Answered `ok`. */
+  | { type: 'tcpStop', id: number, socket: number }
 
 /** The original set of relay packets. Optional notices added later decode as `unknown` here. */
 export type RelayPacket =
@@ -137,6 +143,7 @@ const CLIENT = {
   tcpClose: 0x12,
   tcpReset: 0x13,
   tcpSetOption: 0x14,
+  tcpStop: 0x15,
   tcpListen: 0x20,
   tcpUnlisten: 0x21,
   udpBind: 0x30,
@@ -205,7 +212,7 @@ const split = (bytes: Uint8Array, limit: number) => {
 }
 
 /** The packet as one frame. */
-export const encodeClientPacket = (packet: ClientPacket) => {
+export const encodeClientPacket = (packet: ClientFrame) => {
   const w = open(packet.type === 'unknown' ? packet.kind : CLIENT[packet.type])
   switch (packet.type) {
     case 'hello':
@@ -230,6 +237,7 @@ export const encodeClientPacket = (packet: ClientPacket) => {
       break
     case 'tcpClose':
     case 'tcpReset':
+    case 'tcpStop':
     case 'tcpUnlisten':
     case 'udpClose':
     case 'udpDisconnect':
@@ -301,6 +309,15 @@ const readClientPacket = (kind: number, r: Reader): ClientPacket => {
 export const decodeClientPacket = (bytes: Uint8Array) => {
   const frame = split(bytes, MAX_CLIENT_FRAME_BYTES)
   return frame && { packet: readClientPacket(frame.kind, frame.body), taken: frame.taken }
+}
+
+/** Like `decodeClientPacket`, with optional requests such as `tcpStop` decoded as well. */
+export const decodeClientFrame = (bytes: Uint8Array): { packet: ClientFrame, taken: number } | undefined => {
+  if (bytes[0] !== CLIENT.tcpStop) return decodeClientPacket(bytes)
+  const frame = split(bytes, MAX_CLIENT_FRAME_BYTES)
+  if (!frame) return
+  const { body, taken } = frame
+  return { packet: { type: 'tcpStop', id: body.u32(), socket: body.u32() }, taken }
 }
 
 /** The packet as one frame. */

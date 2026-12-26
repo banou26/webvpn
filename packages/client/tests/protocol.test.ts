@@ -1,4 +1,4 @@
-import type { Address, ClientPacket, Hello, RelayFrame, RelayPacket } from '../src'
+import type { Address, ClientFrame, Hello, RelayFrame, RelayPacket } from '../src'
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -7,6 +7,7 @@ import { expect, it } from 'vite-plus/test'
 import {
   CloseCode,
   compatible,
+  decodeClientFrame,
   decodeClientPacket,
   decodeIpFrame,
   decodeMuxFrame,
@@ -50,7 +51,7 @@ const RESOLVER = v4('192.0.2.7', 53)
 const RELAY_PORT = v4('198.51.100.4', 50000)
 const LISTENER = v4('203.0.113.9', 8080)
 
-const clientPackets: Record<string, ClientPacket> = {
+const clientPackets: Record<string, ClientFrame> = {
   'hello': hello(0, 'example'),
   'hello-socket-end': hello(Feature.SOCKET_END, 'example'),
   'auth': { type: 'auth', id: 6, credential: Uint8Array.of(0xde, 0xad, 0xbe, 0xef) },
@@ -60,6 +61,7 @@ const clientPackets: Record<string, ClientPacket> = {
   'tcp-connect-name': { type: 'tcpConnectName', id: 9, port: 443, query: Uint8Array.of(1, 2) },
   'tcp-close': { type: 'tcpClose', id: 11, socket: 5 },
   'tcp-reset': { type: 'tcpReset', id: 12, socket: 5 },
+  'tcp-stop': { type: 'tcpStop', id: 18, socket: 5 },
   'tcp-set-option': {
     type: 'tcpSetOption',
     id: 5,
@@ -122,12 +124,14 @@ const relayPackets: Record<string, RelayFrame> = {
 
 it('client frames match the vectors both ways', () => {
   const group = vectors('client')
-  expect(group).toHaveLength(20)
+  expect(group).toHaveLength(21)
   for (const { name, bytes } of group) {
     const packet = clientPackets[name]
     expect(packet, name).toBeDefined()
     expect(hex(encodeClientPacket(packet!)), name).toBe(hex(bytes))
-    expect(decodeClientPacket(bytes), name).toEqual({ packet, taken: bytes.byteLength })
+    expect(decodeClientFrame(bytes), name).toEqual({ packet, taken: bytes.byteLength })
+    const original = name === 'tcp-stop' ? { type: 'unknown', kind: 0x15, id: 18 } : packet
+    expect(decodeClientPacket(bytes), name).toEqual({ packet: original, taken: bytes.byteLength })
   }
 })
 
@@ -298,7 +302,7 @@ it('a control packet holds copies, so the bytes it was read from may be reused',
   }
   for (const { name, bytes } of vectors('client')) {
     const source = bytes.slice()
-    const decoded = decodeClientPacket(source)
+    const decoded = decodeClientFrame(source)
     source.fill(0xff)
     expect(decoded?.packet, name).toEqual(clientPackets[name])
   }

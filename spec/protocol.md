@@ -107,6 +107,7 @@ Feature bits a relay sets:
 | 4 | `IP` | `IpOpen`, `IpClose` |
 | 5 | `PACE` | `Pace` |
 | 6 | `SOCKET_END` | The client can read closed TCP and UDP streams to the end and receive `PeerReset`. |
+| 7 | `TCP_STOP` | `TcpStop` when both hellos set `SOCKET_END`. |
 
 A client sends a request only when the relay set its bit. Unknown bits are ignored.
 
@@ -122,6 +123,7 @@ A client sends a request only when the relay set its bit. Unknown bits are ignor
 | `0x12` | `TcpClose` | `socket u32` | `Ok` |
 | `0x13` | `TcpReset` | `socket u32` | `Ok` |
 | `0x14` | `TcpSetOption` | `socket u32`, `TcpOption` | `Ok` |
+| `0x15` | `TcpStop` | `socket u32` | `Ok` |
 | `0x20` | `TcpListen` | `local Address` | `Socket` |
 | `0x21` | `TcpUnlisten` | `socket u32` | `Ok` |
 | `0x30` | `UdpBind` | `local Address` | `Socket` |
@@ -222,6 +224,13 @@ socket id is complete; a client discards such a stream.
   dropped never reaches it. A client resets the connection with `TcpReset`.
 - Over WebTransport, stopping the relay's side of the stream leaves the upload open. The relay still forwards what
   the client sends until the client finishes, the connection ends or the client closes the socket.
+- When the relay offers `TCP_STOP` and both hellos set `SOCKET_END`, the client can send `TcpStop` to stop
+  just the download. The relay stops forwarding the peer's bytes and finishes its side of the stream. The client
+  reads and discards bytes already in flight through the end of the stream. Its upload stays open and the socket
+  still counts toward limits. A peer reset or socket close can still end the connection.
+- `Ok` means the relay accepted the stop. The end of the stream may arrive before or after it. Stops for a
+  finished download or a socket already gone also get `Ok`. A socket of another kind gets `UNKNOWN_SOCKET`.
+  Without `SOCKET_END` in both hellos the relay answers `UNSUPPORTED`.
 - A peer that resets the connection makes the relay reset its side of the stream with code 1. With `SOCKET_END` in both
   hellos the relay may also send `PeerReset` after `Socket` or `Accepted` on the control stream. Its `bytes` counts
   the bytes the relay wrote to the socket's stream after the id, modulo 4294967296. The relay gives the client time
