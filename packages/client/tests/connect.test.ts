@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { connect, openOnce } from '../src'
-import { CONTROL_STREAM, encodeRelayPacket, hello, MuxKind } from '../src/protocol'
+import { CloseCode, CONTROL_STREAM, encodeRelayPacket, hello, MuxKind } from '../src/protocol'
 import { FakeSocket } from './relay'
 
 const OPTION = 'anticipatedConcurrentIncomingBidirectionalStreams'
@@ -115,6 +115,31 @@ describe('openOnce', () => {
     expect((await openOnce(lost)).at).toBe(2)
     const endless = async () => ({ at: ++made })
     expect([(await openOnce(endless)).at, (await openOnce(endless)).at]).toEqual([3, 3])
+  })
+})
+
+describe('a WebTransport that stays silent', () => {
+  afterEach(() => { vi.useRealTimers() })
+
+  it.each([[undefined, 4000], [700, 700]])('given %s ms, is closed after %s, and the WebSocket is next', async (webTransportTimeoutMs, limit) => {
+    vi.useFakeTimers()
+    const closedWith: number[] = []
+    vi.stubGlobal('WebTransport', function () {
+      return {
+        ready: new Promise(() => {}),
+        closed: new Promise(() => {}),
+        incomingBidirectionalStreams: new ReadableStream(),
+        close: ({ closeCode }: { closeCode: number }) => { closedWith.push(closeCode) },
+      }
+    })
+    const webSockets = made('WebSocket')
+    const ended = outcome(connect({ url: 'https://relay.test', webSocketUrl: 'wss://relay.test', webTransportTimeoutMs }))
+    await vi.advanceTimersByTimeAsync(limit - 1)
+    expect([closedWith, webSockets]).toEqual([[], []])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(closedWith).toEqual([CloseCode.PROTOCOL_ERROR])
+    expect(webSockets).toHaveLength(1)
+    await ended
   })
 })
 
