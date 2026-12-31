@@ -518,6 +518,22 @@ describe('the WebSocket mux', () => {
     expect(await reader.read().catch((error: unknown) => error)).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
   })
 
+  it('fails a TCP socket\'s finish with CONNECTION_RESET at once after the peer\'s reset, and closes', async () => {
+    vi.useFakeTimers()
+    const socket = new FakeSocket()
+    const tcp = await tcpOver(socket, 1024)
+    socket.receive(MuxKind.DATA, 7, Uint8Array.of(5, 6))
+    socket.receive(MuxKind.RESET, 7, Uint8Array.of(0, 0, 0, 1))
+    await settle()
+    let finished: unknown
+    void tcp.writable.getWriter().close().catch((error: unknown) => { finished = error })
+    void tcp.close()
+    // with no timer run, though nobody reads the socket, which would tell of the reset too
+    await settle()
+    expect(finished).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+    expect(ahead(socket, 'tcpClose')).toBeDefined()
+  })
+
   it('fails a TCP socket\'s write with the session\'s error at once when the session ends', async () => {
     vi.useFakeTimers()
     const socket = new FakeSocket()

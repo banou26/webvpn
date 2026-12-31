@@ -251,7 +251,8 @@ export const tcpSocket = async (
         return send(chunk)
       }))
     },
-    close: () => passed(writer.close()),
+    // the close of a stream that failed gives a TypeError, and `closed` the failure itself
+    close: () => passed(writer.close().catch(() => writer.closed)),
     abort: (reason) => { writer.abort(reason).catch(noop) },
   })
 
