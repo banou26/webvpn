@@ -149,8 +149,8 @@ const listening = (server: { once: (event: 'listening', listener: () => void) =>
 
 /**
  * Builds and starts two relays, a TCP and a UDP echo on loopback and a DNS over HTTPS resolver for the open relay,
- * and stops them all after the run. A TCP peer that sends `reset` is reset, and one that sends `pause` is told `paused`
- * and read no more.
+ * and stops them all after the run. A TCP peer that sends `reset` is reset, one that sends `pause` is told `paused`
+ * and read no more, and one that sends `flood` is read no more and sent zeros for as long as it takes them.
  */
 export default async ({ provide }: { provide: (key: string, value: unknown) => void }) => {
   execFileSync('cargo', ['build', '-p', 'webvpnd'], { cwd: ROOT, stdio: 'inherit' })
@@ -160,6 +160,11 @@ export default async ({ provide }: { provide: (key: string, value: unknown) => v
       if (data.toString() === 'reset') socket.resetAndDestroy()
       else if (data.toString() === 'pause') socket.pause().write('paused')
       else if (data.toString() === 'answer') socket.end(Buffer.alloc(256 * 1024))
+      else if (data.toString() === 'flood') {
+        const more = () => { while (socket.write(Buffer.alloc(64 * 1024))) {} }
+        socket.pause().on('drain', more)
+        more()
+      }
       else socket.write(data)
     })
     socket.on('end', () => socket.end())

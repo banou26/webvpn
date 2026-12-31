@@ -582,6 +582,37 @@ describe('a TCP socket', () => {
     expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpStop', 'tcpClose'])
   })
 
+  it('sends an upload that waits for the stop before it closes, however late the relay answers', async () => {
+    vi.useFakeTimers()
+    const { relay, session } = await opened(Feature.SOCKET_END | Feature.TCP_STOP)
+    const { socket, stream } = await connected(relay, session)
+    await socket.readable.cancel()
+    const write = outcome(socket.writable.getWriter().write(Uint8Array.of(1)))
+    const close = socket.close()
+    const stop = await relay.next()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpStop'])
+    relay.send({ type: 'ok', id: idOf(stop) })
+    expect((await answer(relay, (id) => ({ type: 'ok', id }))).type).toBe('tcpClose')
+    expect(await write).toBeUndefined()
+    expect(stream.received()).toEqual(Uint8Array.of(1))
+    stream.finish()
+    await close
+  })
+
+  it('passes on what was written before a cancel and a close of the same turn', async () => {
+    const { relay, session } = await opened(Feature.SOCKET_END | Feature.TCP_STOP)
+    const { socket, stream } = await connected(relay, session)
+    const writer = socket.writable.getWriter()
+    const upload = Promise.all([writer.write(Uint8Array.of(1)), writer.write(Uint8Array.of(2))])
+    const cancelled = socket.readable.cancel()
+    const closing = socket.close()
+    expect((await answer(relay, (id) => ({ type: 'ok', id }))).type).toBe('tcpClose')
+    stream.finish()
+    await Promise.all([upload, cancelled, closing])
+    expect(stream.received()).toEqual(Uint8Array.of(1, 2))
+  })
+
   it('drops an upload waiting for the stop when the app resets the socket', async () => {
     vi.useFakeTimers()
     const { relay, session } = await opened(Feature.SOCKET_END | Feature.TCP_STOP)
@@ -637,23 +668,25 @@ describe('a TCP socket', () => {
     }
   })
 
-  it('keeps the close behind an upload and its queued finish', async () => {
+  it('asks for a close at once, and still passes on the upload behind it with its queued finish', async () => {
+    vi.useFakeTimers()
     const { relay, session } = await opened(Feature.SOCKET_END)
     const { socket, stream } = await connected(relay, session)
     const resume = stream.holdWrites()
     const writer = socket.writable.getWriter()
     const upload = Promise.all([writer.write(Uint8Array.of(1)), writer.write(Uint8Array.of(2)), writer.close()])
     const closing = socket.close()
+    // with no timer run
     await settle()
-    expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect'])
+    expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpClose'])
+    relay.send({ type: 'ok', id: idOf(await relay.next()) })
+    stream.finish()
+    await closing
+    expect(stream.received()).toHaveLength(0)
     resume()
-    const request = await relay.next()
-    expect(request.type).toBe('tcpClose')
+    await upload
     expect(stream.received()).toEqual(Uint8Array.of(1, 2))
     expect(stream.seen.finished).toBe(true)
-    relay.send({ type: 'ok', id: idOf(request) })
-    stream.finish()
-    await Promise.all([upload, closing])
   })
 
   it('reads the relay\'s reset of code 0 as a clean end', async () => {

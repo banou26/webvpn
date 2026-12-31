@@ -13,6 +13,7 @@ import {
   ErrorCode,
   Feature,
   hello,
+  MIN_DATA_COUNT,
   MuxKind,
   MuxStreamType,
 } from '../src/protocol'
@@ -569,6 +570,24 @@ describe('the WebSocket mux', () => {
     const { id } = requests(socket).at(-1) as { id: number }
     socket.receive(MuxKind.DATA, CONTROL_STREAM, encodeRelayPacket({ type: 'ok', id }))
     await closing
+  })
+
+  it('sends a TCP socket\'s close after every write and the finish that were queued before it', async () => {
+    const socket = new FakeSocket()
+    const tcp = await tcpOver(socket, 0)
+    const writer = tcp.writable.getWriter()
+    void Promise.all([writer.write(Uint8Array.of(1)), writer.write(Uint8Array.of(2)), writer.close()]).catch(noop)
+    void tcp.close().catch(noop)
+    for (let sent = 0; sent < 2; sent++) {
+      await settle()
+      expect(total(socket, 7)).toBe(sent)
+      expect(ahead(socket, 'tcpClose')).toBeUndefined()
+      socket.receive(MuxKind.CREDIT, 7, u32(MIN_DATA_COUNT))
+    }
+    await settle()
+    await settle()
+    expect(ahead(socket, 'tcpClose')).toBe(2)
+    expect(socket.sent.at(-2)).toMatchObject({ kind: MuxKind.FIN, stream: 7 })
   })
 
   it('sends a TCP socket\'s close after 10 s when its write gets no CREDIT, and a reset at once', async () => {

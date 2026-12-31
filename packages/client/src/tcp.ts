@@ -14,8 +14,9 @@ const PEER_RESET_WAIT_MS = 1000
  *
  * On WebTransport, cancelling the reader stops the download and leaves the upload open. With `TCP_STOP`
  * and `SOCKET_END`, the relay ends its stream in order while the client discards bytes in flight. The first
- * write after cancellation waits for the relay's reply to the stop. To end both directions use `close` or
- * `reset` directly. Cancelling a WebSocket mux stream ends both directions.
+ * write after cancellation waits for the relay's reply to the stop, and so does a `close` behind it. With the reader
+ * cancelled, writes behind a peer's reset go on to resolve for up to 5 s, then fail with the browser's own error. To
+ * end both directions use `close` or `reset` directly. Cancelling a WebSocket mux stream ends both directions.
  *
  * `readable` carries the peer's bytes and ends when the peer finished its side. It errors with a `WebVpnError` of
  * `CONNECTION_RESET` when the peer reset the connection, and with the session's error when the session ended first.
@@ -36,7 +37,8 @@ const PEER_RESET_WAIT_MS = 1000
  * whose signal aborts still waits for its write in flight, as the Streams standard asks, and so does an abort where the
  * engine gives the controller no signal; over the WebSocket mux that write may wait for the relay's credit: `reset`
  * ends it at once. `reset` is the way to reset the connection. After `close` or `reset`, `readable` ends without an
- * error, what the relay still sends is dropped, and writes fail.
+ * error, and what the relay still sends is dropped. Writes fail soon after a `reset`, while an app that goes on writing
+ * after a `close` may go on for long: end the writer or abort the pipe first.
  */
 export type TcpSocket = {
   /** The socket's id in its session. */
@@ -48,10 +50,12 @@ export type TcpSocket = {
   writable: WritableStream<Uint8Array>,
   setOption: (option: TcpOption) => Promise<void>,
   /**
-   * Ends the connection in order. Waits up to 10 seconds for pending writes and a queued finish, then asks the
-   * relay to close. A `reset` during the wait goes at once. Closing the session right after, or closing the
-   * socket while the peer still sends, may cut the end of an upload. If you need confirmation, keep the
-   * reader open, finish the writer and read the peer's acknowledgement before closing.
+   * Ends the connection in order. Over the WebSocket mux it first waits up to 10 seconds for pending writes and a
+   * queued finish, and a `reset` during that wait goes at once. Over WebTransport it asks the relay at once, which
+   * still passes on what comes behind that, until no byte came for 1 second, or for 100 ms and two round trips before
+   * the first. An upload may lose its end on a slow or lossy line in Firefox, which sends a write long after it took
+   * it, when the session closes right after, or while the peer still sends. If you need confirmation, keep the reader
+   * open, finish the writer and read the peer's acknowledgement before closing.
    */
   close: () => Promise<void>,
   /** Ends the connection with a reset toward the peer, dropping what was not sent. */
@@ -62,8 +66,10 @@ const STREAM_MS = 30_000
 
 const peerReset = () => new WebVpnError(ErrorCode.CONNECTION_RESET, 'the peer reset the connection')
 
-// The control stream can overtake the upload. Even writer.ready can resolve between a write and the finish
-// behind it. A close waits for both, up to the same bound as a control reply.
+// Over the WebSocket mux a close could overtake writes that wait for credit, and the queued finish behind them, so it
+// waits for both, up to the same bound as a control reply. Over WebTransport it must not wait: an upload that its peer
+// does not take holds the window of the whole session, the control stream's too. With 30 of them, 2.5 s old, a close
+// that waited came too late, and the session never answered again (Chromium 156 and Firefox 157, measured 2026-12-31).
 const CLOSE_WAIT_MS = 10_000
 
 /** The TCP socket that a `socket` reply or an `accepted` notice names, once its stream arrived. */
@@ -93,6 +99,8 @@ export const tcpSocket = async (
   let ending: Promise<void> | undefined
   let draining: Promise<void> | undefined
   let beforeWrite: (() => Promise<void>) | undefined
+  // the relay's answer to a stop, once a write waits for it
+  let answered: Promise<void> | undefined
   const discard = () => draining ??= drain(reader)
   let endDownload!: (byPeerReset: boolean) => void
   const downloadEnd = new Promise<boolean>((resolve) => { endDownload = resolve })
@@ -229,8 +237,10 @@ export const tcpSocket = async (
       }, { once: true })
     },
     write: (chunk) => {
-      if (!beforeWrite) return passed(writer.write(chunk))
-      return passed(beforeWrite().then(() => {
+      // a close that came first lets no stop go any more
+      if (!beforeWrite || closing) return passed(writer.write(chunk))
+      answered = beforeWrite()
+      return passed(answered.then(() => {
         if (ending || context.ended()) throw new WebVpnError(ErrorCode.OTHER, 'the socket is closed')
         return writer.write(chunk)
       }))
@@ -262,7 +272,13 @@ export const tcpSocket = async (
     close: async () => {
       closing = true
       if (!ending && pending && !context.ended()) {
-        await within(flushed(), CLOSE_WAIT_MS, ErrorCode.TIMED_OUT, 'the write did not go out').catch(noop)
+        if (context.carrier.kind === 'websocket') {
+          await within(flushed(), CLOSE_WAIT_MS, ErrorCode.TIMED_OUT, 'the write did not go out').catch(noop)
+        }
+        // The browser has no byte of a write that waits for the answer to a stop. Let go at the close instead, it
+        // overtook the stop, and a peer that still sent got nothing on up to 8 of 20 sockets (Chromium 156 and
+        // Firefox 157, measured 2027-01-01).
+        if (answered) await answered
       }
       return end('tcpClose')
     },

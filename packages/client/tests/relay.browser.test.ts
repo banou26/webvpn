@@ -200,6 +200,26 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
     expect(await readText(held.readable, 'still here')).toBe('still here')
   })
 
+  // over the mux a socket's unread bytes hold nothing but its own credit
+  it.runIf(transport === 'webtransport')('keeps a session moving when it closes sockets whose peers send on and read nothing', async () => {
+    const session = await opened()
+    const [held, ...stuck] = await Promise.all(Array.from({ length: 5 }, () => session.tcpConnect({ ip: LOOPBACK, port: echo.tcp })))
+    let reading = true
+    for (const socket of stuck) {
+      const [reader, writer] = [socket.readable.getReader(), socket.writable.getWriter()]
+      await writer.write(encoder.encode('flood'))
+      await limited(reader.read())
+      void outcome((async () => { while (reading && !(await reader.read()).done) {} })())
+      void outcome(writer.write(new Uint8Array(24 * 1024 * 1024)))
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    reading = false
+    const closing = Promise.all(stuck.map((socket) => socket.close()))
+    await held!.writable.getWriter().write(encoder.encode('still here'))
+    expect(await readText(held!.readable, 'still here')).toBe('still here')
+    await limited(closing)
+  })
+
   it('accepts a connection on a listener', async () => {
     const session = await opened()
     const listener = await session.tcpListen({ ip: LOOPBACK, port: 0 })
