@@ -53,12 +53,16 @@ export type TcpSocket = {
    * Ends the connection in order. Over the WebSocket mux it first waits up to 10 seconds for pending writes and a
    * queued finish, and a `reset` during that wait goes at once. Over WebTransport it asks the relay at once, which
    * still passes on what comes behind that, until no byte came for 1 second, or for 100 ms and two round trips before
-   * the first. An upload may lose its end on a slow or lossy line in Firefox, which sends a write long after it took
-   * it, when the session closes right after, or while the peer still sends. If you need confirmation, keep the reader
-   * open, finish the writer and read the peer's acknowledgement before closing.
+   * the first, at most 1 second. Over both, the relay resets a peer that keeps it waiting for 5 seconds in all. So an
+   * upload may lose its end when the peer reads slowly, on a slow or lossy line in Firefox, which sends a write long
+   * after it took it, when the session closes right after, or while the peer still sends. If you need confirmation,
+   * keep the reader open, finish the writer and read the peer's acknowledgement before closing.
    */
   close: () => Promise<void>,
-  /** Ends the connection with a reset toward the peer, dropping what was not sent. */
+  /**
+   * Ends the connection with a reset toward the peer, dropping what was not sent. Does nothing once `close` has asked
+   * the relay.
+   */
   reset: () => Promise<void>,
 }
 
