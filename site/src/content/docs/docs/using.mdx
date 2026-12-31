@@ -71,7 +71,7 @@ Starting with `@webvpn/client` 0.5.10, the client automatically agrees to `SOCKE
 
 These examples require `@webvpn/client` 0.5.10 or later and a relay that offers `Feature.PACE`.
 
-`session.pace({ bytesPerSecond, group, sockets })` says how much the relay may send the page a second, and 0 lifts it. Without a `group` it is for the whole session. A group is a number the page picks, any but 0, for some of its sockets, which it lists by their `id`: they share its speed, also when they already run, and a socket is in one group at a time.
+`session.pace({ bytesPerSecond, group, sockets })` says how much the relay may send the page a second, and 0 lifts it. Without a `group` it is for the whole session, and takes no `sockets`. A group is a number the page picks, any but 0, for some of its sockets, which it lists by their `id`: they share its speed, also when they already run, and a socket is in one group at a time.
 
 ```js
 await session.pace({ bytesPerSecond: 3_000_000 })

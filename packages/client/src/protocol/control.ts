@@ -36,7 +36,7 @@ export const hello = (features: number, agent: string): Hello => ({ type: 'hello
 export const compatible = (peer: Hello) =>
   peer.major === VERSION.major && (peer.major !== 0 || peer.minor === VERSION.minor)
 
-/** The original client packets. Optional requests decode as `unknown` here. */
+/** The client packets `decodeClientPacket` names. `tcpStop`, which came later, decodes as `unknown` here. */
 export type ClientPacket =
   | Hello
   /** Presents a credential, whose bytes the relay's operator defines. Answered `ok`. */

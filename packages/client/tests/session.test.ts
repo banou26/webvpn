@@ -1335,6 +1335,14 @@ describe('a pace', () => {
     expect(relay.packets).toHaveLength(asked)
   })
 
+  it('refuses sockets with no group to join, which would pace the whole session', async () => {
+    const { relay, session } = await opened(Feature.PACE)
+    const asked = relay.packets.length
+    expect(await outcome(session.pace({ bytesPerSecond: 1, sockets: [5] }))).toBeInstanceOf(RangeError)
+    expect(await outcome(session.pace({ group: 0, bytesPerSecond: 1, sockets: [5] }))).toBeInstanceOf(RangeError)
+    expect(relay.packets).toHaveLength(asked)
+  })
+
   it('goes in as many frames as its sockets need, all sent before the first answer', async () => {
     const { relay, session } = await opened(Feature.PACE)
     const sockets = Array.from({ length: 2000 }, (_, at) => at)

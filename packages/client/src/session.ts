@@ -77,9 +77,10 @@ export type Session = {
   clearAuth: () => Promise<void>,
   /**
    * The most the relay sends the client a second from now on, 0 for no limit: over everything the session holds, or with
-   * a `group`, a number of the caller's own, over the sockets of that group, which `sockets` join by their ids. A group
-   * lasts as long as its sockets, and a socket is in one group at most. What the client sends is its own to hold back.
-   * Rejects with `RangeError` for a number that is not a whole one from 0 to 4294967295. Needs the `PACE` feature.
+   * a `group`, a number of the caller's own but 0, over the sockets of that group, which `sockets` join by their ids. A
+   * group lasts as long as its sockets, and a socket is in one group at most. What the client sends is its own to hold
+   * back. Rejects with `RangeError` for a number that is not a whole one from 0 to 4294967295, and for `sockets` with no
+   * `group` to join. Needs the `PACE` feature.
    */
   pace: (options: { bytesPerSecond: number, group?: number, sockets?: readonly number[] }) => Promise<void>,
   /** Connects to an address, or to the first A record of a name, which the relay looks up (the `DNS` feature). */
@@ -449,6 +450,8 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
       if ([bytesPerSecond, group, ...sockets].some((value) => value !== value >>> 0)) {
         throw new RangeError('a pace takes whole numbers from 0 to 4294967295')
       }
+      // the relay would pace the whole session and leave the sockets out
+      if (!group && sockets.length) throw new RangeError('a pace of some sockets takes a group other than 0')
       const asked = []
       // all sent at once, so that a later pace is the last the relay reads
       for (let from = 0; from === 0 || from < sockets.length; from += PACE_SOCKETS) {
