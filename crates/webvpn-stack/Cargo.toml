@@ -13,11 +13,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 webvpn-proto = { path = "../webvpn-proto" }
-# smoltcp's main branch with three fixes of its TCP socket that it does not have yet: back to a release once one
+# smoltcp's main branch with two fixes of its TCP socket that it does not have yet: back to a release once one
 # carries them
 [dependencies.smoltcp]
 git = "https://github.com/banou26/smoltcp"
-rev = "69afb290ee08f36f64036b66812c8ce2509ce756"
+rev = "c38980463361c444ca5799b91f5c850707440812"
 default-features = false
 features = [
     "std",

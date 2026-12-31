@@ -1497,7 +1497,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "smoltcp"
 version = "0.14.0"
-source = "git+https://github.com/banou26/smoltcp?rev=69afb290ee08f36f64036b66812c8ce2509ce756#69afb290ee08f36f64036b66812c8ce2509ce756"
+source = "git+https://github.com/banou26/smoltcp?rev=c38980463361c444ca5799b91f5c850707440812#c38980463361c444ca5799b91f5c850707440812"
 dependencies = [
  "bitflags 1.3.2",
  "byteorder",

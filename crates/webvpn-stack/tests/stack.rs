@@ -437,6 +437,66 @@ fn cut_and_lying_packets_change_nothing() {
     assert_eq!((net.client.tcp_state(client), net.client.tcp_error(client)), (Some(State::Established), None));
 }
 
+/// A TCP segment from the site's port 5000 to the client's first public port.
+fn segment(flags: u8, seq: u32, ack: u32, options: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut tcp = [5000u16.to_be_bytes(), FIRST_PORT.to_be_bytes()].concat();
+    tcp.extend_from_slice(&seq.to_be_bytes());
+    tcp.extend_from_slice(&ack.to_be_bytes());
+    tcp.extend_from_slice(&[((20 + options.len()) << 2) as u8, flags, 0xff, 0xff, 0, 0, 0, 0]);
+    tcp.extend_from_slice(options);
+    tcp.extend_from_slice(payload);
+    let mut covered = [SITE.octets(), CLIENT.octets()].concat();
+    covered.extend_from_slice(&(tcp.len() as u32 + (6 << 16)).to_be_bytes());
+    covered.extend_from_slice(&tcp);
+    let sum = checksum(&covered);
+    tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+    let mut packet = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 64, 6, 0, 0];
+    packet[2..4].copy_from_slice(&((20 + tcp.len()) as u16).to_be_bytes());
+    packet.extend_from_slice(&SITE.octets());
+    packet.extend_from_slice(&CLIENT.octets());
+    let sum = checksum(&packet);
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    packet.extend_from_slice(&tcp);
+    packet
+}
+
+// the window of a SYN-ACK is never scaled, so it offers 65535 bytes of a larger buffer. Taken for a scaled one, it
+// lets in a segment that lies past the buffer, and the stack ends once the bytes before that segment have come.
+#[test]
+fn a_segment_past_the_buffer_right_after_the_handshake_is_dropped() {
+    const RECEIVE: usize = 512 * 1024;
+    let data = pattern(RECEIVE + 2000);
+    let mut stack = Stack::new(config(CLIENT, 8, 1), 0);
+    let listener = stack.tcp_listen(FIRST_PORT, 1, Buffers { receive: RECEIVE, send: 1024 }).unwrap();
+    stack.poll(0);
+    stack.input(&segment(0x02, 999, 0, &[1, 3, 3, 7], &[]));
+    stack.poll(0);
+    let answer = stack.output().unwrap();
+    assert_eq!((answer[33], &answer[34..36]), (0x12, &[0xff, 0xff][..]), "a SYN-ACK that offers 65535 bytes");
+    let ack = u32::from_be_bytes(answer[24..28].try_into().unwrap()) + 1;
+    let send = |stack: &mut Stack, from: usize, to: usize| {
+        stack.input(&segment(0x10, 1000 + from as u32, ack, &[], &data[from..to]));
+        stack.poll(0);
+    };
+    send(&mut stack, 0, 0);
+    let connection = stack.tcp_accept(listener).unwrap();
+    send(&mut stack, RECEIVE + 1000, RECEIVE + 2000);
+    for from in (0..RECEIVE).step_by(1024) {
+        send(&mut stack, from, from + 1024);
+    }
+    let mut read = vec![0; data.len()];
+    // room for the next 1000 bytes, and not for the segment that must not be there
+    assert_eq!(stack.tcp_recv(connection, &mut read[..1500]), Some(1500));
+    stack.poll(0);
+    send(&mut stack, RECEIVE, RECEIVE + 1000);
+    let mut length = 1500;
+    while let Some(more @ 1..) = stack.tcp_recv(connection, &mut read[length..]) {
+        length += more;
+    }
+    assert_eq!(length, RECEIVE + 1000);
+    assert!(read[..length] == data[..length]);
+}
+
 #[test]
 fn a_reset_ends_only_its_own_connection_of_those_on_one_port() {
     let mut net = Net::new();
