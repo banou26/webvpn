@@ -743,6 +743,22 @@ describe('a TCP socket', () => {
     expect(await later).toMatchObject({ closeCode: CloseCode.RESTARTING })
   })
 
+  it('fails the write in flight once the relay stopped the upload, though the browser never settles it', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    stream.holdWrites()
+    const writing = outcome(socket.writable.getWriter().write(Uint8Array.of(1)))
+    await settle()
+    const reset = socket.reset()
+    expect((await answer(relay, (id) => ({ type: 'ok', id }))).type).toBe('tcpReset')
+    await reset
+    stream.finish()
+    expect(await isPending(writing)).toBe(true)
+    const stopped = new Error('stopped')
+    stream.stopWrites(stopped)
+    expect(await writing).toBe(stopped)
+  })
+
   it('fails the write in flight at once when its writable is aborted, though the browser holds it', async () => {
     const { relay, session } = await opened()
     const { socket, stream } = await connected(relay, session)

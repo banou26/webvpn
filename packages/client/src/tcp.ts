@@ -223,6 +223,12 @@ export const tcpSocket = async (
     })
     return pending
   }
+  // Firefox 157 never settles a write that waits for the peer when the relay stops the upload. It fails `ready`, of
+  // which each write has its own.
+  const send = (chunk: Uint8Array) => {
+    const sent = writer.write(chunk)
+    return Promise.race([sent, writer.ready.then(() => sent)])
+  }
   // The writable starts its next queued operation as soon as the previous one settles.
   const flushed = async () => {
     while (pending && !ending) await pending
@@ -238,11 +244,11 @@ export const tcpSocket = async (
     },
     write: (chunk) => {
       // a close that came first lets no stop go any more
-      if (!beforeWrite || closing) return passed(writer.write(chunk))
+      if (!beforeWrite || closing) return passed(send(chunk))
       answered = beforeWrite()
       return passed(answered.then(() => {
         if (ending || context.ended()) throw new WebVpnError(ErrorCode.OTHER, 'the socket is closed')
-        return writer.write(chunk)
+        return send(chunk)
       }))
     },
     close: () => passed(writer.close()),

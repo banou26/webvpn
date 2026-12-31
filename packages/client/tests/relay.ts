@@ -67,6 +67,7 @@ export type RelayStream = ReturnType<typeof relayStream>
 
 const relayStream = () => {
   let down!: ReadableStreamDefaultController<Uint8Array>
+  let up!: WritableStreamDefaultController
   const seen = { cancelled: false, aborted: false, finished: false, received: [] as Uint8Array[] }
   let broken: unknown
   let held: Promise<void> | undefined
@@ -75,6 +76,7 @@ const relayStream = () => {
     cancel: () => { seen.cancelled = true },
   })
   const writable = new WritableStream<Uint8Array>({
+    start: (controller) => { up = controller },
     write: async (chunk) => {
       if (broken) throw broken
       await held
@@ -93,6 +95,8 @@ const relayStream = () => {
     fail: (error: unknown) => down.error(error),
     /** Fails the client's writes from now on. */
     breakWrites: (error: unknown) => { broken = error },
+    /** Stops the upload. A write that `holdWrites` keeps does not settle by it, as in Firefox. */
+    stopWrites: (error: unknown) => up.error(error),
     /** Takes none of the client's writes until the call it returns, as a stream with no room left. */
     holdWrites: () => {
       let release!: () => void
