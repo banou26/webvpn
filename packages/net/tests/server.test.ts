@@ -280,6 +280,26 @@ describe('close', () => {
     expect(log).toEqual(expected)
   })
 
+  // the relay takes requests side by side, and the port is in use until it closed the listener
+  it.each([
+    ['right behind it', (server: Server) => { server.close(); server.listen(51413, '0.0.0.0') }],
+    ['from the callback of the first of two', (server: Server) => { server.close(() => server.listen(51413, '0.0.0.0')); server.close() }],
+  ])('listens again only once the relay closed the listener: a listen %s', async (_, run) => {
+    const { relay, server, listener } = await listening()
+    const close = listener.listener.close
+    let answer = () => {}
+    listener.listener.close = async () => {
+      await new Promise<void>((resolve) => { answer = resolve })
+      await close()
+    }
+    run(server)
+    await wait(10)
+    expect(relay.calls.listens).toHaveLength(1)
+    answer()
+    await new Promise((resolve) => server.once('listening', resolve))
+    expect(relay.calls.listens).toHaveLength(2)
+  })
+
   it('gives the callback the error of a close the relay refused, and emits close all the same', async () => {
     const { server, listener } = await listening()
     const refused = relayError(ErrorCode.CAPACITY)

@@ -89,6 +89,19 @@ describe('net over a real relay', () => {
     await limited(new Promise((resolve) => server.close(resolve)))
   })
 
+  it('listens again on its port right behind a close', async () => {
+    const server = net.createServer().listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const { port } = server.address() as { port: number }
+    // a listen that did not wait for the close was refused now and then
+    for (let round = 0; round < 40; round++) {
+      server.close()
+      server.listen(port, '127.0.0.1')
+      await once(server, 'listening')
+    }
+    await limited(new Promise((resolve) => server.close(resolve)))
+  })
+
   it('connects to a name the relay looks up', async () => {
     const socket = net.connect(echo.tcp, 'echo.test')
     await once(socket, 'connect')
