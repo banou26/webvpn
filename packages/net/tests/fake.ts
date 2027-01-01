@@ -5,7 +5,7 @@ import { ErrorCode, parseIp, WebVpnError } from '@webvpn/client'
 
 export const address = (text: string, port: number): Address => ({ ip: parseIp(text)!, port })
 
-export const relayError = (code: number, message = 'the relay refused') => new WebVpnError(code, message)
+export const relayError = (code: number, message = 'the relay refused', closeCode?: number) => new WebVpnError(code, message, closeCode)
 
 export const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 

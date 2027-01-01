@@ -102,9 +102,10 @@ class Socket extends EventEmitter {
     const ip = parseIp(host)
     if (ip) return ip
     const query = dnsQuery(host, this._type === 'udp6' ? 'AAAA' : 'A')
-    const answer = await provider.lookup(query).catch((error: { code?: unknown }) => {
-      const failed = error?.code === ErrorCode.LOOKUP_FAILED || error?.code === ErrorCode.CAPACITY
-      throw failed ? lookupError(host, 'EAI_AGAIN') : error
+    const answer = await provider.lookup(query).catch((error: { code?: unknown, closeCode?: unknown }) => {
+      // the error of a session that ended can have this code too, with the session's own beside it
+      const full = error?.code === ErrorCode.CAPACITY && error.closeCode === undefined
+      throw full || error?.code === ErrorCode.LOOKUP_FAILED ? lookupError(host, 'EAI_AGAIN') : error
     })
     const [first] = dnsAddresses(answer)
     // response code 0 says the name has no such record, 3 that there is no such name; with any other the resolver failed

@@ -1,6 +1,6 @@
 import type { Provider } from '../src'
 
-import { ErrorCode, WebVpnError } from '@webvpn/client'
+import { CloseCode, ErrorCode, WebVpnError } from '@webvpn/client'
 import { describe, expect, it } from 'vite-plus/test'
 
 import { WebVpnError as SourceWebVpnError } from '../../client/src'
@@ -221,9 +221,12 @@ describe('a failed connect', () => {
     }
     const relay = fakeProvider()
     relay.next = relayError(ErrorCode.NAME_NOT_FOUND)
-    relay.lookupError = relayError(0x1234, 'something new')
-    const socket = createNet(relay.provider).connect(443, 'example.com')
-    expect(await new Promise((resolve) => socket.once('error', resolve))).toBe(relay.lookupError)
+    // a session the relay ended can have the code of a lookup it has no room for, and is no reason to try again on it
+    for (const failure of [relayError(0x1234, 'something new'), relayError(ErrorCode.CAPACITY, 'the session closed', CloseCode.HELD_UPLOAD)]) {
+      relay.lookupError = failure
+      const socket = createNet(relay.provider).connect(443, 'example.com')
+      expect(await new Promise((resolve) => socket.once('error', resolve))).toBe(failure)
+    }
   })
 })
 

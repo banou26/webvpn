@@ -1,6 +1,6 @@
 import type { RemoteInfo, Socket } from 'node:dgram'
 
-import { ErrorCode } from '@webvpn/client'
+import { CloseCode, ErrorCode } from '@webvpn/client'
 import { describe, expect, it } from 'vite-plus/test'
 
 import { createDgram } from '../src'
@@ -287,9 +287,15 @@ describe('send', () => {
     const failed = new Promise((resolve) => unbound.once('error', resolve))
     unbound.bind(6881, 'some.test')
     expect(await failed).toMatchObject(expected)
+  })
 
-    relay.lookupError = relayError(ErrorCode.UNSUPPORTED, 'the relay looks no names up')
-    expect(await outcome((done) => dgram.createSocket('udp4').send('a', 6969, 'some.test', done))).toBe(relay.lookupError)
+  it('keeps an error of a lookup Node has no counterpart for as the relay gave it', async () => {
+    const { relay, dgram } = await bound()
+    // a session the relay ended can have the code of a lookup it has no room for, and is no reason to try again on it
+    for (const failure of [relayError(ErrorCode.UNSUPPORTED, 'the relay looks no names up'), relayError(ErrorCode.CAPACITY, 'the session closed', CloseCode.HELD_UPLOAD)]) {
+      relay.lookupError = failure
+      expect(await outcome((done) => dgram.createSocket('udp4').send('a', 6969, 'some.test', done))).toBe(failure)
+    }
   })
 
   // Node 26.12.1 on Linux (measured 2026-11-27): 65507 bytes go out to IPv4 and 65508 fail, 65527 and 65528 to IPv6;
