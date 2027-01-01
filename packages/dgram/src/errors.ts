@@ -23,8 +23,8 @@ export const systemError = (syscall: 'bind' | 'connect' | 'send', code: keyof ty
   )
 
 /**
- * What a bind, a connect or a send to a name with no address fails with, or with `EAI_AGAIN` when the resolver did not
- * answer, as Node 26 gives both on Linux.
+ * What a bind, a connect or a send to a name with no address fails with, or with `EAI_AGAIN` when the lookup itself
+ * failed, as Node 26 gives both on Linux.
  */
 export const lookupError = (hostname: string, code: 'ENOTFOUND' | 'EAI_AGAIN' = 'ENOTFOUND') => Object.assign(
   new Error(`getaddrinfo ${code} ${hostname}`),

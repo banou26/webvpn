@@ -36,8 +36,8 @@ const AT_ONCE = new Set<Code>(['ENETUNREACH', 'EACCES', 'EADDRINUSE', 'EADDRNOTA
 const resetError = () => Object.assign(new Error('read ECONNRESET'), { errno: -104, code: 'ECONNRESET', syscall: 'read' })
 
 /**
- * What a socket or a server fails with when its name has no address, or with `EAI_AGAIN` when the resolver did not
- * answer, as Node 26 gives both on Linux.
+ * What a socket or a server fails with when its name has no address, or with `EAI_AGAIN` when the lookup itself failed,
+ * as Node 26 gives both on Linux.
  */
 export const lookupError = (hostname: string, code: 'ENOTFOUND' | 'EAI_AGAIN' = 'ENOTFOUND') => Object.assign(
   new Error(`getaddrinfo ${code} ${hostname}`),

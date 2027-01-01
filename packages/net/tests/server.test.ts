@@ -83,7 +83,7 @@ describe('listen', () => {
   it('keeps the error of a session that did not open, and of a lookup the relay refused', async () => {
     const { relay, net } = setup()
     const late = relayError(ErrorCode.TIMED_OUT, 'the relay did not answer')
-    relay.lookupError = relayError(ErrorCode.CAPACITY, 'too many lookups')
+    relay.lookupError = relayError(ErrorCode.UNSUPPORTED, 'the relay looks no names up')
     for (const [server, failure] of [
       [createNet(() => Promise.reject(late)).createServer(), late],
       [net.createServer(), relay.lookupError],

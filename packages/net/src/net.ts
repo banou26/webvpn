@@ -49,7 +49,8 @@ const resolve = async (provider: Provider, host: string, type: 'A' | 'AAAA' = 'A
   const ip = parseIp(host)
   if (ip) return ip
   const answer = await provider.lookup(dnsQuery(host, type)).catch((error: { code?: unknown }) => {
-    throw error?.code === ErrorCode.LOOKUP_FAILED ? lookupError(host, 'EAI_AGAIN') : error
+    const failed = error?.code === ErrorCode.LOOKUP_FAILED || error?.code === ErrorCode.CAPACITY
+    throw failed ? lookupError(host, 'EAI_AGAIN') : error
   })
   const [first] = dnsAddresses(answer)
   // response code 0 says the name has no such record, 3 that there is no such name; with any other the resolver failed

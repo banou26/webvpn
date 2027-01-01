@@ -187,15 +187,17 @@ describe('a failed connect', () => {
   })
 
   // Node 26.14.0 on Linux (measured 2027-01-01) with a resolver that does not answer, or answers SERVFAIL (2) or
-  // REFUSED (5). Libraries try this one again. To a relay, a name it got such an answer for has no address
+  // REFUSED (5). Libraries try this one again. To a relay, a name it got such an answer for has no address, and it
+  // looks up no more than 256 names at once for a session
   it.each([
-    ['that gave no answer', ErrorCode.LOOKUP_FAILED, 0],
-    ['that failed', ErrorCode.NAME_NOT_FOUND, 2],
-    ['that refused', ErrorCode.NAME_NOT_FOUND, 5],
-  ])('to a name by a resolver %s is Node\'s EAI_AGAIN, whatever the family', async (_, code, rcode) => {
+    ['its resolver does not answer', ErrorCode.LOOKUP_FAILED, ErrorCode.LOOKUP_FAILED, 0],
+    ['its resolver fails', ErrorCode.NAME_NOT_FOUND, undefined, 2],
+    ['its resolver refuses', ErrorCode.NAME_NOT_FOUND, undefined, 5],
+    ['the relay has no room for its lookup', ErrorCode.NAME_NOT_FOUND, ErrorCode.CAPACITY, 0],
+  ])('to a name is Node\'s EAI_AGAIN where %s, whatever the family', async (_, connect, lookup, rcode) => {
     const relay = fakeProvider()
-    relay.next = relayError(code)
-    if (!rcode) relay.lookupError = relay.next
+    relay.next = relayError(connect)
+    if (lookup) relay.lookupError = relayError(lookup)
     relay.rcode = rcode
     for (const family of [undefined, 4, 6]) {
       const socket = createNet(relay.provider).connect({ host: 'some.test', port: 80, family })
@@ -217,6 +219,11 @@ describe('a failed connect', () => {
       const socket = createNet(relay.provider).connect(443, 'example.com')
       expect(await new Promise((resolve) => socket.once('error', resolve))).toBe(failure)
     }
+    const relay = fakeProvider()
+    relay.next = relayError(ErrorCode.NAME_NOT_FOUND)
+    relay.lookupError = relayError(0x1234, 'something new')
+    const socket = createNet(relay.provider).connect(443, 'example.com')
+    expect(await new Promise((resolve) => socket.once('error', resolve))).toBe(relay.lookupError)
   })
 })
 

@@ -164,6 +164,17 @@ describe('connect', () => {
     expect(relay.calls.lookups).toEqual(['AAAA six.example', 'A six.example', 'A six.example'])
   })
 
+  it('with family 4, connects to the address a second lookup finds, where the one in the connect failed', async () => {
+    const { relay, net } = setup()
+    relay.names.set('some.test', ['192.0.2.7'])
+    const errors = [relayError(ErrorCode.NAME_NOT_FOUND)]
+    relay.next = () => errors.shift() ?? fakeSocket().socket
+    const socket = net.connect({ host: 'some.test', port: 80, family: 4 })
+    await new Promise((resolve) => socket.once('connect', resolve))
+    expect(relay.calls.connects).toEqual([{ name: 'some.test', port: 80 }, address('192.0.2.7', 80)])
+    socket.destroy()
+  })
+
   it('knows no endpoint before it connected, as Node', () => {
     const { net } = setup()
     const socket = new net.Socket()

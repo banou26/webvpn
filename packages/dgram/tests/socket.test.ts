@@ -270,11 +270,16 @@ describe('send', () => {
   })
 
   // Node 26.14.0 on Linux (measured 2027-01-01) with a resolver that does not answer, or answers SERVFAIL (2) or
-  // REFUSED (5). Libraries try this one again
-  it.each([0, 2, 5])('fails a bind, a send and a connect to a name whose lookup failed with Node\'s EAI_AGAIN: rcode %i', async (rcode) => {
+  // REFUSED (5). Libraries try this one again. The relay looks up no more than 256 names at once for a session
+  it.each([
+    ['its resolver does not answer', ErrorCode.LOOKUP_FAILED, 0],
+    ['its resolver fails', undefined, 2],
+    ['its resolver refuses', undefined, 5],
+    ['the relay has no room for its lookup', ErrorCode.CAPACITY, 0],
+  ])('fails a bind, a send and a connect to a name with Node\'s EAI_AGAIN where %s', async (_, lookup, rcode) => {
     const { socket, relay, dgram } = await bound()
     relay.rcode = rcode
-    if (!rcode) relay.lookupError = relayError(ErrorCode.LOOKUP_FAILED, 'the resolver did not answer')
+    if (lookup) relay.lookupError = relayError(lookup)
     const expected = { message: 'getaddrinfo EAI_AGAIN some.test', errno: -3001, code: 'EAI_AGAIN', syscall: 'getaddrinfo', hostname: 'some.test' }
     expect(await outcome((done) => socket.send('a', 6969, 'some.test', done))).toMatchObject(expected)
     expect(await new Promise((resolve) => socket.connect(6969, 'some.test', resolve as () => void))).toMatchObject(expected)
@@ -283,7 +288,7 @@ describe('send', () => {
     unbound.bind(6881, 'some.test')
     expect(await failed).toMatchObject(expected)
 
-    relay.lookupError = relayError(ErrorCode.CAPACITY, 'too many lookups')
+    relay.lookupError = relayError(ErrorCode.UNSUPPORTED, 'the relay looks no names up')
     expect(await outcome((done) => dgram.createSocket('udp4').send('a', 6969, 'some.test', done))).toBe(relay.lookupError)
   })
 
