@@ -48,8 +48,9 @@ webpack and esbuild have the same setting, `resolve.alias` and `alias`. The pack
 - `createServer` options other than `allowHalfOpen`, and `listen` options other than `host` and `port`: `signal`,
   `pauseOnConnect`, `noDelay`, `keepAlive`, `ipv6Only` and the others are ignored. `Socket` and `Server` need `new`.
 - A connect to a host name goes to its first IPv4 address. With `family: 6`, or when the name has no IPv4 address and
-  `family` is not 4, it goes to its first IPv6 one. A `listen` takes the IPv4 one alone. The relay looks names up and
-  needs its `DNS` feature for them; a server needs its `LISTEN` feature.
+  `family` is not 4, it goes to its first IPv6 one, as it always does on a stack over a tunnel without IPv4. A `listen`
+  takes the IPv4 one alone. The relay looks names up and needs its `DNS` feature for them; a server needs its `LISTEN`
+  feature.
 - A failed connect to the IPv4 address of a host name names the host in its message, where Node names the address it
   tried, and has no `address`: the relay does not say which address of the name it tried. Only one address is tried, so
   there is no `AggregateError`, which Node gives for a name with several.
