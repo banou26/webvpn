@@ -129,7 +129,9 @@ export const commands = {
   }), 'a dial from Node'),
 }
 
-// answers `echo.test`'s A records with 127.0.0.1, and any other question with no record
+// the answer to a question for a name's A (1) or AAAA (28) records; any other question has none
+const RECORDS: Record<string, number[]> = { 'echo.test 1': [127, 0, 0, 1], 'six.test 28': [...new Array<number>(15).fill(0), 1] }
+
 const dnsAnswer = (query: Buffer) => {
   let end = 12
   const labels: string[] = []
@@ -138,10 +140,11 @@ const dnsAnswer = (query: Buffer) => {
     end += 1 + query[end]!
   }
   const question = query.subarray(12, end + 5)
-  const known = labels.join('.') === 'echo.test' && query.readUInt16BE(end + 1) === 1
-  const header = Buffer.from([query[0]!, query[1]!, 0x81, 0x80, 0, 1, 0, known ? 1 : 0, 0, 0, 0, 0])
-  const record = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1])
-  return Buffer.concat(known ? [header, question, record] : [header, question])
+  const type = query.readUInt16BE(end + 1)
+  const ip = RECORDS[`${labels.join('.')} ${type}`]
+  const header = Buffer.from([query[0]!, query[1]!, 0x81, 0x80, 0, 1, 0, ip ? 1 : 0, 0, 0, 0, 0])
+  const record = ip ? Buffer.from([0xc0, 12, 0, type, 0, 1, 0, 0, 0, 60, 0, ip.length, ...ip]) : Buffer.alloc(0)
+  return Buffer.concat([header, question, record])
 }
 
 const listening = (server: { once: (event: 'listening', listener: () => void) => unknown }) =>

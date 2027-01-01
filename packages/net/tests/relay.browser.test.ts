@@ -99,4 +99,19 @@ describe('net over a real relay', () => {
     socket.destroy()
     await once(socket, 'close')
   })
+
+  it('connects to a name that has an IPv6 address alone, asked for or not', async () => {
+    const server = net.createServer((socket) => socket.end('six')).listen(0, '::1')
+    await once(server, 'listening')
+    const { port } = server.address() as { port: number }
+    for (const family of [6, undefined]) {
+      const socket = net.connect({ host: 'six.test', port, family })
+      await once(socket, 'connect')
+      expect([socket.remoteAddress, socket.remoteFamily]).toEqual(['::1', 'IPv6'])
+      expect(await readAll(socket)).toBe('six')
+    }
+    const failed = await once<Error>(net.connect({ host: 'echo.test', port, family: 6 }), 'error')
+    expect(failed).toMatchObject({ code: 'ENOTFOUND', hostname: 'echo.test' })
+    await limited(new Promise((resolve) => server.close(resolve)))
+  })
 })
