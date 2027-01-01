@@ -9,6 +9,23 @@ export const relayError = (code: number, message = 'the relay refused') => new W
 
 export const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+/** The messages of the errors that nothing caught while `run` ran, which would otherwise end the test's process. */
+export const uncaughtIn = async (run: () => Promise<void>) => {
+  const events = ['uncaughtException', 'unhandledRejection'] as const
+  const handlers = events.map((event) => [event, process.listeners(event as 'uncaughtException')] as const)
+  const uncaught: string[] = []
+  for (const event of events) process.removeAllListeners(event).on(event, (error: Error) => uncaught.push(error.message))
+  try {
+    await run()
+  } finally {
+    for (const [event, listeners] of handlers) {
+      process.removeAllListeners(event)
+      for (const listener of listeners) process.on(event, listener)
+    }
+  }
+  return uncaught
+}
+
 /** A socket as the relay hands it over, played by the test: the peer's bytes, end and reset, and the page's writes. */
 export const fakeSocket = (local = address('10.0.0.1', 40000), remote = address('198.51.100.9', 443)) => {
   let down!: ReadableStreamDefaultController<Uint8Array>

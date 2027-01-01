@@ -4,7 +4,7 @@ import { ErrorCode } from '@webvpn/client'
 import { describe, expect, it } from 'vite-plus/test'
 
 import { createNet } from '../src'
-import { address, fakeProvider, fakeSocket, relayError, wait } from './fake'
+import { address, fakeProvider, fakeSocket, relayError, uncaughtIn, wait } from './fake'
 
 const setup = () => {
   const relay = fakeProvider()
@@ -263,11 +263,11 @@ describe('close', () => {
   // Node 26.14.0 on Linux (measured 2027-01-01)
   it.each<[string, (server: Server, close: (name: string) => void) => unknown, string[]]>([
     ['twice', (_, close) => { close('first'); close('second') }, ['close', 'first ok', 'second ERR_SERVER_NOT_RUNNING', 'close']],
-    ['and opened and closed, in one turn', (server, close) => { close('first'); server.listen(51413, '0.0.0.0'); close('second') },
+    ['and opened and closed, in one turn', (server, close) => { close('first'); server.listen(51413); close('second') },
       ['close', 'first ok', 'second ok', 'close']],
     ['and opened in one turn, and closed later', async (server, close) => {
       close('first')
-      server.listen(51413, '0.0.0.0')
+      server.listen(51413)
       await new Promise((resolve) => server.once('listening', resolve))
       close('second')
     }, ['close', 'first ok', 'close', 'second ok']],
@@ -298,6 +298,34 @@ describe('close', () => {
     answer()
     await new Promise((resolve) => server.once('listening', resolve))
     expect(relay.calls.listens).toHaveLength(2)
+  })
+
+  // its close already called back by then, and another server may be on the port
+  it('sends the relay no listen that was closed again while it waited', async () => {
+    const { relay, server } = await listening()
+    server.close()
+    server.listen(51413, '0.0.0.0')
+    await new Promise((resolve) => server.close(resolve))
+    await wait(10)
+    expect(relay.calls.listens).toHaveLength(1)
+  })
+
+  it('listens again after a close the relay refused, and after a close listener that threw', async () => {
+    const { server, listener } = await listening()
+    listener.listener.close = () => Promise.reject(relayError(ErrorCode.CAPACITY))
+    server.once('close', () => { throw new Error('a bug in the listener') })
+    const uncaught = await uncaughtIn(async () => {
+      server.close()
+      server.listen(51413, '0.0.0.0')
+      await new Promise((resolve) => server.once('listening', resolve))
+      await wait(0)
+    })
+    expect(uncaught).toEqual(['a bug in the listener'])
+  })
+
+  it('calls back with the server as `this`, as Node', async () => {
+    const { server } = await listening()
+    expect(await new Promise((resolve) => server.close(function (this: unknown) { resolve(this) }))).toBe(server)
   })
 
   it('gives the callback the error of a close the relay refused, and emits close all the same', async () => {

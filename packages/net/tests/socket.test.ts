@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream'
 import { describe, expect, it, vi } from 'vite-plus/test'
 
 import { createNet } from '../src'
-import { address, fakeProvider, fakeSocket, relayError, wait } from './fake'
+import { address, fakeProvider, fakeSocket, relayError, uncaughtIn, wait } from './fake'
 
 /**
  * The expected logs are Node 26.12.1's net.Socket against a real local TCP server (measured 2026-11-10): each event
@@ -35,23 +35,6 @@ const watch = (socket: Socket) => {
     return log
   }
   return { log, write, end, settled }
-}
-
-/** The messages of the errors that nothing caught while `run` ran, which would otherwise end the test's process. */
-const uncaughtIn = async (run: () => Promise<void>) => {
-  const events = ['uncaughtException', 'unhandledRejection'] as const
-  const handlers = events.map((event) => [event, process.listeners(event as 'uncaughtException')] as const)
-  const uncaught: string[] = []
-  for (const event of events) process.removeAllListeners(event).on(event, (error: Error) => uncaught.push(error.message))
-  try {
-    await run()
-  } finally {
-    for (const [event, listeners] of handlers) {
-      process.removeAllListeners(event)
-      for (const listener of listeners) process.on(event, listener)
-    }
-  }
-  return uncaught
 }
 
 /** Runs `run` with `process.nextTick` as a page has it, a timer, here one of 100 ms. */

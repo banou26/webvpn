@@ -514,10 +514,10 @@ class Server extends EventEmitter {
     const { port, host, callback } = netArgs(args)
     const provider = this._provider()
     if (callback) this.once('listening', callback)
-    const closing = this._closing
-    const listening: Promise<TcpListener | undefined> = provider.then(async (ready) => {
-      // the relay takes requests side by side, and a port is in use until it closed the listener there
-      await closing
+    // the relay takes requests side by side, and a port is in use until it closed the listener there
+    const listening: Promise<TcpListener | undefined> = Promise.all([provider, this._closing]).then(async ([ready]) => {
+      // closed again meanwhile
+      if (this._listening !== listening) return undefined
       const listen = (ip: Uint8Array) => ready.tcpListen({ ip, port }).catch((error: unknown) => {
         throw nodeError(error, 'listen', formatIp(ip), port)
       })
@@ -561,14 +561,10 @@ class Server extends EventEmitter {
     this._listening = this._local = undefined
     // as Node, a server that is not listening still emits 'close', and the callback is one of its listeners
     let failure: Error | undefined = listening ? undefined : coded('Server is not running.', 'ERR_SERVER_NOT_RUNNING')
-    if (callback) this.once('close', () => callback(failure))
-    this._closing = Promise.all([listening, this._closing]).then(async ([listener]) => {
-      try {
-        await listener?.close()
-      } catch (error) {
-        failure = error as Error
-      }
-    })
+    if (callback) this.once('close', () => callback.call(this, failure))
+    this._closing = Promise.all([listening, this._closing])
+      .then(([listener]) => listener?.close())
+      .catch((error: Error) => { failure = error })
     this._closing.then(() => this.emit('close'))
     return this
   }
