@@ -236,6 +236,20 @@ describe('close', () => {
     expect(await listener.listener.closed).toEqual({ by: 'client' })
   })
 
+  // Node 26.14.0 on Linux (measured 2027-01-01)
+  it('emits close each time, also for a server that listens again before the first one came', async () => {
+    const { server } = await listening()
+    const log: string[] = []
+    server.on('close', () => log.push('close'))
+    server.close(() => log.push('callback 1'))
+    server.listen(51413, '0.0.0.0', () => log.push('listening'))
+    await wait(10)
+    server.close(() => log.push('callback 2'))
+    await wait(10)
+    expect(log.filter((entry) => entry !== 'listening')).toEqual(['close', 'callback 1', 'close', 'callback 2'])
+    expect(log).toContain('listening')
+  })
+
   // the listener closes the sockets still waiting in it, and this one already left it
   it('hands out no socket after close, and closes one the listener gave it in the same turn', async () => {
     const { server, listener } = await listening()

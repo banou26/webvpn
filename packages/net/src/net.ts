@@ -448,7 +448,6 @@ class Server extends EventEmitter {
   _local?: Endpoint
   _listening?: Promise<TcpListener | undefined>
   _allowHalfOpen: boolean
-  _closeEmitted = false
 
   constructor(options?: { allowHalfOpen?: boolean } | ((socket: Socket) => void), listener?: (socket: Socket) => void) {
     super()
@@ -480,7 +479,6 @@ class Server extends EventEmitter {
     const { port, host, callback } = netArgs(args)
     const provider = this._provider()
     if (callback) this.once('listening', callback)
-    this._closeEmitted = false
     const listening: Promise<TcpListener | undefined> = provider.then(async (ready) => {
       const listen = (ip: Uint8Array) => ready.tcpListen({ ip, port }).catch((error: unknown) => {
         throw nodeError(error, 'listen', formatIp(ip), port)
@@ -513,17 +511,11 @@ class Server extends EventEmitter {
         try {
           if (closed.by === 'relay' && this.listenerCount('error') > 0) this.emit('error', new WebVpnError(closed.code, 'the relay closed the listener'))
         } finally {
-          this._emitClose()
+          this.emit('close')
         }
       })
     })
     return this
-  }
-
-  _emitClose() {
-    if (this._closeEmitted) return
-    this._closeEmitted = true
-    this.emit('close')
   }
 
   close(callback?: (error?: Error) => void): this {
@@ -542,7 +534,7 @@ class Server extends EventEmitter {
       } catch (error) {
         failure = error as Error
       }
-      this._emitClose()
+      this.emit('close')
       callback?.(failure)
     })
     return this
