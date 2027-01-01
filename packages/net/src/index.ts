@@ -52,8 +52,8 @@ export type Net = {
    */
   Server: typeof NodeNet.Server,
   /**
-   * Node's `net.connect`: a new `Socket`, connecting. A host name goes to its first IPv4 address, or to its first IPv6
-   * one with `family: 6` and where it has no IPv4 one.
+   * Node's `net.connect`: a new `Socket`, connecting. A connect to a host name goes to its first IPv4 address. With
+   * `family: 6`, or when the name has no IPv4 address and `family` is not 4, it goes to its first IPv6 one.
    */
   connect: typeof NodeNet.connect,
   /** The same as `connect`. */

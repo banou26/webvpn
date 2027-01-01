@@ -256,7 +256,7 @@ A session that ends in its setup makes `connect` reject instead, with the code i
 
 <Code code={nodeNetExample} lang="ts" />
 
-A refusal from the relay comes as Node's own error, such as `ECONNREFUSED`, or `EACCES` for a target the relay's policy refuses. One that Node has no error for stays a `WebVpnError`, with its number in `code`. The relay looks host names up: A records for `net` and for a `udp4` socket, AAAA records for a `udp6` socket. A connect of `net` takes an AAAA record with `family: 6`, and for a name with no A record. Neither module has IPC paths or file descriptors.
+A refusal from the relay comes as Node's own error, such as `ECONNREFUSED`, or `EACCES` for a target the relay's policy refuses. One that Node has no error for stays a `WebVpnError`, with its number in `code`. The relay looks host names up: A records for `net` and for a `udp4` socket, AAAA records for a `udp6` socket. A connect of `net` takes an AAAA record with `family: 6` and, unless `family` is 4, for a name with no A record. Neither module has IPC paths or file descriptors.
 
 ### One session for the module
 
