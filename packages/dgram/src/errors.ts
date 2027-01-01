@@ -23,11 +23,13 @@ export const systemError = (syscall: 'bind' | 'connect' | 'send', code: keyof ty
   )
 
 /**
- * What a bind, a connect or a send to a name with no address fails with, as Node 26.12.1 gives it on Linux (measured
- * 2026-11-15).
+ * What a bind, a connect or a send to a name with no address fails with, or with `EAI_AGAIN` when the resolver did not
+ * answer, as Node 26 gives both on Linux.
  */
-export const lookupError = (hostname: string) =>
-  Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), { errno: -3008, code: 'ENOTFOUND', syscall: 'getaddrinfo', hostname })
+export const lookupError = (hostname: string, code: 'ENOTFOUND' | 'EAI_AGAIN' = 'ENOTFOUND') => Object.assign(
+  new Error(`getaddrinfo ${code} ${hostname}`),
+  { errno: code === 'ENOTFOUND' ? -3008 : -3001, code, syscall: 'getaddrinfo', hostname },
+)
 
 /**
  * Node's error for a bind or a connect the relay refused. A `WebVpnError` whose code Node has no counterpart for, and

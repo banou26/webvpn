@@ -2,7 +2,7 @@ import type { Address, TcpListener, TcpOption, TcpSocket } from '@webvpn/client'
 import type { DuplexOptions } from 'node:stream'
 import type { Provider } from './index.js'
 
-import { dnsAddresses, dnsQuery, formatIp, parseIp, WebVpnError } from '@webvpn/client'
+import { dnsAddresses, dnsQuery, ErrorCode, formatIp, parseIp, WebVpnError } from '@webvpn/client'
 import { EventEmitter } from 'events'
 import { Duplex } from 'readable-stream'
 
@@ -41,7 +41,9 @@ const netArgs = (args: unknown[]) => {
 const resolve = async (provider: Provider, host: string) => {
   const ip = parseIp(host)
   if (ip) return ip
-  const [first] = dnsAddresses(await provider.lookup(dnsQuery(host, 'A')))
+  const [first] = dnsAddresses(await provider.lookup(dnsQuery(host, 'A')).catch((error: { code?: unknown }) => {
+    throw error?.code === ErrorCode.LOOKUP_FAILED ? lookupError(host, 'EAI_AGAIN') : error
+  }))
   if (!first) throw lookupError(host)
   return first
 }

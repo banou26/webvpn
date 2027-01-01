@@ -94,7 +94,7 @@ const dnsAnswer = (ips: Uint8Array[]) => {
 
 /**
  * A provider the test drives: `bindError` refuses binds, `holdBind` and `holdLookup` keep them in flight until
- * opened, `names` is what a lookup answers, and every request is recorded.
+ * opened, `names` is what a lookup answers, `lookupError` refuses lookups, and every request is recorded.
  */
 export const fakeProvider = () => {
   const relay = {
@@ -104,6 +104,7 @@ export const fakeProvider = () => {
     bindError: undefined as Error | undefined,
     holdBind: undefined as Promise<void> | undefined,
     holdLookup: undefined as Promise<void> | undefined,
+    lookupError: undefined as Error | undefined,
     names: new Map<string, string[]>(),
     provider: undefined as unknown as Provider,
   }
@@ -120,6 +121,7 @@ export const fakeProvider = () => {
       const { name, type } = decodeName(query)
       relay.lookups.push(`${type} ${name}`)
       await relay.holdLookup
+      if (relay.lookupError) throw relay.lookupError
       const ips = (relay.names.get(name) ?? []).map((text) => parseIp(text)!)
       return dnsAnswer(ips.filter((ip) => ip.byteLength === (type === 'A' ? 4 : 16)))
     },

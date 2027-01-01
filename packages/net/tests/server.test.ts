@@ -55,7 +55,7 @@ describe('listen', () => {
     relay.names.set('home.example', ['192.0.2.4'])
     const server = net.createServer().listen(6881, 'home.example')
     await new Promise((resolve) => server.once('listening', resolve))
-    expect(relay.calls.lookups).toEqual(['home.example'])
+    expect(relay.calls.lookups).toEqual(['A home.example'])
     expect(server.address()).toEqual({ address: '192.0.2.4', family: 'IPv4', port: 6881 })
   })
 
@@ -68,6 +68,30 @@ describe('listen', () => {
     const error = await failed
     expect(error).toMatchObject({ message: 'getaddrinfo ENOTFOUND missing.invalid', errno: -3008, code: 'ENOTFOUND', syscall: 'getaddrinfo', hostname: 'missing.invalid' })
     expect(server.address()).toBe(null)
+  })
+
+  // Node 26.14.0 on Linux (measured 2027-01-01)
+  it('fails with Node\'s EAI_AGAIN on a name the resolver gave no answer for', async () => {
+    const { relay, net } = setup()
+    relay.lookupError = relayError(ErrorCode.LOOKUP_FAILED, 'the resolver did not answer')
+    const server = net.createServer()
+    const failed = new Promise<Error>((resolve) => server.once('error', resolve))
+    server.listen(51413, 'some.test')
+    expect(await failed).toMatchObject({ message: 'getaddrinfo EAI_AGAIN some.test', errno: -3001, code: 'EAI_AGAIN', syscall: 'getaddrinfo', hostname: 'some.test' })
+  })
+
+  it('keeps the error of a session that did not open, and of a lookup the relay refused', async () => {
+    const { relay, net } = setup()
+    const late = relayError(ErrorCode.TIMED_OUT, 'the relay did not answer')
+    relay.lookupError = relayError(ErrorCode.CAPACITY, 'too many lookups')
+    for (const [server, failure] of [
+      [createNet(() => Promise.reject(late)).createServer(), late],
+      [net.createServer(), relay.lookupError],
+    ] as const) {
+      const failed = new Promise((resolve) => server.once('error', resolve))
+      server.listen(51413, 'some.test')
+      expect(await failed).toBe(failure)
+    }
   })
 
   // Node 26.12.1 on Linux (measured 2026-11-27), with `code` before `errno` as Node sets them for a listen

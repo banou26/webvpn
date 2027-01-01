@@ -35,9 +35,14 @@ const AT_ONCE = new Set<Code>(['ENETUNREACH', 'EACCES', 'EADDRINUSE', 'EADDRNOTA
  */
 const resetError = () => Object.assign(new Error('read ECONNRESET'), { errno: -104, code: 'ECONNRESET', syscall: 'read' })
 
-/** What a socket or a server fails with when its name has no address, as Node 26.12.1 gives it on Linux. */
-export const lookupError = (hostname: string) =>
-  Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), { errno: -3008, code: 'ENOTFOUND', syscall: 'getaddrinfo', hostname })
+/**
+ * What a socket or a server fails with when its name has no address, or with `EAI_AGAIN` when the resolver did not
+ * answer, as Node 26 gives both on Linux.
+ */
+export const lookupError = (hostname: string, code: 'ENOTFOUND' | 'EAI_AGAIN' = 'ENOTFOUND') => Object.assign(
+  new Error(`getaddrinfo ${code} ${hostname}`),
+  { errno: code === 'ENOTFOUND' ? -3008 : -3001, code, syscall: 'getaddrinfo', hostname },
+)
 
 /**
  * What a socket fails with when its connect to `host` does, as Node 26.12.1 gives it on Linux (measured
@@ -73,6 +78,7 @@ export const nodeError = (error: unknown, syscall: 'connect' | 'listen' | 'read'
   if (name !== 'WebVpnError' || typeof code !== 'number') return error as Error
   if (code === ErrorCode.CONNECTION_RESET) return resetError()
   if (code === ErrorCode.NAME_NOT_FOUND) return lookupError(address)
+  if (code === ErrorCode.LOOKUP_FAILED) return lookupError(address, 'EAI_AGAIN')
   const known = CODES[code]
   if (!known || syscall === 'read') return error as Error
   return syscall === 'listen' ? listenError(known, address, port) : connectError(known, address, port)

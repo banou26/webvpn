@@ -101,7 +101,10 @@ class Socket extends EventEmitter {
   async _resolve(provider: Provider, host: string) {
     const ip = parseIp(host)
     if (ip) return ip
-    const [first] = dnsAddresses(await provider.lookup(dnsQuery(host, this._type === 'udp6' ? 'AAAA' : 'A')))
+    const query = dnsQuery(host, this._type === 'udp6' ? 'AAAA' : 'A')
+    const [first] = dnsAddresses(await provider.lookup(query).catch((error: { code?: unknown }) => {
+      throw error?.code === ErrorCode.LOOKUP_FAILED ? lookupError(host, 'EAI_AGAIN') : error
+    }))
     if (!first) throw lookupError(host)
     return first
   }

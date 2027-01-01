@@ -119,8 +119,9 @@ export const fakeListener = (local: Address) => {
 
 const decodeName = (query: Uint8Array) => {
   const labels: string[] = []
-  for (let at = 12; query[at]; at += 1 + query[at]!) labels.push(new TextDecoder().decode(query.subarray(at + 1, at + 1 + query[at]!)))
-  return labels.join('.')
+  let at = 12
+  for (; query[at]; at += 1 + query[at]!) labels.push(new TextDecoder().decode(query.subarray(at + 1, at + 1 + query[at]!)))
+  return { name: labels.join('.'), type: query[at + 2] === 28 ? 'AAAA' : 'A' }
 }
 
 // a DNS answer with no question and one record per address, under the root name
@@ -138,9 +139,8 @@ const dnsAnswer = (ips: Uint8Array[]) => {
 }
 
 /**
- * A provider the test drives: `next` is what a connect gives (a socket, a function making one, or an error to reject
- * with), `names`
- * what a lookup answers, and every request is recorded.
+ * A provider the test drives: `next` is what a connect gives (a socket, an error to reject with, or a function making
+ * either), `names` is what a lookup answers, `lookupError` refuses lookups, and every request is recorded.
  */
 export const fakeProvider = () => {
   const calls: { connects: Parameters<Provider['tcpConnect']>[0][], listens: Address[], lookups: string[] } = {
@@ -150,7 +150,8 @@ export const fakeProvider = () => {
   }
   const relay = {
     calls,
-    next: undefined as TcpSocket | Error | Promise<TcpSocket> | (() => TcpSocket) | undefined,
+    next: undefined as TcpSocket | Error | Promise<TcpSocket> | (() => TcpSocket | Error) | undefined,
+    lookupError: undefined as Error | undefined,
     listenError: undefined as Error | ((local: Address) => Error | undefined) | undefined,
     listeners: [] as ReturnType<typeof fakeListener>[],
     names: new Map<string, string[]>(),
@@ -173,9 +174,11 @@ export const fakeProvider = () => {
       return made.listener
     },
     lookup: async (query) => {
-      const name = decodeName(query)
-      calls.lookups.push(name)
-      return dnsAnswer((relay.names.get(name) ?? []).map((text) => parseIp(text)!))
+      const { name, type } = decodeName(query)
+      calls.lookups.push(`${type} ${name}`)
+      if (relay.lookupError) throw relay.lookupError
+      const ips = (relay.names.get(name) ?? []).map((text) => parseIp(text)!)
+      return dnsAnswer(ips.filter((ip) => ip.byteLength === (type === 'A' ? 4 : 16)))
     },
   }
   return relay

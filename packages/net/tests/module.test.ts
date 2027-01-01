@@ -169,6 +169,17 @@ describe('a failed connect', () => {
     expect(Object.keys(error)).toEqual(Object.keys(expected))
   })
 
+  // Node 26.14.0 on Linux (measured 2027-01-01) with a resolver that does not answer. Libraries try this one again
+  it.each([undefined, 6])('to a name the resolver gave no answer for is Node\'s EAI_AGAIN: family %s', async (family) => {
+    const relay = fakeProvider()
+    relay.next = relay.lookupError = relayError(ErrorCode.LOOKUP_FAILED, 'the resolver did not answer')
+    const socket = createNet(relay.provider).connect({ host: 'some.test', port: 80, family })
+    const error = await new Promise<Error>((resolve) => socket.once('error', resolve))
+    const expected = { errno: -3001, code: 'EAI_AGAIN', syscall: 'getaddrinfo', hostname: 'some.test' }
+    expect(error).toMatchObject({ message: 'getaddrinfo EAI_AGAIN some.test', ...expected })
+    expect(Object.keys(error)).toEqual(Object.keys(expected))
+  })
+
   it('keeps an error Node has no counterpart for as the relay gave it', async () => {
     for (const failure of [relayError(ErrorCode.CAPACITY, 'too many sockets'), relayError(0x1234, 'something new'), new TypeError('a browser error')]) {
       const relay = fakeProvider()

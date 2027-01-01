@@ -267,6 +267,22 @@ describe('send', () => {
     expect(await emitted).toMatchObject(NOT_FOUND)
   })
 
+  // Node 26.14.0 on Linux (a send, measured 2027-01-01) with a resolver that does not answer. Libraries try this one again
+  it('fails a bind, a send and a connect to a name the resolver gave no answer for with Node\'s EAI_AGAIN', async () => {
+    const { socket, relay, dgram } = await bound()
+    relay.lookupError = relayError(ErrorCode.LOOKUP_FAILED, 'the resolver did not answer')
+    const expected = { message: 'getaddrinfo EAI_AGAIN some.test', errno: -3001, code: 'EAI_AGAIN', syscall: 'getaddrinfo', hostname: 'some.test' }
+    expect(await outcome((done) => socket.send('a', 6969, 'some.test', done))).toMatchObject(expected)
+    expect(await new Promise((resolve) => socket.connect(6969, 'some.test', resolve as () => void))).toMatchObject(expected)
+    const unbound = dgram.createSocket('udp4')
+    const failed = new Promise((resolve) => unbound.once('error', resolve))
+    unbound.bind(6881, 'some.test')
+    expect(await failed).toMatchObject(expected)
+
+    relay.lookupError = relayError(ErrorCode.CAPACITY, 'too many lookups')
+    expect(await outcome((done) => dgram.createSocket('udp4').send('a', 6969, 'some.test', done))).toBe(relay.lookupError)
+  })
+
   // Node 26.12.1 on Linux (measured 2026-11-27): 65507 bytes go out to IPv4 and 65508 fail, 65527 and 65528 to IPv6;
   // a send with no callback fails silently, and one on a connected socket names no address
   it('fails a datagram over what Linux sends with EMSGSIZE', async () => {
