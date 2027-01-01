@@ -43,6 +43,7 @@ webpack and esbuild have the same setting, `resolve.alias` and `alias`. The pack
 - The `reuseAddr`, `ipv6Only`, buffer size, `lookup` and `signal` options of `createSocket`.
 - `setMulticastInterface` and the source specific memberships, which do nothing: the relay has no option for them.
 - Host names are looked up through the relay (A records for `udp4`, AAAA for `udp6`), which needs its `DNS` feature.
+- A datagram the relay has no route for is dropped, and its `send` calls back without an error.
 - `close` is emitted once the relay closed the socket. The relay closing a socket on its own, or the session ending,
   emits `error` when there is a listener for it, then `close`.
 - A socket option set before `bind`, or one the relay refuses, emits `error`. The send queue getters answer 0, and the

@@ -51,7 +51,8 @@ webpack and esbuild have the same setting, `resolve.alias` and `alias`. The pack
   IPv4 one. A `listen` takes the IPv4 one alone. The relay looks names up and needs its `DNS` feature for them; a server
   needs its `LISTEN` feature.
 - A failed connect to the IPv4 address of a host name names the host in its message, where Node names the address it
-  tried, and has no `address`: the relay does not say which address of the name it tried.
+  tried, and has no `address`: the relay does not say which address of the name it tried. Only one address is tried, so
+  there is no `AggregateError`, which Node gives for a name with several.
 - `server.close()` emits `close` once the relay closed the listener, without waiting for the accepted sockets to end.
 - `bytesWritten` counts what the relay took, not what waits in the buffer.
 - One write that takes longer than the time given to `setTimeout` emits `timeout` though its bytes move: a page does not
