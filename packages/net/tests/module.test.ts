@@ -158,15 +158,29 @@ describe('a failed connect', () => {
     expect(Object.keys(error)).toEqual(Object.keys(expected))
   })
 
-  // Node 26.12.1 on Linux (measured 2026-11-15): a connect to a name with no address
-  it('to a name with no address is Node\'s ENOTFOUND', async () => {
+  // Node 26.14.0 on Linux (measured 2027-01-01)
+  it('to the IPv6 address of a host name names that address', async () => {
     const relay = fakeProvider()
+    relay.names.set('echo.test', ['2001:db8::7'])
+    relay.next = relayError(ErrorCode.NETWORK_UNREACHABLE)
+    const socket = createNet(relay.provider).connect({ host: 'echo.test', port: 80, family: 6 })
+    const error = await new Promise<Error>((resolve) => socket.once('error', resolve))
+    const expected = { errno: -101, code: 'ENETUNREACH', syscall: 'connect', address: '2001:db8::7', port: 80 }
+    expect(error).toMatchObject({ message: 'connect ENETUNREACH 2001:db8::7:80 - Local (:::0)', ...expected })
+    expect(Object.keys(error)).toEqual(Object.keys(expected))
+  })
+
+  // Node 26.12.1 on Linux (measured 2026-11-15): a connect to a name with no address
+  it.each([undefined, 6])('to a name with no address is Node\'s ENOTFOUND: family %s', async (family) => {
+    const relay = fakeProvider()
+    relay.names.set('missing.invalid', family ? ['192.0.2.7'] : [])
     relay.next = relayError(ErrorCode.NAME_NOT_FOUND, 'the name has no address')
-    const socket = createNet(relay.provider).connect(443, 'missing.invalid')
+    const socket = createNet(relay.provider).connect({ host: 'missing.invalid', port: 443, family })
     const error = await new Promise<Error>((resolve) => socket.once('error', resolve))
     const expected = { errno: -3008, code: 'ENOTFOUND', syscall: 'getaddrinfo', hostname: 'missing.invalid' }
     expect(error).toMatchObject({ message: 'getaddrinfo ENOTFOUND missing.invalid', ...expected })
     expect(Object.keys(error)).toEqual(Object.keys(expected))
+    expect(relay.calls.connects).toHaveLength(family ? 0 : 1)
   })
 
   // Node 26.14.0 on Linux (measured 2027-01-01) with a resolver that does not answer. Libraries try this one again
@@ -181,7 +195,11 @@ describe('a failed connect', () => {
   })
 
   it('keeps an error Node has no counterpart for as the relay gave it', async () => {
-    for (const failure of [relayError(ErrorCode.CAPACITY, 'too many sockets'), relayError(0x1234, 'something new'), new TypeError('a browser error')]) {
+    // the `code` of a TimeoutError is 23, the number the relay gives a name with no address
+    for (const failure of [
+      relayError(ErrorCode.CAPACITY, 'too many sockets'), relayError(0x1234, 'something new'),
+      new TypeError('a browser error'), new DOMException('timed out', 'TimeoutError'),
+    ]) {
       const relay = fakeProvider()
       relay.next = failure
       const socket = createNet(relay.provider).connect(443, 'example.com')

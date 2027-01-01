@@ -122,6 +122,48 @@ describe('connect', () => {
     ])
   })
 
+  // Node 26.14.0 on Linux (measured 2027-01-01) takes 4, 6 and the names it gives them in `remoteFamily`, and heeds
+  // neither for a host that is an address
+  describe('with a family', () => {
+    const dialed = async (host: string, family: unknown) => {
+      const { relay, net } = setup()
+      relay.names.set('both.example', ['192.0.2.7', '2001:db8::7', '2001:db8::8'])
+      relay.next = () => fakeSocket().socket
+      const socket = net.connect({ host, port: 443, family: family as number })
+      await new Promise((resolve) => socket.once('connect', resolve))
+      socket.destroy()
+      return relay.calls
+    }
+
+    it.each([6, 'IPv6'])('of %s, connects to the first IPv6 address the relay finds for the name', async (family) => {
+      expect(await dialed('both.example', family)).toMatchObject({ connects: [address('2001:db8::7', 443)], lookups: ['AAAA both.example'] })
+    })
+
+    it.each([4, 'IPv4', 0, undefined])('of %s, leaves the lookup to the relay, in the connect itself', async (family) => {
+      expect(await dialed('both.example', family)).toMatchObject({ connects: [{ name: 'both.example', port: 443 }], lookups: [] })
+    })
+
+    it.each([['192.0.2.9', 6], ['2001:db8::9', 4]])('connects to the address %s as it is, whatever the family', async (host, family) => {
+      expect(await dialed(host, family)).toMatchObject({ connects: [address(host, 443)], lookups: [] })
+    })
+  })
+
+  it('connects to a name that has an IPv6 address alone, as Node, unless the family is 4', async () => {
+    const { relay, net } = setup()
+    relay.names.set('six.example', ['2001:db8::7'])
+    relay.next = () => 'name' in relay.calls.connects.at(-1)! ? relayError(ErrorCode.NAME_NOT_FOUND) : fakeSocket().socket
+    const socket = net.connect({ host: 'six.example', port: 443 })
+    await new Promise((resolve) => socket.once('connect', resolve))
+    expect(relay.calls.connects).toEqual([{ name: 'six.example', port: 443 }, address('2001:db8::7', 443)])
+    socket.destroy()
+
+    for (const family of [4, 'IPv4']) {
+      const only4 = net.connect({ host: 'six.example', port: 443, family: family as number })
+      expect(await new Promise((resolve) => only4.once('error', resolve))).toMatchObject({ code: 'ENOTFOUND', hostname: 'six.example' })
+    }
+    expect(relay.calls.lookups).toEqual(['AAAA six.example'])
+  })
+
   it('knows no endpoint before it connected, as Node', () => {
     const { net } = setup()
     const socket = new net.Socket()

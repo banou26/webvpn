@@ -9,7 +9,8 @@ import { build } from './net.js'
 
 /**
  * What the module needs of a relay. A `@webvpn/client` `Session` is one as it is. A host name given to `connect` goes
- * to the relay with the connect (the relay's `DNS` feature); a name given to `listen` is looked up with `lookup` first.
+ * to the relay with the connect (the relay's `DNS` feature); one given to `listen`, or whose IPv6 address a `connect`
+ * needs, is looked up with `lookup` first.
  */
 export type Provider = Pick<Session, 'tcpConnect' | 'tcpListen' | 'lookup'> & {
   closed?: Promise<unknown>,
@@ -36,9 +37,9 @@ export type Net = {
    * `setKeepAlive`, `setTimeout`, `address()`, the local and remote endpoint getters, `bytesRead` and `bytesWritten`,
    * and, beyond Node, `setSendBufferSize` and `setRecvBufferSize`. Unlike Node: `bytesWritten` counts what the relay
    * took, not what waits in the buffer; an option the relay refuses emits an `error`; the type of service is kept but
-   * not sent; there is no `lookup` event, and `connect` reads only `host`, `port` and `allowHalfOpen`; a failed connect
-   * to a host name names the host in its message where Node names the address it tried, and has no `address`, since the
-   * relay does not say which.
+   * not sent; there is no `lookup` event, and `connect` reads only `host`, `port`, `family` and `allowHalfOpen`; a
+   * failed connect to the IPv4 address of a host name names the host in its message where Node names the address it
+   * tried, and has no `address`, since the relay does not say which.
    */
   Socket: typeof NodeNet.Socket,
   /**
@@ -49,7 +50,10 @@ export type Net = {
    * closed the listener, without waiting for the accepted sockets to end.
    */
   Server: typeof NodeNet.Server,
-  /** Node's `net.connect`: a new `Socket`, connecting. A host name goes to the relay, which looks it up. */
+  /**
+   * Node's `net.connect`: a new `Socket`, connecting. A host name goes to its first IPv4 address, or to its first IPv6
+   * one with `family: 6` and where it has no IPv4 one.
+   */
   connect: typeof NodeNet.connect,
   /** The same as `connect`. */
   createConnection: typeof NodeNet.createConnection,

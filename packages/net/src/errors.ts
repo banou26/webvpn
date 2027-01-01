@@ -47,9 +47,9 @@ export const lookupError = (hostname: string, code: 'ENOTFOUND' | 'EAI_AGAIN' = 
 /**
  * What a socket fails with when its connect to `host` does, as Node 26.12.1 gives it on Linux (measured
  * 2026-11-15): refused, timed out, no route to the host or its network. For a host name with one address, Node names
- * that address in the message and in `address`, and the name nowhere (measured 2026-11-27). The relay connects to the
- * name's first A record and its refusal does not say which address that was, so the message names the host instead,
- * and `address`, which Node only ever gives an address, is left out.
+ * that address in the message and in `address`, and the name nowhere (measured 2026-11-27). A relay that looked the
+ * name up itself does not say in its refusal which address it tried, so the message names the host instead, and
+ * `address`, which Node only ever gives an address, is left out.
  */
 export const connectError = (code: Code, host: string, port: number) => {
   const local = AT_ONCE.has(code) ? ` - Local (${host.includes(':') ? '::' : '0.0.0.0'}:0)` : ''

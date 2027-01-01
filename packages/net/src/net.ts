@@ -26,26 +26,53 @@ const coded = (message: string, code: string) => Object.assign(new Error(message
 const endpoint = ({ ip, port }: Address): Endpoint =>
   ({ address: formatIp(ip), family: ip.byteLength === 4 ? 'IPv4' : 'IPv6', port })
 
-/** The port, the host and the callback of Node's `connect` and `listen` argument forms. */
+/** The port, the host, the family and the callback of Node's `connect` and `listen` argument forms. */
 const netArgs = (args: unknown[]) => {
   const callback = typeof args.at(-1) === 'function' ? args.at(-1) as () => void : undefined
   const first = args[0]
-  const options = first !== null && typeof first === 'object' ? first as { port?: unknown, host?: string, path?: string } : undefined
+  const options = first !== null && typeof first === 'object'
+    ? first as { port?: unknown, host?: string, path?: string, family?: unknown }
+    : undefined
   if (options?.path !== undefined || (typeof first === 'string' && !/^\d+$/.test(first))) {
     throw new Error('IPC paths are not supported')
   }
   if (options) return { ...options, port: Number(options.port ?? 0), callback }
-  return { port: typeof first === 'function' ? 0 : Number(first ?? 0), host: typeof args[1] === 'string' ? args[1] : undefined, callback }
+  return {
+    port: typeof first === 'function' ? 0 : Number(first ?? 0),
+    host: typeof args[1] === 'string' ? args[1] : undefined,
+    family: undefined,
+    callback,
+  }
 }
 
-const resolve = async (provider: Provider, host: string) => {
+const resolve = async (provider: Provider, host: string, type: 'A' | 'AAAA' = 'A') => {
   const ip = parseIp(host)
   if (ip) return ip
-  const [first] = dnsAddresses(await provider.lookup(dnsQuery(host, 'A')).catch((error: { code?: unknown }) => {
+  const [first] = dnsAddresses(await provider.lookup(dnsQuery(host, type)).catch((error: { code?: unknown }) => {
     throw error?.code === ErrorCode.LOOKUP_FAILED ? lookupError(host, 'EAI_AGAIN') : error
   }))
   if (!first) throw lookupError(host)
   return first
+}
+
+/**
+ * Connects to the first address of a host name, of the family asked for as Node takes it: 4, 6, 'IPv4' or 'IPv6'. The
+ * relay looks a name up for its IPv4 address alone, so the IPv6 one is looked up here, also for a name with no other
+ * when no family was asked for.
+ */
+const connectName = async (provider: Provider, name: string, port: number, family: unknown) => {
+  if (family !== 6 && family !== 'IPv6') {
+    try {
+      return await provider.tcpConnect({ name, port })
+    } catch (error) {
+      const { code } = nodeError(error, 'connect', name, port) as { code?: unknown }
+      if (code !== 'ENOTFOUND' || family === 4 || family === 'IPv4') throw error
+    }
+  }
+  const ip = await resolve(provider, name, 'AAAA')
+  return provider.tcpConnect({ ip, port }).catch((error: unknown) => {
+    throw nodeError(error, 'connect', formatIp(ip), port)
+  })
 }
 
 class Socket extends Duplex {
@@ -388,7 +415,7 @@ class Socket extends Duplex {
   }
 
   connect(...args: unknown[]): this {
-    const { host = 'localhost', port, callback } = netArgs(args)
+    const { host = 'localhost', port, family, callback } = netArgs(args)
     // as Node, a destroyed socket may connect again, here once its 'close' was emitted
     if (this.destroyed && !this._readableState.closeEmitted) {
       this._again = args
@@ -400,7 +427,7 @@ class Socket extends Duplex {
     if (this.destroyed) this._renew()
     if (callback) this.once('connect', callback)
     const ip = parseIp(host)
-    this._open(provider.then((ready) => ready.tcpConnect(ip ? { ip, port } : { name: host, port })), host, port)
+    this._open(provider.then((ready) => ip ? ready.tcpConnect({ ip, port }) : connectName(ready, host, port, family)), host, port)
     return this
   }
 
