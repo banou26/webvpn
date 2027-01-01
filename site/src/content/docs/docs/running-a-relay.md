@@ -286,7 +286,7 @@ The own address must be a public one. The host checks the address a tunnel wrote
 
 ### Upgrading from an earlier version
 
-From 0.4.0, 0.4.1, 0.4.2, 0.5.0, 0.5.1, 0.5.2, 0.5.3, 0.6.0, 0.6.1, 0.6.2, 0.6.3, 0.6.4 or 0.6.5, this version's `up` keeps the table, whose rules did not change.
+From 0.4.0 or later, this version's `up` keeps the table, whose rules did not change.
 
 From an earlier version, this version's `up` loads the table again, since its rules changed, and with the reach rules puts the device in the interface group 1597, so run it with the earlier relay stopped, or for a new device. Before it:
 
