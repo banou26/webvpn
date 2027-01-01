@@ -554,20 +554,15 @@ class Server extends EventEmitter {
     const listening = this._listening
     this._listening = this._local = undefined
     // as Node, a server that is not listening still emits 'close', and the callback is one of its listeners
-    if (!listening) {
-      if (callback) this.once('close', () => callback(coded('Server is not running.', 'ERR_SERVER_NOT_RUNNING')))
-      queueMicrotask(() => this.emit('close'))
-      return this
-    }
-    listening.then(async (listener) => {
-      let failure: Error | undefined
+    let failure: Error | undefined = listening ? undefined : coded('Server is not running.', 'ERR_SERVER_NOT_RUNNING')
+    if (callback) this.once('close', () => callback(failure))
+    Promise.resolve(listening).then(async (listener) => {
       try {
         await listener?.close()
       } catch (error) {
         failure = error as Error
       }
       this.emit('close')
-      callback?.(failure)
     })
     return this
   }
@@ -593,7 +588,7 @@ class Server extends EventEmitter {
   }
 
   async [Symbol.asyncDispose]() {
-    await new Promise((settle) => this.close(settle))
+    if (this._listening) await new Promise((settle) => this.close(settle))
   }
 }
 

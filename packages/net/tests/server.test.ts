@@ -1,4 +1,4 @@
-import type { Socket } from 'node:net'
+import type { Server, Socket } from 'node:net'
 
 import { ErrorCode } from '@webvpn/client'
 import { describe, expect, it } from 'vite-plus/test'
@@ -261,17 +261,32 @@ describe('close', () => {
   })
 
   // Node 26.14.0 on Linux (measured 2027-01-01)
-  it('emits close each time, also for a server that listens again before the first one came', async () => {
+  it.each<[string, (server: Server, close: (name: string) => void) => unknown, string[]]>([
+    ['twice', (_, close) => { close('first'); close('second') }, ['close', 'first ok', 'second ERR_SERVER_NOT_RUNNING', 'close']],
+    ['and opened and closed, in one turn', (server, close) => { close('first'); server.listen(51413, '0.0.0.0'); close('second') },
+      ['close', 'first ok', 'second ok', 'close']],
+    ['and opened in one turn, and closed later', async (server, close) => {
+      close('first')
+      server.listen(51413, '0.0.0.0')
+      await new Promise((resolve) => server.once('listening', resolve))
+      close('second')
+    }, ['close', 'first ok', 'close', 'second ok']],
+  ])('emits close each time, and runs every callback with the next one: closed %s', async (_, run, expected) => {
     const { server } = await listening()
     const log: string[] = []
     server.on('close', () => log.push('close'))
-    server.close(() => log.push('callback 1'))
-    server.listen(51413, '0.0.0.0', () => log.push('listening'))
+    await run(server, (name) => server.close((error) => log.push(`${name} ${describeError(error)}`)))
     await wait(10)
-    server.close(() => log.push('callback 2'))
-    await wait(10)
-    expect(log.filter((entry) => entry !== 'listening')).toEqual(['close', 'callback 1', 'close', 'callback 2'])
-    expect(log).toContain('listening')
+    expect(log).toEqual(expected)
+  })
+
+  it('gives the callback the error of a close the relay refused, and emits close all the same', async () => {
+    const { server, listener } = await listening()
+    const refused = relayError(ErrorCode.CAPACITY)
+    listener.listener.close = () => Promise.reject(refused)
+    const closed = new Promise((resolve) => server.once('close', resolve))
+    expect(await new Promise((resolve) => server.close(resolve))).toBe(refused)
+    await closed
   })
 
   // the listener closes the sockets still waiting in it, and this one already left it
@@ -324,5 +339,8 @@ describe('close', () => {
     const { server, listener } = await listening()
     await (server as unknown as AsyncDisposable)[Symbol.asyncDispose]()
     expect(await listener.listener.closed).toEqual({ by: 'client' })
+    // as Node, a server that is closed already emits no more
+    server.on('close', () => { throw new Error('closed again') })
+    await (server as unknown as AsyncDisposable)[Symbol.asyncDispose]()
   })
 })
