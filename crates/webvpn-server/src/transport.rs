@@ -170,9 +170,7 @@ pub trait Transport: Send + Sync + 'static {
     /// both, and a client then reads the end of its streams as its peers closing. The relay says `Bye` with the same
     /// code and reason on the control stream first, whenever it has one, and waits for [`SendHalf::deliver`].
     ///
-    /// Each carrier documents how far its close reaches. The WebTransport carrier's default close is a QUIC
-    /// connection close, whose code and reason a native client reads and a browser does not; its `close-capsule`
-    /// feature sends the close a browser reads, a CLOSE_WEBTRANSPORT_SESSION capsule.
+    /// Each carrier documents how its close reaches a client.
     fn close(&self, code: u32, reason: &str) -> impl Future<Output = ()> + Send;
 
     /// Sends one UDP packet outside any stream. Used for a UDP socket whose stream could not be opened.

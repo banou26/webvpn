@@ -462,7 +462,8 @@ when the connection's close comes right behind it.
 A client that read a `Bye` takes the code and the reason from it: it keeps a code it does not know, and never fails
 on the reason's encoding. It takes the carrier's own only when no `Bye` came:
 WebTransport carries a code and a reason in its session close, and a WebSocket closes with close code 4000 plus the
-code. A browser shows a page no code of a QUIC connection close, which is why the `Bye` exists.
+code. A browser shows a page no code of a QUIC connection close, and not always that of a session close which one
+follows at once. That is why the `Bye` exists.
 
 ## WebSocket mux
 

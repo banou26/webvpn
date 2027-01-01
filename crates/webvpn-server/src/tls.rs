@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use ml_kem::{Encapsulate, EncapsulationKey768};
-use rustls::crypto::ring::{default_provider, kx_group};
+use rustls::crypto::ring::{self, kx_group};
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{Error, NamedGroup, PeerMisbehaved, ProtocolVersion, ServerConfig, SupportedProtocolVersion};
@@ -30,7 +30,13 @@ pub(crate) fn server_config(
 /// has P-256 (RFC 8446, 9.1).
 fn provider() -> CryptoProvider {
     let kx_groups = vec![&X25519MlKem768 as _, kx_group::X25519, kx_group::SECP256R1];
-    CryptoProvider { kx_groups, ..default_provider() }
+    with_groups(kx_groups)
+}
+
+/// *ring* with these groups in place of its own, for whose lack of a post-quantum one rustls deprecates it.
+#[allow(deprecated)]
+fn with_groups(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> CryptoProvider {
+    CryptoProvider { kx_groups, ..ring::default_provider() }
 }
 
 /// The server's half of X25519MLKEM768 (draft-ietf-tls-ecdhe-mlkem): what is sent stays secret unless both X25519 and
@@ -77,9 +83,9 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// *ring* with these groups of a client in place of its own.
+    /// What a client with these groups encrypts with.
     pub(crate) fn offering(kx_groups: &[&'static dyn SupportedKxGroup]) -> Arc<CryptoProvider> {
-        Arc::new(CryptoProvider { kx_groups: kx_groups.to_vec(), ..default_provider() })
+        Arc::new(with_groups(kx_groups.to_vec()))
     }
 
     /// The group that `client`'s handshake with the relay's settings used, and whether it took a HelloRetryRequest.

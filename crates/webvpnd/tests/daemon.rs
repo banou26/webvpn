@@ -80,6 +80,7 @@ impl Pair {
     }
 
     /// Such a client that offers these groups for the key exchange and no other.
+    #[allow(deprecated)] // rustls deprecates *ring*'s provider for its own groups
     fn trusted_offering(&self, kx_groups: &[&'static dyn SupportedKxGroup]) -> TlsConnector {
         let mut roots = RootCertStore::empty();
         roots.add(self.der.clone().into()).unwrap();

@@ -359,6 +359,7 @@ mod tests {
     use std::time::Duration;
 
     use futures::{SinkExt, StreamExt};
+    use rustls::crypto::ring::kx_group;
     use tokio::io::DuplexStream;
     use tokio::net::TcpSocket;
     use tokio::task::JoinHandle;
@@ -378,6 +379,7 @@ mod tests {
     use crate::tcp::tests::{answer, answers_then_resets};
     use crate::tcp::{PEER_RESET_DISCARD_BYTES, PEER_RESET_MUX_WAIT};
     use crate::testing::{settled, TestForwarder, WAIT};
+    use crate::tls::tests::offering;
     use crate::{Basic, BasicSession, Config, Counter, Direction, Proto, Refusal, Session, Slot, SocketKind};
 
     async fn within<F: Future>(future: F) -> F::Output {
@@ -405,7 +407,9 @@ mod tests {
         let server = server_config(vec![cert.der().clone()], key.into()).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
-        let client = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let client = ClientConfig::builder_with_provider(offering(&[kx_group::X25519]));
+        let client = client.with_safe_default_protocol_versions().unwrap();
+        let client = client.with_root_certificates(roots).with_no_client_auth();
         (Arc::new(server), TlsConnector::from(Arc::new(client)))
     }
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::version::TLS13;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 use tokio_util::task::TaskTracker;
 use tracing::debug;
 use webvpn_proto::reset;
@@ -57,6 +57,9 @@ use crate::transport::{Ended, NoRoom, SendHalf, Transport, UploadReceived, Uploa
 /// MiB, and up to 64 MiB as its uploads need and the relay's budget allows
 /// ([`Config::max_held_upload_bytes`](crate::Config::max_held_upload_bytes)). So a connection served by anything else
 /// keeps the 1 MiB.
+///
+/// wtransport's own limits on sessions in setup, 10 seconds for each and 1,024 at once, are lifted, since [`serve`]
+/// keeps those of [`Config`](crate::Config). A program that accepts clients by itself sets limits of its own.
 pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identity) -> ServerConfig {
     let mut transport = QuicTransportConfig::default();
     transport
@@ -79,7 +82,10 @@ pub fn server_config(bind: ServerConfigBuilder<WantsIdentity>, identity: Identit
     let chain = chain.map(|certificate| CertificateDer::from(certificate.der().to_vec())).collect();
     let key = PrivateKeyDer::try_from(identity.private_key().secret_der().to_vec()).expect("a private key");
     let tls = tls::server_config(chain, key, &[&TLS13], WEBTRANSPORT_ALPN).expect("a certificate and its key");
-    bind.with_custom_tls_and_transport(tls, transport).build()
+    let mut config = bind.with_custom_tls_and_transport(tls, transport).build();
+    config.set_session_establishment_timeout(Duration::from_secs(60 * 60));
+    config.set_max_pending_sessions(Semaphore::MAX_PERMITS);
+    config
 }
 
 /// How much of one stream a client may send before the relay read it. A page loses nothing to it: Chromium 156 has at
@@ -159,19 +165,19 @@ pub fn bind_socket(address: SocketAddr) -> std::io::Result<std::net::UdpSocket> 
     Ok(socket.into())
 }
 
+/// How long a client has to end its side of a session that the relay closed. wtransport gives it 2 seconds. With the
+/// wait for the `Bye` before it (`session::BYE_WAIT`), this stays under what a stop waits for its sessions
+/// (`relay::CLOSE_WAIT`).
+const CLOSE_ANSWER: Duration = Duration::from_millis(900);
+
 /// One client's WebTransport session, as a [`Transport`] for [`Relay::serve`].
 ///
-/// [`close`](Transport::close) ends the QUIC connection with the session's code and reason as its application close,
-/// and resolves once the connection is closed; the endpoint sends the close from there. A native client reads the code
-/// and the reason. A browser reads neither: its `WebTransport.closed` rejects, which Chromium 156 reports as
-/// "Connection lost.". So a browser takes the code and the reason from the `Bye` the relay says first on the control
-/// stream, and [`SendHalf::deliver`] waits for the client to end the session once it read it.
-///
-/// With the cargo feature `close-capsule`, the code and reason go in a CLOSE_WEBTRANSPORT_SESSION capsule instead,
-/// which `WebTransport.closed` resolves with, and the connection closes once the capsule is acknowledged. The feature
-/// needs a wtransport patched in over 0.7.2 whose `Connection::close_session` sends that capsule, also for a session
-/// closed right after `accept` (wtransport's pull request 337 adds the method). wtransport 0.7.2 from crates.io has no
-/// such method, so with it this crate does not build with the feature.
+/// [`close`](Transport::close) sends the session's code and reason in a CLOSE_WEBTRANSPORT_SESSION capsule, which a
+/// browser's `WebTransport.closed` resolves with, and resolves once the client ended its side of the session. One that
+/// did not within a second gets both in a close of the QUIC connection, which a native client reads and a browser shows
+/// no page. A client takes both from the `Bye` that the relay sends on the control stream first: on loopback, where the
+/// connection closes right behind the session, Chromium at times shows a page neither. [`SendHalf::deliver`] waits for
+/// the client to end the session once it read the `Bye`.
 pub struct WtTransport {
     connection: Connection,
     /// The tasks that write the WebTransport header of each stream the relay opens (see `opened`).
@@ -379,11 +385,10 @@ impl Transport for WtTransport {
 
     /// Resolves once no stream's header is left to write either, which ends with the connection.
     async fn close(&self, code: u32, reason: &str) {
-        #[cfg(not(feature = "close-capsule"))]
-        self.connection.close(VarInt::from_u32(code), reason.as_bytes());
-        #[cfg(feature = "close-capsule")]
-        self.connection.close_session(code, reason.as_bytes());
-        self.connection.closed().await;
+        self.connection.close(code, reason);
+        if tokio::time::timeout(CLOSE_ANSWER, self.connection.closed()).await.is_err() {
+            self.connection.abort(VarInt::from_u32(code), reason.as_bytes());
+        }
         self.headers.close();
         self.headers.wait().await;
     }
@@ -602,7 +607,7 @@ mod tests {
     use crate::metrics::{Counter, Metrics};
     use crate::policy::{Basic, BasicSession, Direction, Proto, Refusal, Session, Slot, SocketKind};
     use crate::relay::{Config, STOPPING};
-    use crate::session::HELD_OVER;
+    use crate::session::{BYE_WAIT, HELD_OVER};
     use crate::tcp::tests::{answer, answers_then_resets, code};
     use crate::tcp::{DRAIN_QUIET, PEER_RESET_CLOSE_LIMIT, PEER_RESET_DISCARD_BYTES};
     use crate::testing::settled;
@@ -632,8 +637,9 @@ mod tests {
         (identity, hash)
     }
 
+    /// A client that sends a key for a group the relay takes, as browsers do. *ring*'s own first group is P-384.
     fn client_config(hash: &Sha256Digest) -> ClientConfig {
-        ClientConfig::builder().with_bind_address(loopback()).with_server_certificate_hashes([hash.clone()]).build()
+        client_offering(hash, &[kx_group::X25519])
     }
 
     /// A client that offers these groups for the key exchange and no other.
@@ -691,9 +697,7 @@ mod tests {
 
         /// A QUIC connection that says nothing over HTTP/3.
         async fn quic(&self) -> Result<quinn::Connection, quinn::ConnectionError> {
-            let client = quinn::Endpoint::client(loopback()).unwrap();
-            let quic_config = client_config(&self.hash).quic_config().clone();
-            within(client.connect_with(quic_config, self.address, "localhost").unwrap()).await
+            quic(self.address, &self.hash, quinn::TransportConfig::default()).await
         }
 
         /// A session past its hello exchange.
@@ -704,6 +708,18 @@ mod tests {
         }
     }
 
+    /// A QUIC connection of a client with these settings, which says nothing over HTTP/3.
+    async fn quic(
+        address: SocketAddr,
+        hash: &Sha256Digest,
+        transport: quinn::TransportConfig,
+    ) -> Result<quinn::Connection, quinn::ConnectionError> {
+        let client = quinn::Endpoint::client(loopback()).unwrap();
+        let mut quic_config = client_config(hash).quic_config().clone();
+        quic_config.transport_config(Arc::new(transport));
+        within(client.connect_with(quic_config, address, "localhost").unwrap()).await
+    }
+
     fn refused<T>(connecting: Result<T, quinn::ConnectionError>) -> bool {
         matches!(
             connecting,
@@ -712,19 +728,25 @@ mod tests {
         )
     }
 
-    /// The code and reason the relay closed a client's session with.
-    async fn closed(connecting: Result<Connection, ConnectingError>) -> (u64, String) {
-        let error = match connecting {
-            Ok(connection) => within(connection.closed()).await,
-            Err(ConnectingError::ConnectionError(error)) => error,
-            Err(error) => panic!("the connect failed with {error}"),
-        };
-        match error {
-            ConnectionError::ApplicationClosed(close) => {
-                (close.code().into_inner(), String::from_utf8_lossy(close.reason()).into_owned())
+    /// How `connection`'s session ended, as a browser's `WebTransport.closed` has it.
+    async fn ended(connection: &Connection) -> ConnectionError {
+        loop {
+            if let Err(error) = connection.receive_datagram().await {
+                return error;
             }
-            error => panic!("the session ended with {error}"),
         }
+    }
+
+    /// The code and reason the relay closed a client's session with. They came with the session's own close, on which
+    /// the client closes the connection itself, and not with a close of the connection, which no browser shows a page.
+    async fn closed(connection: Connection) -> (u64, String) {
+        let ended = within(ended(&connection)).await;
+        let quic = connection.quic_connection().close_reason();
+        let (ConnectionError::ApplicationClosed(close), Some(quinn::ConnectionError::LocallyClosed)) = (&ended, &quic)
+        else {
+            panic!("the session ended with {ended}, and its connection with {quic:?}");
+        };
+        (close.code().into_inner(), String::from_utf8_lossy(close.reason()).into_owned())
     }
 
     /// The client's side of the control stream, as frames.
@@ -878,7 +900,7 @@ mod tests {
         let (send, recv) = within(connection.accept_bi()).await.unwrap();
         let mut control = Control { send, recv, buf: Vec::new() };
         assert_eq!(control.next().await, RelayPacket::Bye { code: close::SESSION_LIMIT, reason: message.clone() });
-        assert_eq!(closed(Ok(connection)).await, (u64::from(close::SESSION_LIMIT), message));
+        assert_eq!(closed(connection).await, (u64::from(close::SESSION_LIMIT), message));
         assert_eq!(served.relay.sessions(), 0);
     }
 
@@ -908,11 +930,25 @@ mod tests {
             if stops {
                 control.recv.stop(VarInt::from_u32(0));
             } else {
-                assert!(timeout(Duration::from_millis(800), connection.closed()).await.is_err(), "closed early");
+                assert!(timeout(Duration::from_millis(800), ended(&connection)).await.is_err(), "closed early");
             }
-            assert_eq!(closed(Ok(connection)).await.0, u64::from(code));
+            assert_eq!(closed(connection).await.0, u64::from(code));
             assert_eq!(read.elapsed() < Duration::from_millis(500), stops, "closed after {:?}", read.elapsed());
         }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_a_close_unanswered_is_gone_before_a_stop_gives_up_on_it() {
+        assert!(BYE_WAIT + CLOSE_ANSWER < CLOSE_WAIT);
+        let (transport, silent) = connected(quinn::TransportConfig::default()).await;
+        let start = Instant::now();
+        within(transport.close(close::RESTARTING, STOPPING)).await;
+        let took = start.elapsed();
+        assert!((CLOSE_ANSWER..2 * CLOSE_ANSWER).contains(&took), "the close took {took:?}");
+        let quinn::ConnectionError::ApplicationClosed(read) = within(silent.connection.closed()).await else {
+            panic!("the relay did not close the connection");
+        };
+        assert_eq!((read.error_code, &read.reason[..]), (close::RESTARTING.into(), STOPPING.as_bytes()));
     }
 
     #[tokio::test]
@@ -923,7 +959,7 @@ mod tests {
         let stopping = tokio::spawn(async move { relay.stop(Duration::from_millis(100)).await });
         assert_eq!(control.next().await, RelayPacket::Draining);
         assert_eq!(control.next().await, RelayPacket::Bye { code: close::RESTARTING, reason: STOPPING.into() });
-        assert_eq!(closed(Ok(connection)).await, (u64::from(close::RESTARTING), STOPPING.to_owned()));
+        assert_eq!(closed(connection).await, (u64::from(close::RESTARTING), STOPPING.to_owned()));
         within(stopping).await.unwrap();
         within(served.serving).await.unwrap();
     }
@@ -964,7 +1000,7 @@ mod tests {
         assert!(refused(served.quic().await), "an arrival after the stop is refused");
         assert!(!served.serving.is_finished());
 
-        connection.close(VarInt::from_u32(0), b"");
+        connection.abort(VarInt::from_u32(0), b"");
         within(stopping).await.unwrap();
         within(served.serving).await.unwrap();
     }
@@ -986,7 +1022,7 @@ mod tests {
         let stopping = tokio::spawn(async move { relay.stop(Duration::from_secs(60)).await });
         assert_eq!(control.next().await, RelayPacket::Draining);
         assert!(refused(two.quic().await), "an arrival after the stop is refused");
-        on_two.close(VarInt::from_u32(0), b"");
+        on_two.abort(VarInt::from_u32(0), b"");
         within(stopping).await.unwrap();
         within(two.serving).await.unwrap();
 
@@ -1024,6 +1060,29 @@ mod tests {
         assert!(start.elapsed() >= SETUP, "dropped after {:?}", start.elapsed());
         // the place is free again
         served.open().await;
+    }
+
+    // wtransport opens its own stream, and reads what each stream of the client is for, in tasks that hold the
+    // connection: up to 0.7.2, a client that allowed no stream, or left that unsaid, kept its connection past the
+    // deadline for as long as it answered keep-alives.
+    #[tokio::test]
+    async fn a_client_that_stalls_wtransport_s_own_streams_is_dropped_at_the_deadline_too() {
+        const SETUP: Duration = Duration::from_millis(500);
+        let served = served(Basic::default(), Config { setup_timeout: SETUP, ..Config::default() });
+        let (_open, mut control) = served.open().await;
+        let mut no_stream = quinn::TransportConfig::default();
+        no_stream.max_concurrent_uni_streams(0u32.into());
+        for transport in [quinn::TransportConfig::default(), no_stream] {
+            let start = Instant::now();
+            let stalling = quic(served.address, &served.hash, transport).await.unwrap();
+            let mut stream = within(stalling.open_uni()).await.unwrap();
+            // the first byte of a type of two
+            within(stream.write_all(&[0x40])).await.unwrap();
+            within(stalling.closed()).await;
+            assert!(start.elapsed() >= SETUP, "dropped after {:?}", start.elapsed());
+        }
+        // a session that opened in time lives on
+        assert_eq!(control.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
     }
 
     /// The first datagram of a new client's connection, which is all that a sender with a false address ever sends.
@@ -1460,6 +1519,11 @@ mod tests {
             assert!(transport.contains(expected), "{expected:?} is not in {transport}");
         }
 
+        // wtransport's own bounds on setups, which must never come before the relay's
+        let relay = Config::default();
+        assert!(config.session_establishment_timeout() > 100 * relay.setup_timeout);
+        assert!(config.max_pending_sessions() > 100 * relay.max_pending_sessions);
+
         // the congestion controller shows only on a connection
         let server = Endpoint::server(config).unwrap();
         let client = Endpoint::client(client_config(&hash)).unwrap();
@@ -1510,11 +1574,8 @@ mod tests {
         _streams: (quinn::RecvStream, quinn::SendStream),
     }
 
-    async fn raw(address: SocketAddr, hash: &Sha256Digest, transport: quinn::TransportConfig) -> Raw {
-        let client = quinn::Endpoint::client(loopback()).unwrap();
-        let mut quic_config = client_config(hash).quic_config().clone();
-        quic_config.transport_config(Arc::new(transport));
-        let connection = within(client.connect_with(quic_config, address, "localhost").unwrap()).await.unwrap();
+    /// What a client opens its session with: its HTTP/3 control stream up to the end of its SETTINGS, and its CONNECT.
+    fn opening(address: SocketAddr) -> (Vec<u8>, Vec<u8>) {
         let mut h3_control = Vec::new();
         StreamHeader::new_control().write(&mut h3_control).unwrap();
         let settings = Settings::builder()
@@ -1523,11 +1584,17 @@ mod tests {
             .webtransport_max_sessions(VarInt::from_u32(1))
             .build();
         settings.generate_frame().write(&mut h3_control).unwrap();
+        let request = SessionRequest::new(format!("https://localhost:{}/", address.port())).unwrap();
+        (h3_control, encoded(request.headers().generate_frame()))
+    }
+
+    async fn raw(address: SocketAddr, hash: &Sha256Digest, transport: quinn::TransportConfig) -> Raw {
+        let connection = quic(address, hash, transport).await.unwrap();
+        let (h3_control, request) = opening(address);
         let mut h3_control_stream = within(connection.open_uni()).await.unwrap();
         within(h3_control_stream.write_all(&h3_control)).await.unwrap();
         let (mut connect, response) = within(connection.open_bi()).await.unwrap();
-        let request = SessionRequest::new(format!("https://localhost:{}/", address.port())).unwrap();
-        within(connect.write_all(&encoded(request.headers().generate_frame()))).await.unwrap();
+        within(connect.write_all(&request)).await.unwrap();
         Raw { connection, connect, _streams: (response, h3_control_stream) }
     }
 
@@ -1553,6 +1620,30 @@ mod tests {
             assert_eq!(u32::from_be_bytes(id), socket);
             (send, recv)
         }
+    }
+
+    // Where packets come late or are lost, a client's CONNECT can come between two parts of its SETTINGS. Up to 0.7.2,
+    // wtransport then lost the part it had read: through a proxy that delayed (up to 150 ms), reordered and dropped (up
+    // to 10 %) the packets of the handshake, about 1 session in 100 did not open (measured 2026-12-05).
+    #[tokio::test]
+    async fn a_session_opens_when_its_settings_arrive_in_two_parts_around_its_connect() {
+        let served = served(Basic::default(), Config::default());
+        let connection = served.quic().await.unwrap();
+        let (h3_control, request) = opening(served.address);
+        // the stream's type, and the type and the length of its SETTINGS
+        let (first, rest) = h3_control.split_at(3);
+        let read = || tokio::time::sleep(Duration::from_millis(100));
+        let mut h3_control_stream = within(connection.open_uni()).await.unwrap();
+        within(h3_control_stream.write_all(first)).await.unwrap();
+        read().await;
+        let (mut connect, response) = within(connection.open_bi()).await.unwrap();
+        within(connect.write_all(&request)).await.unwrap();
+        read().await;
+        within(h3_control_stream.write_all(rest)).await.unwrap();
+
+        let raw = Raw { connection, connect, _streams: (response, h3_control_stream) };
+        let mut control = raw.control().await;
+        assert_eq!(control.ask(ClientPacket::AuthClear { id: 1 }).await, RelayPacket::Ok { id: 1 });
     }
 
     // wtransport 0.7.1 took every frame on the CONNECT stream for DATA, so a HEADERS frame or a reserved frame type
@@ -2235,12 +2326,12 @@ mod tests {
         };
 
         let (closing, _control) = admitted(served.open().await).await;
-        closing.close(VarInt::from_u32(0), b"");
+        closing.abort(VarInt::from_u32(0), b"");
         counted([1, 0, 0, 0]).await;
 
         // H3_NO_ERROR, as Firefox closes its connection
         let (closing, _control) = admitted(served.open().await).await;
-        closing.close(VarInt::from_u32(0x100), b"");
+        closing.abort(VarInt::from_u32(0x100), b"");
         counted([2, 0, 0, 0]).await;
 
         // the CONNECT stream finished, as a browser ends its session, on which wtransport closes the connection itself
@@ -2252,7 +2343,7 @@ mod tests {
 
         // H3_FRAME_UNEXPECTED, as Chromium closes a connection on a stream that ends before its header
         let (failing, _control) = admitted(served.open().await).await;
-        failing.close(VarInt::from_u32(0x105), b"the client's own words");
+        failing.abort(VarInt::from_u32(0x105), b"the client's own words");
         counted([3, 0, 1, 0]).await;
         assert!(!served.relay.render_metrics().contains("the client's own words"));
 
@@ -3314,7 +3405,7 @@ mod tests {
         assert!((soonest..=latest).contains(&took), "the idle session was closed {took:?} after the relay was short");
         let bye = RelayPacket::Bye { code: close::HELD_UPLOAD, reason: HELD_OVER.into() };
         assert_eq!(idle_control.next().await, bye);
-        assert_eq!(closed(Ok(idle)).await, (u64::from(close::HELD_UPLOAD), HELD_OVER.to_owned()));
+        assert_eq!(closed(idle).await, (u64::from(close::HELD_UPLOAD), HELD_OVER.to_owned()));
 
         // the session that drained keeps its last socket and what it reserved, less what its two reset streams held,
         // which the relay read off; what the first chunk each of its pumps read gave its client before the lowering
@@ -3658,9 +3749,9 @@ mod tests {
         let lacks = PUMP_READ as u64 * 8 / 7;
         assert!(metrics.held_upload_bytes() > 4 * (window_for(1) - u64::from(STREAM_WINDOW) - lacks));
 
-        sessions[0].0.close(VarInt::from_u32(0), b"");
+        sessions[0].0.abort(VarInt::from_u32(0), b"");
         settled("a session its client closed", || holding() == 3).await;
-        sessions[1].0.close(VarInt::from_u32(0x105), b"");
+        sessions[1].0.abort(VarInt::from_u32(0x105), b"");
         settled("a session its client closed with an error", || holding() == 2).await;
         cut.store(true, Ordering::Relaxed);
         settled("a session whose client was lost", || holding() == 1).await;

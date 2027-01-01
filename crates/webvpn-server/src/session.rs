@@ -163,10 +163,10 @@ const NOT_TAKEN: &str = "the relay does not take this request";
 pub(crate) const HELD_OVER: &str = "the session kept more of the relay's budget for upload than its share";
 
 /// How long the relay gives its `Bye` to reach the client before it closes the session anyway. It covers the wait for
-/// room in the reply queue, the write and [`SendHalf::deliver`] together, so a client that reads nothing, or that
-/// does not end the session once it read the `Bye`, holds a closing session no longer. A client that reads ends the
-/// session within a round trip of the `Bye`, so a second covers round trips up to about 900 ms, and it stays under
-/// the 2 seconds a stop waits for its sessions to end (`relay::CLOSE_WAIT`).
+/// room in the reply queue, the write and [`SendHalf::deliver`] together. A client that reads ends the session within a
+/// round trip of the `Bye`, so a second covers round trips up to about 900 ms. One that reads nothing, or that does not
+/// end the session once it read the `Bye`, holds a closing session for this and the carrier's close, a second at most:
+/// together no more than the 2 seconds a stop waits for its sessions to end (`relay::CLOSE_WAIT`).
 pub(crate) const BYE_WAIT: Duration = Duration::from_secs(1);
 
 /// Runs one session until the client or the relay ends it, then says `Bye` and closes it.

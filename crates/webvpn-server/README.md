@@ -10,9 +10,8 @@ sockets and destinations a session may use, and how fast its bytes move.
 - [`webvpnd`](https://webvpn.dev/docs/running-a-relay/) is the relay as a program, built on this crate with its
   default policy.
 
-The two carriers are cargo features, `webtransport` and `websocket`, both on by default. The feature `close-capsule`
-needs a patched `wtransport` and is off by default. The feature `tun` adds `tun::TunForwarder`, a forwarder for IP
-tunnels over a TUN device, on Linux only; elsewhere it adds nothing.
+The two carriers are cargo features, `webtransport` and `websocket`, both on by default. The feature `tun` adds
+`tun::TunForwarder`, a forwarder for IP tunnels over a TUN device, on Linux only; elsewhere it adds nothing.
 
 This crate runs on Linux, macOS and Windows, and `webvpnd` on Linux and macOS. A client sees a few things differently on
 [macOS](https://webvpn.dev/docs/running-a-relay/#on-macos) and on

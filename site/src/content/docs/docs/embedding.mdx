@@ -142,7 +142,7 @@ Each client is pinged every 15 seconds, and the session of one from which no who
 
 #### The key exchange
 
-`webtransport::server_config` and `websocket::server_config` offer X25519MLKEM768, which joins a classical key exchange and a post-quantum one: what is recorded of a session today does not open to a quantum computer later. A client that offers it gets it, at no round trip more when it sent a key for it, as Chrome, Firefox and Safari 26 do. Any other gets X25519 or P-256. P-384 is not offered: with it in the list, rustls from 0.23.49 on asks a client that sent a key for X25519 to come again with one for P-384.
+`webtransport::server_config` and `websocket::server_config` offer X25519MLKEM768, which joins a classical key exchange and a post-quantum one: what is recorded of a session today does not open to a quantum computer later. A client that offers it gets it, at no round trip more when it sent a key for it, as Chrome, Firefox and Safari 26 do. Any other gets X25519 or P-256. P-384 is not offered: with it in the list, rustls from 0.23.49 on asks a client that sent a key for X25519 to come again with one for P-384. So a client that sends a key for P-384 alone, as rustls from 0.23.48 on does with its *ring* provider, opens its session a round trip later. One that lists X25519 first does not.
 
 Nothing process-wide is installed, and an embedder has nothing to set. A program that needs rustls's builder, to ask for a client's certificate say, gives it the `crypto_provider()` of a config that `websocket::server_config` made. That provider is for a server only: a client made with it does not connect. The ML-KEM half is the [`ml-kem`](https://crates.io/crates/ml-kem) crate, in Rust alone, and needs Rust 1.89 or newer. It has not been audited by a third party. X25519 beside it is *ring*'s, so a flaw in the ML-KEM half leaves a session as safe as X25519 alone makes it.
 
@@ -415,7 +415,7 @@ The send half of each stream implements `SendHalf`, an `AsyncWrite` with two way
 
 Before each close, the client reads the same code and reason in a `Bye` on the control stream, whenever the stream can carry it.
 
-An accept loop of your own stops taking clients once `relay.stopping()` is true. A program with its own WebTransport accept loop wraps each accepted `wtransport::Connection` in `webtransport::WtTransport::new(connection)` and hands it to `serve` with `UdpCarrier::Bidi`.
+An accept loop of your own stops taking clients once `relay.stopping()` is true. A program with its own WebTransport accept loop wraps each accepted `wtransport::Connection` in `webtransport::WtTransport::new(connection)` and hands it to `serve` with `UdpCarrier::Bidi`. It limits how long a client may take to get there, and how many may be on their way at once: `webtransport::server_config` lifts wtransport's own limits, since `webtransport::serve` keeps those of the `Config`.
 
 ## What the library leaves to the program
 

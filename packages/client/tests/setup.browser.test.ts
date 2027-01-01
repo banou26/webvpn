@@ -23,16 +23,17 @@ type Duplex = { readable: ReadableStream<Uint8Array>, writable: WritableStream<U
 
 /**
  * Opens a raw WebTransport session, answers the relay's hello with one of another minor version and reads the control
- * stream to its end: the frames read, and how the stream ended.
+ * stream to its end: the frames read, and how the stream ended. A page that `stays` then waits for the relay to close
+ * the session: what the browser's own `closed` says of it.
  */
-const mismatch = async () => {
+const mismatch = async (stays = false) => {
   const transport = new WebTransport(open.url, {
     serverCertificateHashes: [{ algorithm: 'sha-256', value: Uint8Array.from(open.certHash) }],
   })
   // read before `ready`, as the client does (Firefox bug 2046262)
   const first = transport.incomingBidirectionalStreams.getReader().read()
   first.catch(() => {})
-  transport.closed.catch(() => {})
+  const closing = transport.closed.then(({ closeCode, reason }) => ({ closeCode, reason }), String)
   try {
     await limited(transport.ready, 'ready')
     const { value } = await limited(first, 'the control stream')
@@ -62,7 +63,8 @@ const mismatch = async () => {
         writer.releaseLock()
       }
     }
-    return { types: packets.map((packet) => packet.type), last: packets.at(-1), end }
+    const closed = stays ? await limited(closing, 'the relay\'s close').catch(String) : undefined
+    return { types: packets.map((packet) => packet.type), last: packets.at(-1), end, closed }
   } finally {
     try {
       transport.close()
@@ -80,3 +82,12 @@ it(`reads the relay's Bye after a hello of another minor version, ${SESSIONS} ti
   expect(missed, JSON.stringify(missed)).toEqual([])
   for (const { last } of results) expect(last).toMatchObject({ type: 'bye', code: CloseCode.VERSION_MISMATCH })
 }, 60_000)
+
+// Ten sessions, one of which has to show it: on loopback the QUIC connection's close comes right behind the session's,
+// and Chromium 156 then shows "Connection lost." instead for up to 1 in 4 (2027-01-02)
+it('closes a session with a code and a reason that the browser shows the page', async () => {
+  const results = await Promise.all(Array.from({ length: 10 }, () => mismatch(true)))
+  const reason = 'the client\'s version does not suit the relay'
+  const shown = { closeCode: CloseCode.VERSION_MISMATCH, reason }
+  expect(results.map(({ closed }) => closed)).toContainEqual(shown)
+}, 15_000)

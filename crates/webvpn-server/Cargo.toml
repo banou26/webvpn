@@ -15,16 +15,11 @@ default = ["webtransport", "websocket"]
 webtransport = ["dep:ml-kem", "dep:quinn", "dep:quinn-proto", "dep:rustls", "dep:wtransport"]
 # The WebSocket carrier, for clients without WebTransport.
 websocket = ["dep:futures", "dep:ml-kem", "dep:rustls", "dep:tokio-rustls", "dep:tokio-tungstenite"]
-# Closes a WebTransport session with a CLOSE_WEBTRANSPORT_SESSION capsule, the only close whose code a browser
-# shows a page. Needs a wtransport that has `Connection::close_session` (its pull request 337), so it is off by
-# default.
-close-capsule = ["webtransport"]
 # `tun::TunForwarder`, a forwarder for IP tunnels over a TUN device. Linux only: elsewhere it adds nothing.
 tun = []
 
-# so that the documentation shows `tun`; not every feature, since `close-capsule` needs a patched wtransport
 [package.metadata.docs.rs]
-features = ["tun"]
+all-features = true
 
 [dependencies]
 webvpn-proto = { path = "../webvpn-proto", version = "0.6.14" }
@@ -38,14 +33,14 @@ quinn = { version = "0.11.9", default-features = false, optional = true }
 # for `RttEstimator`, which a congestion controller names and quinn does not hand on
 quinn-proto = { version = "0.11", default-features = false, optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 socket2 = "0.5.7"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"], optional = true }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
-wtransport = { version = "=0.7.2", features = ["quinn"], optional = true }
+wtransport = { version = "=0.8.0", features = ["quinn"], optional = true }
 
 # what no crate above gives on Windows: the computer's own IPv6 addresses, and an option of a socket
 [target.'cfg(windows)'.dependencies]

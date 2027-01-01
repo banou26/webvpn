@@ -38,7 +38,7 @@ The relay answers each request under the request's id, with the socket it opened
 
 **Credentials.** A credential is bytes whose meaning the relay's operator defines. The client may present one at any time, and again later, for example a renewed one. A refused credential leaves the session as it was. A relay that requires a credential refuses socket requests, tunnel requests and lookups with `AUTH_REQUIRED` until the client has presented one, and closes a session that presents none it accepts in time. `webvpnd` takes the credentials listed in [`WEBVPN_CREDENTIALS`](/docs/running-a-relay/#credentials).
 
-**Draining and closing.** A relay that is about to stop sends `Draining` once. The session keeps its sockets, and the client opens new sockets on a new session. Before the relay closes a session on its own, it sends a `Bye` on the control stream, with a close code and a reason for a person, such as `RESTARTING` once it stops. The client reads the code from the `Bye`, since a browser shows a page no code of a QUIC connection's close. Over the WebSocket, the relay also closes with close code 4000 plus the session's code.
+**Draining and closing.** A relay that is about to stop sends `Draining` once. The session keeps its sockets, and the client opens new sockets on a new session. Before the relay closes a session on its own, it sends a `Bye` on the control stream, with a close code and a reason for a person, such as `RESTARTING` once it stops. The client reads the code from the `Bye`. The relay then closes with the same: over WebTransport with the session's own close code and reason, and over the WebSocket with close code 4000 plus the code.
 
 [The protocol](/docs/protocol/) lists every frame, code and limit.
 
