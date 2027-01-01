@@ -260,17 +260,21 @@ describe('send', () => {
   })
 
   it('fails a send to a name with no address with Node\'s ENOTFOUND, through the callback or as an error', async () => {
-    const { socket } = await bound()
+    const { socket, relay } = await bound()
     expect(await outcome((done) => socket.send('a', 6969, 'missing.invalid', done))).toMatchObject(NOT_FOUND)
+    // the answer that there is no such name at all
+    relay.rcode = 3
     const emitted = new Promise((resolve) => socket.once('error', resolve))
     socket.send('b', 6969, 'missing.invalid')
     expect(await emitted).toMatchObject(NOT_FOUND)
   })
 
-  // Node 26.14.0 on Linux (a send, measured 2027-01-01) with a resolver that does not answer. Libraries try this one again
-  it('fails a bind, a send and a connect to a name the resolver gave no answer for with Node\'s EAI_AGAIN', async () => {
+  // Node 26.14.0 on Linux (measured 2027-01-01) with a resolver that does not answer, or answers SERVFAIL (2) or
+  // REFUSED (5). Libraries try this one again
+  it.each([0, 2, 5])('fails a bind, a send and a connect to a name whose lookup failed with Node\'s EAI_AGAIN: rcode %i', async (rcode) => {
     const { socket, relay, dgram } = await bound()
-    relay.lookupError = relayError(ErrorCode.LOOKUP_FAILED, 'the resolver did not answer')
+    relay.rcode = rcode
+    if (!rcode) relay.lookupError = relayError(ErrorCode.LOOKUP_FAILED, 'the resolver did not answer')
     const expected = { message: 'getaddrinfo EAI_AGAIN some.test', errno: -3001, code: 'EAI_AGAIN', syscall: 'getaddrinfo', hostname: 'some.test' }
     expect(await outcome((done) => socket.send('a', 6969, 'some.test', done))).toMatchObject(expected)
     expect(await new Promise((resolve) => socket.connect(6969, 'some.test', resolve as () => void))).toMatchObject(expected)

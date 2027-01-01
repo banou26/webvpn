@@ -80,8 +80,8 @@ const decodeName = (query: Uint8Array) => {
 }
 
 // a DNS answer with no question and one record per address, under the root name
-const dnsAnswer = (ips: Uint8Array[]) => {
-  const parts: Uint8Array[] = [Uint8Array.of(0, 0, 0x81, 0x80, 0, 0, 0, ips.length, 0, 0, 0, 0)]
+const dnsAnswer = (ips: Uint8Array[], rcode: number) => {
+  const parts: Uint8Array[] = [Uint8Array.of(0, 0, 0x81, 0x80 | rcode, 0, 0, 0, ips.length, 0, 0, 0, 0)]
   for (const ip of ips) parts.push(Uint8Array.of(0, 0, ip.byteLength === 4 ? 1 : 28, 0, 1, 0, 0, 0, 60, 0, ip.byteLength), ip)
   const message = new Uint8Array(parts.reduce((total, part) => total + part.byteLength, 0))
   let at = 0
@@ -94,7 +94,8 @@ const dnsAnswer = (ips: Uint8Array[]) => {
 
 /**
  * A provider the test drives: `bindError` refuses binds, `holdBind` and `holdLookup` keep them in flight until
- * opened, `names` is what a lookup answers, `lookupError` refuses lookups, and every request is recorded.
+ * opened, `names` is what a lookup answers and `rcode` the code it answers with, `lookupError` refuses lookups, and
+ * every request is recorded.
  */
 export const fakeProvider = () => {
   const relay = {
@@ -105,6 +106,7 @@ export const fakeProvider = () => {
     holdBind: undefined as Promise<void> | undefined,
     holdLookup: undefined as Promise<void> | undefined,
     lookupError: undefined as Error | undefined,
+    rcode: 0,
     names: new Map<string, string[]>(),
     provider: undefined as unknown as Provider,
   }
@@ -123,7 +125,7 @@ export const fakeProvider = () => {
       await relay.holdLookup
       if (relay.lookupError) throw relay.lookupError
       const ips = (relay.names.get(name) ?? []).map((text) => parseIp(text)!)
-      return dnsAnswer(ips.filter((ip) => ip.byteLength === (type === 'A' ? 4 : 16)))
+      return dnsAnswer(ips.filter((ip) => ip.byteLength === (type === 'A' ? 4 : 16)), relay.rcode)
     },
   }
   return relay

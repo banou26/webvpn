@@ -161,7 +161,7 @@ describe('connect', () => {
       const only4 = net.connect({ host: 'six.example', port: 443, family: family as number })
       expect(await new Promise((resolve) => only4.once('error', resolve))).toMatchObject({ code: 'ENOTFOUND', hostname: 'six.example' })
     }
-    expect(relay.calls.lookups).toEqual(['AAAA six.example'])
+    expect(relay.calls.lookups).toEqual(['AAAA six.example', 'A six.example', 'A six.example'])
   })
 
   it('knows no endpoint before it connected, as Node', () => {

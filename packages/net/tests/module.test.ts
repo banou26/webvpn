@@ -181,17 +181,29 @@ describe('a failed connect', () => {
     expect(error).toMatchObject({ message: 'getaddrinfo ENOTFOUND missing.invalid', ...expected })
     expect(Object.keys(error)).toEqual(Object.keys(expected))
     expect(relay.calls.connects).toHaveLength(family ? 0 : 1)
+    relay.rcode = 3
+    const again = createNet(relay.provider).connect({ host: 'missing.invalid', port: 443, family })
+    expect(await new Promise((resolve) => again.once('error', resolve))).toMatchObject(expected)
   })
 
-  // Node 26.14.0 on Linux (measured 2027-01-01) with a resolver that does not answer. Libraries try this one again
-  it.each([undefined, 6])('to a name the resolver gave no answer for is Node\'s EAI_AGAIN: family %s', async (family) => {
+  // Node 26.14.0 on Linux (measured 2027-01-01) with a resolver that does not answer, or answers SERVFAIL (2) or
+  // REFUSED (5). Libraries try this one again. To a relay, a name it got such an answer for has no address
+  it.each([
+    ['that gave no answer', ErrorCode.LOOKUP_FAILED, 0],
+    ['that failed', ErrorCode.NAME_NOT_FOUND, 2],
+    ['that refused', ErrorCode.NAME_NOT_FOUND, 5],
+  ])('to a name by a resolver %s is Node\'s EAI_AGAIN, whatever the family', async (_, code, rcode) => {
     const relay = fakeProvider()
-    relay.next = relay.lookupError = relayError(ErrorCode.LOOKUP_FAILED, 'the resolver did not answer')
-    const socket = createNet(relay.provider).connect({ host: 'some.test', port: 80, family })
-    const error = await new Promise<Error>((resolve) => socket.once('error', resolve))
-    const expected = { errno: -3001, code: 'EAI_AGAIN', syscall: 'getaddrinfo', hostname: 'some.test' }
-    expect(error).toMatchObject({ message: 'getaddrinfo EAI_AGAIN some.test', ...expected })
-    expect(Object.keys(error)).toEqual(Object.keys(expected))
+    relay.next = relayError(code)
+    if (!rcode) relay.lookupError = relay.next
+    relay.rcode = rcode
+    for (const family of [undefined, 4, 6]) {
+      const socket = createNet(relay.provider).connect({ host: 'some.test', port: 80, family })
+      const error = await new Promise<Error>((resolve) => socket.once('error', resolve))
+      const expected = { errno: -3001, code: 'EAI_AGAIN', syscall: 'getaddrinfo', hostname: 'some.test' }
+      expect(error).toMatchObject({ message: 'getaddrinfo EAI_AGAIN some.test', ...expected })
+      expect(Object.keys(error)).toEqual(Object.keys(expected))
+    }
   })
 
   it('keeps an error Node has no counterpart for as the relay gave it', async () => {

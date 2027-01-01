@@ -102,10 +102,12 @@ class Socket extends EventEmitter {
     const ip = parseIp(host)
     if (ip) return ip
     const query = dnsQuery(host, this._type === 'udp6' ? 'AAAA' : 'A')
-    const [first] = dnsAddresses(await provider.lookup(query).catch((error: { code?: unknown }) => {
+    const answer = await provider.lookup(query).catch((error: { code?: unknown }) => {
       throw error?.code === ErrorCode.LOOKUP_FAILED ? lookupError(host, 'EAI_AGAIN') : error
-    }))
-    if (!first) throw lookupError(host)
+    })
+    const [first] = dnsAddresses(answer)
+    // response code 0 says the name has no such record, 3 that there is no such name; with any other the resolver failed
+    if (!first) throw lookupError(host, [0, 3].includes(answer[3]! & 15) ? 'ENOTFOUND' : 'EAI_AGAIN')
     return first
   }
 

@@ -125,8 +125,8 @@ const decodeName = (query: Uint8Array) => {
 }
 
 // a DNS answer with no question and one record per address, under the root name
-const dnsAnswer = (ips: Uint8Array[]) => {
-  const header = Uint8Array.of(0, 0, 0x81, 0x80, 0, 0, 0, ips.length, 0, 0, 0, 0)
+const dnsAnswer = (ips: Uint8Array[], rcode: number) => {
+  const header = Uint8Array.of(0, 0, 0x81, 0x80 | rcode, 0, 0, 0, ips.length, 0, 0, 0, 0)
   const records = ips.map((ip) => [Uint8Array.of(0, 0, ip.byteLength === 4 ? 1 : 28, 0, 1, 0, 0, 0, 60, 0, ip.byteLength), ip])
   const parts = [header, ...records.flat()]
   const message = new Uint8Array(parts.reduce((total, part) => total + part.byteLength, 0))
@@ -140,7 +140,8 @@ const dnsAnswer = (ips: Uint8Array[]) => {
 
 /**
  * A provider the test drives: `next` is what a connect gives (a socket, an error to reject with, or a function making
- * either), `names` is what a lookup answers, `lookupError` refuses lookups, and every request is recorded.
+ * either), `names` is what a lookup answers and `rcode` the code it answers with, `lookupError` refuses lookups, and
+ * every request is recorded.
  */
 export const fakeProvider = () => {
   const calls: { connects: Parameters<Provider['tcpConnect']>[0][], listens: Address[], lookups: string[] } = {
@@ -152,6 +153,7 @@ export const fakeProvider = () => {
     calls,
     next: undefined as TcpSocket | Error | Promise<TcpSocket> | (() => TcpSocket | Error) | undefined,
     lookupError: undefined as Error | undefined,
+    rcode: 0,
     listenError: undefined as Error | ((local: Address) => Error | undefined) | undefined,
     listeners: [] as ReturnType<typeof fakeListener>[],
     names: new Map<string, string[]>(),
@@ -178,7 +180,7 @@ export const fakeProvider = () => {
       calls.lookups.push(`${type} ${name}`)
       if (relay.lookupError) throw relay.lookupError
       const ips = (relay.names.get(name) ?? []).map((text) => parseIp(text)!)
-      return dnsAnswer(ips.filter((ip) => ip.byteLength === (type === 'A' ? 4 : 16)))
+      return dnsAnswer(ips.filter((ip) => ip.byteLength === (type === 'A' ? 4 : 16)), relay.rcode)
     },
   }
   return relay

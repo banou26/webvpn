@@ -48,17 +48,20 @@ const netArgs = (args: unknown[]) => {
 const resolve = async (provider: Provider, host: string, type: 'A' | 'AAAA' = 'A') => {
   const ip = parseIp(host)
   if (ip) return ip
-  const [first] = dnsAddresses(await provider.lookup(dnsQuery(host, type)).catch((error: { code?: unknown }) => {
+  const answer = await provider.lookup(dnsQuery(host, type)).catch((error: { code?: unknown }) => {
     throw error?.code === ErrorCode.LOOKUP_FAILED ? lookupError(host, 'EAI_AGAIN') : error
-  }))
-  if (!first) throw lookupError(host)
+  })
+  const [first] = dnsAddresses(answer)
+  // response code 0 says the name has no such record, 3 that there is no such name; with any other the resolver failed
+  if (!first) throw lookupError(host, [0, 3].includes(answer[3]! & 15) ? 'ENOTFOUND' : 'EAI_AGAIN')
   return first
 }
 
 /**
  * Connects to the first address of a host name, of the family asked for as Node takes it: 4, 6, 'IPv4' or 'IPv6'. The
  * relay looks a name up for its IPv4 address alone, so the IPv6 one is looked up here, also for a name with no other
- * when no family was asked for.
+ * when no family was asked for. Nor does the relay tell a name with no address from a lookup that failed, so with family
+ * 4 a name it found no address for is looked up here again.
  */
 const connectName = async (provider: Provider, name: string, port: number, family: unknown) => {
   if (family !== 6 && family !== 'IPv6') {
@@ -66,10 +69,10 @@ const connectName = async (provider: Provider, name: string, port: number, famil
       return await provider.tcpConnect({ name, port })
     } catch (error) {
       const { code } = nodeError(error, 'connect', name, port) as { code?: unknown }
-      if (code !== 'ENOTFOUND' || family === 4 || family === 'IPv4') throw error
+      if (code !== 'ENOTFOUND') throw error
     }
   }
-  const ip = await resolve(provider, name, 'AAAA')
+  const ip = await resolve(provider, name, family === 4 || family === 'IPv4' ? 'A' : 'AAAA')
   return provider.tcpConnect({ ip, port }).catch((error: unknown) => {
     throw nodeError(error, 'connect', formatIp(ip), port)
   })
