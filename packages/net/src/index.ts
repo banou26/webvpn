@@ -28,7 +28,7 @@ export type ProviderSource = Provider | (() => Promise<Provider>)
  * Node's `net` as far as this package has it, typed with Node's own types. Every socket and server reaches the relay
  * through one provider. A socket has no path (IPC) form and no file descriptor; `getConnections`,
  * `maxConnections`, `connections`, `BlockList`, `SocketAddress`, `Stream` and the auto family selection settings are
- * missing.
+ * missing, and the classes need `new`.
  */
 export type Net = {
   /**
@@ -43,11 +43,12 @@ export type Net = {
    */
   Socket: typeof NodeNet.Socket,
   /**
-   * Node's `net.Server`: `listen` on a port, a port and a host (a name is looked up through the relay), or an
-   * options object, `close`, `address`, and the `listening`, `connection`, `error` and `close` events. The backlog
-   * argument is taken and ignored: the relay holds its own. Sockets the relay accepted wait in order until they are
-   * handed out, and those left when the server closes are closed. Unlike Node, `close` is emitted once the relay
-   * closed the listener, without waiting for the accepted sockets to end.
+   * Node's `net.Server`: `listen` on a port, a port and a host (a name is looked up through the relay, for its IPv4
+   * address), or an options object, `close`, `address`, and the `listening`, `connection`, `error` and `close` events.
+   * The backlog argument is taken and ignored: the relay holds its own. So is every option but `allowHalfOpen` of the
+   * server and `host` and `port` of `listen`. Sockets the relay accepted wait in order until they are handed out, and
+   * those left when the server closes are closed. Unlike Node, `close` is emitted once the relay closed the listener,
+   * without waiting for the accepted sockets to end.
    */
   Server: typeof NodeNet.Server,
   /**
