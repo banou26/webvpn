@@ -592,6 +592,83 @@ async fn started_and_stopped(own: &str) -> String {
     said
 }
 
+// macOS drops a connection it has no file for, and then has none to accept.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_relay_out_of_open_files_waits_between_its_accepts_and_keeps_a_client_s_listener() {
+    let pair = Pair::new("open-files");
+    let mut program = Command::new("/bin/sh")
+        .args(["-c", "ulimit -n 64 && exec \"$0\"", env!("CARGO_BIN_EXE_webvpnd")])
+        .env_clear()
+        .envs([
+            ("WEBVPN_ADDRESS", "127.0.0.1"),
+            ("WEBVPN_WEBTRANSPORT_PORT", "0"),
+            ("WEBVPN_WEBSOCKET_PORT", "0"),
+            ("WEBVPN_HTTP_PORT", "0"),
+            ("WEBVPN_ALLOW_PRIVATE_TARGETS", "true"),
+            ("WEBVPN_CERT", pair.files.cert.to_str().unwrap()),
+            ("WEBVPN_KEY", pair.files.key.to_str().unwrap()),
+        ])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(program.stdout.take().unwrap()).lines();
+    let port = within(async {
+        loop {
+            let line = lines.next_line().await.unwrap().expect("the program logs its WebSocket port");
+            if let Some((_, port)) = line.split_once("WebSocket listening on tcp/") {
+                break port.parse().unwrap();
+            }
+        }
+    })
+    .await;
+    let mut client = Mux::open(port, &pair.trusted()).await;
+    client.hello().await;
+    let local = (LOCALHOST, 0).into();
+    let listen = client.ask(ClientPacket::TcpListen { id: 1, local }).await;
+    let RelayPacket::Socket { socket: listener, local: listening, .. } = listen else {
+        panic!("expected a listener, got {listen:?}");
+    };
+
+    // each UDP socket takes a file, until none is left for the next
+    let mut held = Vec::new();
+    for id in 2..100 {
+        client.send(ClientPacket::UdpBind { id, local }).await;
+        // the answer comes behind the frames that open the socket's stream
+        let answer = loop {
+            if let Received::Control(answer) = client.next().await {
+                break answer;
+            }
+        };
+        let RelayPacket::Socket { socket, .. } = answer else { break };
+        held.push(socket);
+    }
+    let _waiting = within(TcpStream::connect((LOCALHOST, port))).await.unwrap();
+    let _peer = within(TcpStream::connect(listening)).await.unwrap();
+    let mut failed = 0;
+    let _ = timeout(Duration::from_secs(1), async {
+        while failed < 100 {
+            let line = lines.next_line().await.unwrap().expect("the program runs");
+            failed += usize::from(line.contains("could not accept a connection"));
+        }
+    })
+    .await;
+    assert!((1..100).contains(&failed), "{failed} accepts failed in a second");
+
+    for socket in held {
+        client.send(ClientPacket::UdpClose { id: 100, socket }).await;
+    }
+    let told = loop {
+        match client.next().await {
+            Received::Control(RelayPacket::Ok { .. }) | Received::Frame(..) => {}
+            Received::Control(told) => break told,
+        }
+    };
+    assert!(matches!(told, RelayPacket::Accepted { listener: on, .. } if on == listener), "{told:?}");
+    Mux::open(port, &pair.trusted()).await.hello().await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_program_stops_at_start_on_a_tun_device_it_cannot_open() {

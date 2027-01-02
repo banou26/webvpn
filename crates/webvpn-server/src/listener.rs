@@ -1,12 +1,14 @@
 //! A TCP listener: a port the relay holds for a client, whose connections become sockets of the client's session.
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::debug;
 use webvpn_proto::{ClientPacket, ErrorCode, RelayPacket};
 
 use crate::metrics::Counter;
@@ -15,7 +17,7 @@ use crate::session::{PER_SOCKET_CHANNEL_BUFFER, RegisterSocket, SessionHandle};
 use crate::transport::Transport;
 
 /// Runs a listener a client asked for. `requests` yields its `TcpListen` first. Each connection it accepts is handed
-/// to the session through `register`. A code from `ending` ends it as when it stops accepting, told with that code.
+/// to the session through `register`. A code from `ending` ends it, as the system itself can, and the client is told.
 pub(crate) async fn listen<T: Transport, S: Session>(
     session: Arc<SessionHandle<T, S>>,
     socket: u32,
@@ -64,15 +66,19 @@ pub(crate) async fn listen<T: Transport, S: Session>(
                 Some(_) => {}
                 None => break,
             },
-            accepted = listener.accept(), if pending.is_none() => match accepted {
+            accepted = accept(&listener), if pending.is_none() => match accepted {
                 Ok((connection, peer)) => {
                     session.relay.metrics.count(Counter::InboundAccepted);
                     pending = Some(registration(&session, socket, connection, peer));
                 }
                 Err(failure) => {
-                    warn!(socket, "a listener stopped accepting: {failure}");
-                    closed = Some(Refusal::from_io(&failure).code);
-                    break;
+                    debug!(socket, "a listener could not accept a connection: {failure}");
+                    // EINVAL: the system ended the listener, as Android does when its address goes. macOS gives the
+                    // kind without a code for one connection that was lost before this.
+                    if failure.kind() == ErrorKind::InvalidInput && failure.raw_os_error().is_some() {
+                        closed = Some(Refusal::from_io(&failure).code);
+                        break;
+                    }
                 }
             },
             permit = register.reserve(), if pending.is_some() => match permit {
@@ -124,6 +130,16 @@ fn registration<T: Transport, S: Session>(
             let _ = replies.try_send(RelayPacket::AcceptRefused { listener, code: refusal.code, remote }.into());
         }),
     }
+}
+
+/// Accepts as `TcpListener::accept` does, but returns an error a tenth of a second late, since a try right after it may
+/// well fail again: in a process with no file left each one fails at once, also while no connection waits.
+pub(crate) async fn accept(listener: &TcpListener) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let accepted = listener.accept().await;
+    if accepted.is_err() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    accepted
 }
 
 #[cfg(not(windows))]
@@ -344,6 +360,26 @@ mod tests {
         let counted =
             [Counter::InboundAccepted, Counter::InboundAnnounced, Counter::InboundBytes].map(|of| metrics.get(of));
         assert_eq!(counted, [1, 1, 9]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_listener_the_system_ended_is_told_as_closed() {
+        let mut listening = listening(local(), "127.0.0.1:0").await;
+        let bound = SocketAddr::from(([127, 0, 0, 1], port(&listening.answer)));
+        // what the system does to one whose address goes, to the only descriptor at that address
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+            let Ok(fd) = entry.unwrap().file_name().to_string_lossy().parse() else { continue };
+            // SAFETY: one that another test closed meanwhile gives an error
+            let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            let socket = socket2::SockRef::from(&fd);
+            if socket.local_addr().is_ok_and(|address| address.as_socket() == Some(bound)) {
+                socket.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+        }
+        let told = RelayPacket::Closed { socket: LISTENER, code: ErrorCode::OTHER };
+        assert_eq!(within(listening.replies.recv()).await, Some(told));
+        within(listening.task).await.unwrap().unwrap();
     }
 
     #[tokio::test]

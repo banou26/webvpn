@@ -23,6 +23,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::either::Either;
 use tracing::{debug, warn};
 
+use crate::listener::accept;
 use crate::policy::{Policy, Proto};
 use crate::relay::Relay;
 use crate::session::{Setup, UdpCarrier};
@@ -132,7 +133,7 @@ pub async fn serve<P: Policy>(relay: Relay<P>, listener: TcpListener, options: O
         // the same way every time.
         let accepted = tokio::select! {
             biased;
-            accepted = listener.accept() => accepted,
+            accepted = accept(&listener) => accepted,
             () = relay.stopped() => return,
         };
         let (tcp, peer) = match accepted {
