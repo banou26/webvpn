@@ -177,9 +177,9 @@ struct Connection {
 }
 
 impl Connection {
-    /// Fails when the peer reset the connection already, which getpeername tells (ENOTCONN).
+    /// Fails when the peer reset the connection already: getpeername then fails, with ENOTCONN on Linux.
     fn new(stream: TcpStream) -> std::io::Result<Self> {
-        let (local, peer) = (stream.local_addr()?, stream.peer_addr()?);
+        let (local, peer) = (stream.local_addr()?, stream.peer_addr().map_err(|_| ErrorKind::ConnectionReset)?);
         let options = SockRef::from(&stream).try_clone()?;
         Ok(Self { stream, options, local, peer })
     }
@@ -2892,7 +2892,7 @@ pub(crate) mod tests {
         let (session, mut replies) = handle(Distant(NO_RTT), Probe::open(), Config::default());
         let ended = within(accepted(session.clone(), 7, 99, connection, mpsc::channel(1).1)).await;
         let failure = ended.unwrap_err().downcast::<std::io::Error>().expect("the address was asked for first");
-        assert_eq!(failure.kind(), ErrorKind::NotConnected);
+        assert_eq!(Refusal::from_io(&failure).code, ErrorCode::CONNECTION_RESET);
         assert!(replies.try_recv().is_err(), "the connection was announced");
     }
 
