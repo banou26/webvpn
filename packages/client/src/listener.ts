@@ -7,10 +7,10 @@ import { tcpSocket } from './tcp.js'
 
 /**
  * A port the relay listens on for the client, from `Session.tcpListen`. Each connection the relay accepts comes on
- * `connections`, in order; one the relay turned away (`AcceptRefused`) is not told. The listener stops at its own
- * `close()`, at the relay's `Closed` notice, or when the session ends. Then `connections` ends, `closed` resolves with
- * which of the three it was, and the client closes every connection not handed out yet, as well as any the relay
- * accepts after.
+ * `connections` once its stream arrived; one the relay turned away (`AcceptRefused`) is not told. The listener stops
+ * at its own `close()`, which cancelling `connections` calls too, at the relay's `Closed` notice, or when the session
+ * ends. Then `connections` ends, `closed` resolves with which of the three it was, and the client closes every
+ * connection not handed out yet, as well as any the relay accepts after.
  */
 export type TcpListener = {
   /** The listener's id in its session. */
@@ -30,24 +30,18 @@ export const tcpListener = (context: Context, { socket, local }: Opened): TcpLis
   let finish!: (by: ClosedBy) => void
   const closed = new Promise<ClosedBy>((resolve) => { finish = resolve })
   const waiting: TcpSocket[] = []
-  let cancelled = false
   let wake: (() => void) | undefined
 
-  // a connection is handed out only as the reader reads, so the ones it never took are still here for stop to close;
-  // a cancelled stream takes none, since its enqueue would throw and the connection would be lost
+  // a connection is handed out only as the reader reads, so the ones it never took are still here for stop to close
   const connections = new ReadableStream<TcpSocket>({
     pull: async (controller) => {
       while (!waiting.length) {
         if (done) return controller.close()
         await new Promise<void>((resolve) => { wake = resolve })
-        if (cancelled) return
       }
       controller.enqueue(waiting.shift()!)
     },
-    cancel: () => {
-      cancelled = true
-      wake?.()
-    },
+    cancel: () => close().catch(noop),
   }, { highWaterMark: 0 })
 
   const stop = (by: ClosedBy) => {
@@ -74,21 +68,17 @@ export const tcpListener = (context: Context, { socket, local }: Opened): TcpLis
     end: () => stop({ by: 'session' }),
   })
 
-  return {
-    id: socket,
-    local,
-    connections,
-    closed,
-    // the unlisten goes out ahead of the closes of the waiting connections
-    close: () => closing ??= (async () => {
-      if (done) return
-      const unlisten = context.request({ type: 'tcpUnlisten', socket }, ok)
-      stop({ by: 'client' })
-      try {
-        await unlisten
-      } catch (error) {
-        if (!context.ended()) throw error
-      }
-    })(),
-  }
+  // the unlisten goes out ahead of the closes of the waiting connections
+  const close = () => closing ??= (async () => {
+    if (done) return
+    const unlisten = context.request({ type: 'tcpUnlisten', socket }, ok)
+    stop({ by: 'client' })
+    try {
+      await unlisten
+    } catch (error) {
+      if (!context.ended()) throw error
+    }
+  })()
+
+  return { id: socket, local, connections, closed, close }
 }

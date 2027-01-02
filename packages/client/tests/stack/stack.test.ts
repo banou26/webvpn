@@ -537,17 +537,15 @@ describe('listening over a tunnel', () => {
     }
   })
 
-  it('closes a connection that came after its connections were cancelled during a read, once it stops', async () => {
+  it('gives its port back once its connections are cancelled', async () => {
     const { client, site } = await internet()
     const listener = await client.tcpListen(ANY)
     const reader = listener.connections.getReader()
     const read = reader.read()
     await reader.cancel()
     expect(await read).toEqual({ done: true, value: undefined })
-    const dialed = await site.tcpConnect(listener.local)
-    await wait(50)
-    await listener.close()
-    expect(await dialed.readable.getReader().read()).toEqual({ done: true, value: undefined })
+    expect(await listener.closed).toEqual({ by: 'client' })
+    expect(await outcome(site.tcpConnect(listener.local))).toMatchObject({ code: ErrorCode.CONNECTION_REFUSED })
   })
 })
 

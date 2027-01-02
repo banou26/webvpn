@@ -21,7 +21,6 @@ export const stackListen = (engine: Engine, local: Address, backlog: number, buf
   if (id < 0) throw stackError(-id)
   const { next, wake } = changes()
   let done = false
-  let cancelled = false
   let finish!: (by: ClosedBy | Promise<ClosedBy>) => void
   const closed = new Promise<ClosedBy>((resolve) => { finish = resolve })
 
@@ -58,8 +57,6 @@ export const stackListen = (engine: Engine, local: Address, backlog: number, buf
     connections: new ReadableStream<TcpSocket>({
       pull: async (controller) => {
         for (;;) {
-          // a cancelled stream takes nothing, so what comes stays in the backlog for stop to close
-          if (cancelled) return
           // once stop released the id, it may name another listener
           if (done) return controller.close()
           const accepted = calls.tcp_accept(id)
@@ -74,10 +71,7 @@ export const stackListen = (engine: Engine, local: Address, backlog: number, buf
           await next()
         }
       },
-      cancel: () => {
-        cancelled = true
-        wake()
-      },
+      cancel: () => stop({ by: 'client' }),
     }, { highWaterMark: 0 }),
     closed,
     close: async () => stop({ by: 'client' }),

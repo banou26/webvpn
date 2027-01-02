@@ -1224,8 +1224,9 @@ describe('a TCP listener', () => {
     for (const way of ['close', 'notice', 'session'] as const) {
       const { relay, session } = await opened(Feature.LISTEN)
       const listener = await listening(relay, session)
-      for (const socket of [9, 10]) {
-        relay.open(socket)
+      // the last one's stream is late
+      for (const socket of [9, 10, 11]) {
+        if (socket < 11) relay.open(socket)
         relay.send({ type: 'accepted', listener: 4, socket, local: v4('192.0.2.1', 4000), remote: SITE })
       }
       await settle()
@@ -1241,23 +1242,26 @@ describe('a TCP listener', () => {
       const closes = () => relay.packets.flatMap((packet) => packet.type === 'tcpClose' ? [packet.socket] : [])
       // a session that ended has no relay left to tell
       if (way === 'session') expect(closes()).toEqual([])
-      else await vi.waitFor(() => expect(closes(), way).toEqual([9, 10]))
+      else {
+        await vi.waitFor(() => expect(closes(), way).toEqual([9, 10]))
+        relay.open(11)
+        await vi.waitFor(() => expect(closes(), way).toEqual([9, 10, 11]))
+      }
     }
   })
 
-  it('closes a connection that came after its connections were cancelled during a read, once it stops', async () => {
+  it('gives its port back once its connections are cancelled, and closes one that still comes', async () => {
     const { relay, session } = await opened(Feature.LISTEN)
     const listener = await listening(relay, session)
     const reader = listener.connections.getReader()
     const read = reader.read()
-    await reader.cancel()
+    const cancelled = reader.cancel()
     expect(await read).toEqual({ done: true, value: undefined })
+    expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ type: 'tcpUnlisten', socket: 4 })
+    await cancelled
+    expect(await listener.closed).toEqual({ by: 'client' })
     relay.open(9)
     relay.send({ type: 'accepted', listener: 4, socket: 9, local: v4('192.0.2.1', 4000), remote: SITE })
-    await settle()
-    const closing = listener.close()
-    await answer(relay, (id) => ({ type: 'ok', id }))
-    await closing
     const closes = () => relay.packets.flatMap((packet) => packet.type === 'tcpClose' ? [packet.socket] : [])
     await vi.waitFor(() => expect(closes()).toEqual([9]))
   })
