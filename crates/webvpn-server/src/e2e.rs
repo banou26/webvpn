@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 use tokio::time::{timeout, Instant};
-use webvpn_proto::{ClientPacket, ErrorCode, Hello, RelayPacket, TcpOption, UdpPacket};
+use webvpn_proto::{ClientFrame, ClientPacket, ErrorCode, Hello, RelayPacket, TcpOption, UdpPacket};
 
 use crate::policy::{Auth, Basic, Policy};
 use crate::relay::{Config, Shared};
@@ -59,6 +59,47 @@ impl Harness {
         assert_eq!(u32::from_be_bytes(id), socket);
         stream
     }
+}
+
+#[tokio::test]
+async fn a_byte_named_before_the_socket_has_its_stream_holds_the_download() {
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = open().await;
+    // right behind the dial, ahead of the connection and its stream
+    session.control.send(ClientPacket::TcpConnect { id: 1, remote: site.local_addr().unwrap() }).await;
+    session.control.send(ClientFrame::TcpWindow { id: 2, socket: 0, bytes: Some(1000) }).await;
+    assert_eq!(session.reply().await, RelayPacket::Ok { id: 2 });
+    let RelayPacket::Socket { socket, .. } = session.reply().await else { panic!("no socket") };
+    let mut stream = session.stream(Opened::Bi, socket).await;
+    let (mut peer, _) = site.accept().await.unwrap();
+    peer.write_all(&[7; 1001]).await.unwrap();
+    timeout(WAIT, stream.recv.read_exact(&mut [0; 1000])).await.expect("the bytes in time").unwrap();
+    let more = timeout(Duration::from_millis(200), stream.recv.read_u8()).await;
+    assert!(more.is_err(), "the relay wrote past the byte: {more:?}");
+}
+
+#[tokio::test]
+async fn a_download_that_waited_at_a_byte_goes_on_no_faster_than_its_pace() {
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = open().await;
+    session.control.send(ClientPacket::TcpConnect { id: 1, remote: site.local_addr().unwrap() }).await;
+    let RelayPacket::Socket { socket, .. } = session.reply().await else { panic!("no socket") };
+    let mut stream = session.stream(Opened::Bi, socket).await;
+    let (mut peer, _) = site.accept().await.unwrap();
+
+    session.control.send(ClientPacket::Pace { id: 2, group: 1, bytes_per_second: 40_000, sockets: vec![socket] }).await;
+    assert_eq!(session.reply().await, RelayPacket::Ok { id: 2 });
+    session.control.send(ClientFrame::TcpWindow { id: 3, socket, bytes: Some(1000) }).await;
+    assert_eq!(session.reply().await, RelayPacket::Ok { id: 3 });
+    peer.write_all(&[7; 21_000]).await.unwrap();
+    timeout(WAIT, stream.recv.read_exact(&mut [0; 1000])).await.expect("the bytes in time").unwrap();
+
+    let started = Instant::now();
+    session.control.send(ClientFrame::TcpWindow { id: 4, socket, bytes: None }).await;
+    assert_eq!(session.reply().await, RelayPacket::Ok { id: 4 });
+    timeout(WAIT, stream.recv.read_exact(&mut [0; 20_000])).await.expect("the bytes in time").unwrap();
+    // half a second, less the tenth it may make up for at once and the last turn, which is paid for afterwards
+    assert!(started.elapsed() > Duration::from_millis(300), "20,000 bytes came within {:?}", started.elapsed());
 }
 
 #[tokio::test]

@@ -227,6 +227,8 @@ struct InboundState {
     /// No chunk is taken any more: the client finished or reset the stream, the relay reset it, its reader went, or
     /// the session ended.
     ended: bool,
+    /// The client reset the stream or the session ended, before a FIN: more may have been to come.
+    cut: bool,
     waker: Option<Waker>,
 }
 
@@ -299,6 +301,15 @@ impl Inbound {
             waker.wake();
         }
         open
+    }
+
+    /// Ends the stream with no FIN of the client's: its reader gets what it holds, and then an error.
+    fn cut(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.cut |= !state.ended;
+        }
+        self.end(false);
     }
 }
 
@@ -626,9 +637,9 @@ impl Drop for MuxSend {
     }
 }
 
-/// What the client sends on one mux stream. FIN, RESET and the end of the session all read as the end of the stream.
-/// On a stream whose OPEN gave the client a window (`credit` is set), each chunk read whole is credited for what it
-/// counted. A reset of the relay's drops what the stream held and reads as its end too.
+/// What the client sends on one mux stream. Its FIN reads as the end of the stream, and its RESET or the end of the
+/// session as an error, behind what came. On a stream whose OPEN gave the client a window (`credit` is set), each chunk
+/// read whole is credited for what it counted. A reset of the relay's drops what the stream held and reads as its end.
 pub(crate) struct MuxRecv {
     id: u32,
     inbound: Arc<Inbound>,
@@ -657,7 +668,7 @@ impl AsyncRead for MuxRecv {
             let mut state = this.inbound.state.lock().unwrap();
             let Some(front) = state.chunks.front_mut() else {
                 if state.ended {
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(if state.cut { Err(io::ErrorKind::ConnectionReset.into()) } else { Ok(()) });
                 }
                 state.waker = Some(cx.waker().clone());
                 return Poll::Pending;
@@ -1105,7 +1116,7 @@ async fn reader_task<S>(
                 // Both sides. A UDP stream toward the client has no inbound entry, only a send state.
                 let entry = inbound.lock().unwrap().get(&id).cloned();
                 if let Some(entry) = entry {
-                    entry.end(false);
+                    entry.cut();
                 }
                 let state = send_states.lock().unwrap().get(&id).cloned();
                 if let Some(state) = state {
@@ -1141,7 +1152,7 @@ async fn reader_task<S>(
     }
     let streams: Vec<_> = inbound.lock().unwrap().drain().map(|(_, entry)| entry).collect();
     for entry in streams {
-        entry.end(false);
+        entry.cut();
     }
     let states: Vec<_> = send_states.lock().unwrap().values().cloned().collect();
     for state in states {
@@ -2061,7 +2072,7 @@ mod tests {
 
                 assert_eq!(resets_within(&mut client, Duration::from_millis(50)).await, [ended]);
                 assert_eq!(pool.used.load(Ordering::Relaxed), 416 * K);
-                assert_eq!(ended_recv.read(&mut [0; 1]).await.unwrap(), 0);
+                assert_eq!(ended_recv.read(&mut [0; 1]).await.is_ok_and(|read| read == 0), end == kind::FIN);
                 recv.read_exact(&mut vec![0; 416 * K]).await.unwrap();
             }
         })
@@ -2087,7 +2098,7 @@ mod tests {
 
                 assert_eq!(transport.reset_largest_holder(), Some(true));
                 assert!(send.carrier_reset().now_or_never().is_some(), "the relay's reset left it pending");
-                assert_eq!(recv.read(&mut [0; 1]).await.unwrap(), 0);
+                assert_eq!(recv.read(&mut [0; 1]).await.is_ok_and(|read| read == 0), end == kind::FIN);
             }
 
             let (transport, client) = ws_pair().await;

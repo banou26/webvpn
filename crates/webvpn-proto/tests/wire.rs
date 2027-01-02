@@ -137,13 +137,21 @@ fn relay_packet(name: &str) -> RelayPacket {
 #[test]
 fn client_frames_match_the_vectors_both_ways() {
     let vectors = vectors("client");
-    assert_eq!(vectors.len(), 21);
+    assert_eq!(vectors.len(), 24);
     for (name, bytes) in vectors {
-        let (packet, original) = if name == "tcp-stop" {
-            (ClientFrame::TcpStop { id: 18, socket: 5 }, ClientPacket::Unknown { kind: 0x15, id: Some(18) })
-        } else {
-            let packet = client_packet(name);
-            (ClientFrame::Packet(packet.clone()), packet)
+        let unknown = |kind, id| ClientPacket::Unknown { kind, id: Some(id) };
+        let (packet, original) = match name {
+            "tcp-stop" => (ClientFrame::TcpStop { id: 18, socket: 5 }, unknown(0x15, 18)),
+            // over 2^31, which a signed number does not hold
+            "tcp-window" => {
+                (ClientFrame::TcpWindow { id: 19, socket: 5, bytes: Some(4_000_000_000) }, unknown(0x16, 19))
+            }
+            "tcp-window-none" => (ClientFrame::TcpWindow { id: 20, socket: 5, bytes: None }, unknown(0x16, 20)),
+            // over 2^32
+            "tcp-close-after" => {
+                (ClientFrame::TcpCloseAfter { id: 11, socket: 5, bytes: 5_000_000_000 }, client_packet("tcp-close"))
+            }
+            name => (ClientFrame::Packet(client_packet(name)), client_packet(name)),
         };
         let mut written = Vec::new();
         packet.encode(&mut written);

@@ -150,6 +150,9 @@ pub trait SendHalf: AsyncWrite + Unpin + Send + 'static {
 /// any other with [`refuse_stream`](Transport::refuse_stream).
 pub trait Transport: Send + Sync + 'static {
     type Send: SendHalf;
+    /// A read must fail where the client reset the stream or the session ended. An end tells the relay that the client
+    /// finished the stream, and a TCP socket's upload is whole then, also short of what the client's close counted.
+    ///
     /// A stream the relay reads a UDP socket's packets from, which is the one [`open_udp_bi`](Transport::open_udp_bi)
     /// gives or [`accept_uni`](Transport::accept_uni) returns, should return `Pending` from a read only when nothing is
     /// left to read, as a QUIC stream does: its reader yields to the socket's sender for 25 ms at most between two such

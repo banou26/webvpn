@@ -115,9 +115,10 @@ pub trait Session: Send + Sync + 'static {
     /// answer to its close or by `Closed`, or that its opening failed, by the `Error` that answers the request, except
     /// for a TCP connection closed with `TcpClose` before the server delivered the client's upload to the peer through
     /// its end: the server first delivers the rest of that upload to the peer, which may keep it waiting for 5 seconds
-    /// in all, and drops the permit after the drain and the stream's finish. With `SOCKET_END`, the permit covers the
-    /// wait for a TCP or UDP stream's finish, at most one second. Otherwise, as for a connection that both sides
-    /// ended, or for every socket of a session that ends, it is dropped when the socket's task ends.
+    /// in all, and for one more where it still sends, or sent what the client did not read, and drops the permit after
+    /// the drain and the stream's finish. With `SOCKET_END`, the permit covers the wait for a TCP or UDP stream's
+    /// finish, at most one second. Otherwise, as for a connection that both sides ended, or for every socket of a
+    /// session that ends, it is dropped when the socket's task ends.
     type Permit: Send + 'static;
 
     /// The client presented `credential`. `Ok` gives the session that identity from now on: what it may open and how

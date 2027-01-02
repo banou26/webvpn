@@ -1202,6 +1202,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_window_holds_a_download_and_a_close_waits_for_the_bytes_it_counts_with_no_agreement() {
+        let served = served(local(), Config::default());
+        let (connection, mut control) = served.open().await;
+        let listen = ClientPacket::TcpListen { id: 1, local: loopback() };
+        let RelayPacket::Socket { socket: listener, local, .. } = control.ask(listen).await else {
+            panic!("the listen failed")
+        };
+        let mut peer = within(tokio::net::TcpStream::connect(local)).await.unwrap();
+        let RelayPacket::Accepted { socket, .. } = control.next().await else { panic!("no accepted socket") };
+        // a client may name a byte as soon as it hears of the socket, before it takes the stream
+        let window = |id, socket, bytes| ClientFrame::TcpWindow { id, socket, bytes };
+        assert_eq!(control.ask(window(2, socket, Some(4))).await, RelayPacket::Ok { id: 2 });
+        peer.write_all(b"partrest").await.unwrap();
+        let (mut upload, mut download) = socket_stream(&connection, socket).await;
+        let mut bytes = [0; 4];
+        within(download.read_exact(&mut bytes)).await.unwrap();
+        assert_eq!(&bytes, b"part");
+        let more = timeout(Duration::from_millis(200), download.read(&mut bytes)).await;
+        assert!(more.is_err(), "the relay wrote past the byte: {more:?}");
+        assert_eq!(control.ask(window(3, socket, None)).await, RelayPacket::Ok { id: 3 });
+        within(download.read_exact(&mut bytes)).await.unwrap();
+        assert_eq!(&bytes, b"rest");
+
+        within(upload.write_all(b"head")).await.unwrap();
+        let close = ClientFrame::TcpCloseAfter { id: 4, socket, bytes: 8 };
+        assert_eq!(control.ask(close).await, RelayPacket::Ok { id: 4 });
+        // longer than a close with no count waits
+        tokio::time::sleep(DRAIN_QUIET + Duration::from_millis(500)).await;
+        within(upload.write_all(b"tail")).await.unwrap();
+        let mut whole = Vec::new();
+        within(peer.read_to_end(&mut whole)).await.unwrap();
+        assert_eq!(whole, b"headtail");
+
+        assert_eq!(control.ask(window(5, 1000, Some(1))).await, RelayPacket::Ok { id: 5 }, "a socket that is gone");
+        assert_eq!(code(&control.ask(window(6, listener, Some(1))).await), (6, ErrorCode::UNKNOWN_SOCKET));
+    }
+
+    #[tokio::test]
+    async fn an_upload_short_of_the_count_of_its_close_ends_in_a_reset_unless_the_client_finished_it() {
+        let listener = TcpListener::bind(loopback()).await.unwrap();
+        let served = served(local(), Config::default());
+        let (connection, mut control) = served.open().await;
+        for finished in [false, true] {
+            let socket = tcp_connect(&mut control, 1, listener.local_addr().unwrap()).await;
+            let (mut peer, _) = within(listener.accept()).await.unwrap();
+            let (mut upload, _download) = socket_stream(&connection, socket).await;
+            within(upload.write_all(b"head")).await.unwrap();
+            within(peer.read_exact(&mut [0; 4])).await.unwrap();
+            let close = ClientFrame::TcpCloseAfter { id: 2, socket, bytes: 8 };
+            assert_eq!(control.ask(close).await, RelayPacket::Ok { id: 2 });
+            match finished {
+                true => within(upload.finish()).await.unwrap(),
+                false => upload.reset(VarInt::from_u32(0)).unwrap(),
+            }
+            let end = within(peer.read(&mut [0; 4])).await;
+            assert_eq!(end.is_ok_and(|read| read == 0), finished, "finished: {finished}");
+        }
+    }
+
+    #[tokio::test]
     async fn socket_end_finishes_tcp_and_udp_on_close_but_a_peer_reset_still_fails_the_stream() {
         let listener = TcpListener::bind(loopback()).await.unwrap();
         let remote = listener.local_addr().unwrap();

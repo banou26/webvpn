@@ -108,6 +108,7 @@ Feature bits a relay sets:
 | 5 | `PACE` | `Pace` |
 | 6 | `SOCKET_END` | The client can read closed TCP and UDP streams to the end and receive `PeerReset`. |
 | 7 | `TCP_STOP` | `TcpStop` when both hellos set `SOCKET_END`. |
+| 8 | `TCP_WINDOW` | `TcpWindow` |
 
 A client sends a request only when the relay set its bit. Unknown bits are ignored.
 
@@ -120,10 +121,11 @@ A client sends a request only when the relay set its bit. Unknown bits are ignor
 | `0x03` | `Pace` | `group u32`, `bytes_per_second u32`, `sockets`, the rest: the `u32` id of each | `Ok` |
 | `0x10` | `TcpConnect` | `remote Address` | `Socket` |
 | `0x11` | `TcpConnectName` | `port u16`, `query`, the rest: a whole DNS message asking for A records | `Socket` |
-| `0x12` | `TcpClose` | `socket u32` | `Ok` |
+| `0x12` | `TcpClose` | `socket u32`, then `bytes u64` or nothing | `Ok` |
 | `0x13` | `TcpReset` | `socket u32` | `Ok` |
 | `0x14` | `TcpSetOption` | `socket u32`, `TcpOption` | `Ok` |
 | `0x15` | `TcpStop` | `socket u32` | `Ok` |
+| `0x16` | `TcpWindow` | `socket u32`, then `bytes u32` or nothing | `Ok` |
 | `0x20` | `TcpListen` | `local Address` | `Socket` |
 | `0x21` | `TcpUnlisten` | `socket u32` | `Ok` |
 | `0x30` | `UdpBind` | `local Address` | `Socket` |
@@ -201,8 +203,9 @@ A client ignores `Closed` for a socket id it does not hold: a socket that fails 
 
 A socket counts toward the relay's limits until the answer to the request that closes it, or until `Closed`, so a
 client at a limit may open its next socket once it read either. A TCP socket closed with `TcpClose` still counts
-while the relay passes on the last bytes of the upload. The peer may keep the relay waiting for 5 seconds in all,
-and is reset then. A client that must open its next socket at once sends `TcpReset`.
+until the peer has the last bytes of the upload, for which it may keep the relay waiting for 5 seconds in all, and for
+one more where it still sends, or sent what the client did not read. A client that must open its next socket at once
+sends `TcpReset`.
 
 A relay may reset a socket's stream when it holds more of its clients' upload unread than it allows, and close the
 session with `HELD_UPLOAD` when the session keeps more room for unread upload than its share while the relay is short
@@ -231,6 +234,16 @@ socket id is complete; a client discards such a stream.
 - `Ok` means the relay accepted the stop. The end of the stream may arrive before or after it. Stops for a
   finished download or a socket already gone also get `Ok`. A socket of another kind gets `UNKNOWN_SOCKET`.
   Without `SOCKET_END` in both hellos the relay answers `UNSUPPORTED`.
+- `TcpWindow` names the byte the relay writes the socket's stream up to, so that a client can leave a download unread
+  without filling the window its other streams share. `bytes` counts the bytes after the socket id, modulo
+  4294967296, as `PeerReset` counts them. The relay waits at that byte until the client names another. It compares
+  `bytes` with what it wrote: a number less than 2147483648 past that is ahead, and any other stops the stream where
+  it is. Bytes already in flight still arrive, as may up to 65536 that the relay had begun to send.
+- Without `bytes` the relay writes on with no such byte, which is how every socket starts. The speed a `Pace` set stays.
+- The peer's end, or its reset, reaches the client as soon as the relay wrote all that came ahead of it. A `TcpStop`, a
+  `TcpClose` and a `TcpReset` do not wait for another byte.
+- `Ok` answers a `TcpWindow` also for a socket already gone. A socket of another kind gets `UNKNOWN_SOCKET`. A client
+  over the mux needs no `TcpWindow`, since its `CREDIT` holds each stream back there.
 - A peer that resets the connection makes the relay reset its side of the stream with code 1. With `SOCKET_END` in both
   hellos the relay may also send `PeerReset` after `Socket` or `Accepted` on the control stream. Its `bytes` counts
   the bytes the relay wrote to the socket's stream after the id, modulo 4294967296. The relay gives the client time
@@ -241,16 +254,29 @@ socket id is complete; a client discards such a stream.
   4294967296 bytes ahead, keep reading until the stream resets.
 - `TcpClose` ends the socket in order. `TcpReset` ends it with a reset toward the peer and drops what was not sent.
   Both are answered `Ok`. For a socket that is closed already, or gone, they do nothing.
+- After a `TcpClose` the relay passes on what the client had sent, and keeps the connection until the peer's system
+  has acknowledged it: ended sooner, a connection whose peer still sends loses the end of the upload. The peer may keep
+  the relay waiting for 5 seconds in all. It is reset when the relay still has bytes to write then. When all are
+  written, the relay's system goes on with them alone. A peer that sends again meanwhile is reset and loses the rest,
+  and so may be one that sent what the client did not read.
+- The relay also passes on what still comes behind the `TcpClose`, until nothing came for one second, or for less before
+  the first of it where the round trip is short. Then the peer reads a clean end.
+- In `bytes` a client can say how many bytes it wrote on its side of the stream before the `TcpClose`. There is no id on
+  that side. Then that wait begins only once so many came, however late they do. Should some never come, the relay
+  resets the peer, which would else take a cut upload for a whole one: when the client resets the stream, or when it
+  sends nothing on any stream for 12 to 24 seconds. An upload that the client finishes is whole, whatever `bytes` says.
+- The relay may read a reset of the stream ahead of the `TcpClose`, and the peer then reads a clean end. So a client whose
+  peer has to hear of a cut upload resets the stream only once it has the `Ok`.
+- No feature bit tells whether a relay reads `bytes`: one that does not ignores them.
 - The reply to `TcpClose` confirms the request. A client that needs confirmation of delivery waits for the
   peer's acknowledgement before sending `TcpStop` or `TcpClose`. A peer that keeps sending as the socket
-  closes can lose the end of the upload. The relay also stops waiting for the client's bytes after a gap
-  of one second, sooner if none have arrived yet and the round trip is short.
+  closes can lose what its system took and its application has not read yet.
 - On a client close or reset, the relay ends its side of the stream with a reset of code 0 over WebTransport, or
   with `FIN` over the mux. With `SOCKET_END` in both hellos the relay may finish the WebTransport stream in order
   instead. The client reads the stream to its end as soon as it asks to close. The reply and the end may arrive in
   either order. A `TcpReset` still resets the TCP connection to the peer.
 - When the session ends, the relay closes its connections in order, also those it still delivers to after a
-  `TcpClose`: a peer reads a clean end, though what the relay had not delivered by then never reaches it.
+  `TcpClose`: a peer may read a clean end, though what the relay had not delivered by then never reaches it.
 
 | `TcpOption` tag | Name | Value |
 | --- | --- | --- |

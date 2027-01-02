@@ -143,6 +143,11 @@ impl Uploads {
         self.reads.wake.notify_one();
     }
 
+    /// How many bytes the relay read of the session's client so far, on all its streams.
+    pub(crate) fn read(&self) -> u64 {
+        self.reads.read.load(Ordering::Relaxed)
+    }
+
     /// `recv`, the stream of a TCP socket or an IP tunnel, whose reader the watch follows.
     pub(crate) fn watch<R: AsyncRead + Unpin + Send + 'static>(&self, recv: R) -> Watched<R> {
         let mark = Arc::new(Mark::default());

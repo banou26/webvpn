@@ -371,7 +371,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
     use tokio_tungstenite::tungstenite::Message;
     use webvpn_proto::mux::{self, kind, stream_type, CONTROL_STREAM};
-    use webvpn_proto::{close, features, ip, ClientPacket, Hello, RelayPacket, UdpOption, UdpPacket};
+    use webvpn_proto::{close, features, ip, ClientFrame, ClientPacket, Hello, RelayPacket, UdpOption, UdpPacket};
 
     use super::*;
     use crate::held;
@@ -479,9 +479,9 @@ mod tests {
             within(self.ws.send(Message::Binary(mux::encode(frame_kind, stream, payload).into()))).await.unwrap();
         }
 
-        async fn send(&mut self, packet: ClientPacket) {
+        async fn send(&mut self, packet: impl Into<ClientFrame>) {
             let mut bytes = Vec::new();
-            packet.encode(&mut bytes);
+            packet.into().encode(&mut bytes);
             self.frame(kind::DATA, CONTROL_STREAM, &bytes).await;
         }
 
@@ -744,6 +744,94 @@ mod tests {
     /// What a CREDIT frame's payload adds to a window.
     fn credit(payload: &[u8]) -> u64 {
         u64::from(u32::from_be_bytes(payload.try_into().unwrap()))
+    }
+
+    // The destination reads about 30 MB/s, so a part of the upload is still in the relay's kernel at the close, beside
+    // what the download that waits for CREDIT left there of the answer.
+    #[tokio::test]
+    async fn a_close_that_counts_the_upload_delivers_it_while_the_answer_waits_for_credit() {
+        const UPLOAD: usize = 2 << 20;
+        const FRAME: usize = 16 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+        let (socket, stream, mut window, _) = client.tcp_connect(listener.local_addr().unwrap()).await;
+        let (mut from, mut to) = within(listener.accept()).await.unwrap().0.into_split();
+        let answering = tokio::spawn(async move {
+            let _ = to.write_all(&answer(4 * STREAM_WINDOW)).await;
+            to
+        });
+        let destination = tokio::spawn(async move {
+            let (mut got, mut buf) = (0, vec![0; 64 * 1024]);
+            loop {
+                sleep(Duration::from_millis(2)).await;
+                match from.read(&mut buf).await {
+                    Ok(n @ 1..) => got += n,
+                    // on macOS the reset that answers what it still sends hides the end of an upload it has all of
+                    Ok(0) | Err(_) => return got,
+                }
+            }
+        });
+
+        let mut sent = 0;
+        while sent < UPLOAD {
+            if window >= FRAME as u64 {
+                client.frame(kind::DATA, stream, &[3; FRAME]).await;
+                (sent, window) = (sent + FRAME, window - FRAME as u64);
+            } else if let (kind::CREDIT, on, amount) = within(client.raw()).await {
+                window += if on == stream { credit(&amount) } else { 0 };
+            }
+        }
+        client.send(ClientFrame::TcpCloseAfter { id: 2, socket, bytes: UPLOAD as u64 }).await;
+        assert_eq!(within(destination).await.unwrap(), UPLOAD);
+        answering.abort();
+    }
+
+    #[tokio::test]
+    async fn of_a_stream_s_ends_only_a_reset_short_of_the_count_of_its_close_resets_the_destination() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = relay(Config::default());
+        let cases: [(u64, &[u8]); 4] =
+            [(8, &[kind::RESET]), (8, &[kind::FIN]), (8, &[kind::FIN, kind::RESET]), (4, &[kind::RESET])];
+        for (bytes, ends) in cases {
+            let mut client = connect_holding(&relay, 1 << 16).await;
+            client.hello().await;
+            let (socket, stream, ..) = client.tcp_connect(listener.local_addr().unwrap()).await;
+            let (mut destination, _) = within(listener.accept()).await.unwrap();
+            client.frame(kind::DATA, stream, b"head").await;
+            client.send(ClientFrame::TcpCloseAfter { id: 2, socket, bytes }).await;
+            while client.next().await != Received::Control(RelayPacket::Ok { id: 2 }) {}
+            for end in ends {
+                client.frame(*end, stream, &[]).await;
+            }
+            let mut read = Vec::new();
+            let ended = within(destination.read_to_end(&mut read)).await;
+            let whole = bytes == 4 || ends[0] == kind::FIN;
+            assert_eq!(ended.is_ok(), whole, "{ended:?} behind {bytes} counted and the frames {ends:?}");
+            assert_eq!(read, b"head");
+        }
+    }
+
+    // All of the upload is in the relay's kernel, and its destination reads nothing, so the relay holds the connection
+    // for its whole limit. A client may open 100 streams, and must not wait for that.
+    #[tokio::test]
+    async fn the_stream_of_a_closed_socket_ends_while_its_destination_still_takes_the_upload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = relay(Config::default());
+        let (address, _serving) = start(&relay, Options::default()).await;
+        let mut client = connect(address).await;
+        client.hello().await;
+        let (socket, stream, ..) = client.tcp_connect(listener.local_addr().unwrap()).await;
+        let _destination = within(listener.accept()).await.unwrap();
+        for _ in 0..20 {
+            client.frame(kind::DATA, stream, &[3; 15 * 1024]).await;
+        }
+        client.send(ClientFrame::TcpCloseAfter { id: 2, socket, bytes: 300 * 1024 }).await;
+        let closed = Instant::now();
+        while !matches!(client.raw().await, (kind::FIN, on, _) if on == stream) {}
+        assert!(closed.elapsed() < Duration::from_secs(3), "the stream ended {:?} behind the close", closed.elapsed());
     }
 
     // The relay's write to the destination fails while its download waits on a client that sends no CREDIT, so the

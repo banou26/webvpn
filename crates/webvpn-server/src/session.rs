@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{self, AbortHandle, JoinError, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -85,11 +85,15 @@ pub(crate) struct Place<P> {
     _permit: P,
     pace: Option<Arc<Pace>>,
     stop_download: Option<CancellationToken>,
+    /// The byte the relay writes a TCP socket's stream up to, as the client named it last. `None` is no such byte.
+    pub window: watch::Sender<Option<u32>>,
+    /// How many bytes the client wrote on a TCP socket's stream before its close, where that said so, and 0 elsewhere.
+    pub upload: u64,
 }
 
 impl<P> Place<P> {
     pub(crate) fn new(kind: SocketKind, permit: P) -> Self {
-        Self { kind, _permit: permit, pace: None, stop_download: None }
+        Self { kind, _permit: permit, pace: None, stop_download: None, window: watch::Sender::default(), upload: 0 }
     }
 }
 
@@ -283,7 +287,15 @@ pub(crate) async fn run<T: Transport, S: Session>(
                     Ok(Some(ClientFrame::TcpStop { id, socket })) => {
                         state.handle.reply(state.handle.stop_download(id, socket)).await;
                     }
+                    Ok(Some(ClientFrame::TcpWindow { id, socket, bytes })) => {
+                        state.handle.reply(state.handle.set_window(id, socket, bytes)).await;
+                    }
                     Ok(Some(frame)) => {
+                        if let ClientFrame::TcpCloseAfter { socket, bytes, .. } = frame {
+                            if let Some(place) = state.handle.places.lock().unwrap().get_mut(&socket) {
+                                place.upload = bytes;
+                            }
+                        }
                         if let Err(closing) = state.dispatch(frame.into_packet()).await {
                             break closing;
                         }
@@ -505,6 +517,18 @@ impl<T: Transport, S: Session> SessionHandle<T, S> {
         };
         if let Some(stop) = stop {
             stop.cancel();
+        }
+        RelayPacket::Ok { id }
+    }
+
+    /// Has the download of `socket` go up to byte `bytes`, or on without such a byte. It does not wait in the socket's
+    /// queue of requests, so it is never `BUSY`.
+    pub(crate) fn set_window(&self, id: u32, socket: u32, bytes: Option<u32>) -> RelayPacket {
+        if let Some(place) = self.places.lock().unwrap().get(&socket) {
+            if place.kind != SocketKind::Tcp {
+                return error(id, Refusal::new(ErrorCode::UNKNOWN_SOCKET, "no TCP socket has this id"));
+            }
+            place.window.send_replace(bytes);
         }
         RelayPacket::Ok { id }
     }
@@ -1580,7 +1604,8 @@ mod tests {
         for (listen, auth, offered) in offers {
             let config = Config { agent: "relay under test".into(), listen, ..Config::default() };
             let harness = Harness::start(config, auth, UdpCarrier::Bidi).await;
-            assert_eq!(harness.hello, Hello::new(offered | features::SOCKET_END | features::TCP_STOP, "relay under test"));
+            let always = features::SOCKET_END | features::TCP_STOP | features::TCP_WINDOW;
+            assert_eq!(harness.hello, Hello::new(offered | always, "relay under test"));
         }
     }
 

@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Result};
 use tokio::io::{duplex, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::{timeout, Instant};
-use webvpn_proto::{ClientPacket, ErrorCode, RelayFrame, RelayPacket};
+use webvpn_proto::{ClientFrame, ErrorCode, RelayFrame, RelayPacket};
 
 use crate::policy::Refusal;
 use crate::transport::{SendHalf, Transport};
@@ -381,9 +381,9 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    pub(crate) async fn send(&mut self, packet: ClientPacket) {
+    pub(crate) async fn send(&mut self, packet: impl Into<ClientFrame>) {
         let mut frame = Vec::new();
-        packet.encode(&mut frame);
+        packet.into().encode(&mut frame);
         self.write(&frame).await;
     }
 
