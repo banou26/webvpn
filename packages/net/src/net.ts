@@ -62,8 +62,8 @@ const resolve = async (provider: Provider, host: string, type: 'A' | 'AAAA' = 'A
 /**
  * Connects to the first address of a host name, of the family asked for as Node takes it: 4, 6, 'IPv4' or 'IPv6'. The
  * relay looks a name up for its IPv4 address alone, so the IPv6 one is looked up here, also for a name with no other
- * when no family was asked for. Nor does the relay tell a name with no address from a lookup that failed, so with family
- * 4 a name it found no address for is looked up here again.
+ * when no family was asked for. Older relays, `webvpnd` 0.7.0 among them, do not tell a name with no address from a
+ * lookup that failed, so with family 4 a name the relay found no address for is looked up here again.
  */
 const connectName = async (provider: Provider, name: string, port: number, family: unknown) => {
   if (family !== 6 && family !== 'IPv6') {

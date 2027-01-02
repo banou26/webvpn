@@ -54,7 +54,7 @@ impl ErrorCode {
     pub const ADDRESS_NOT_AVAILABLE: Self = Self(22);
     /// The name has no address.
     pub const NAME_NOT_FOUND: Self = Self(23);
-    /// The resolver did not answer.
+    /// The resolver did not answer, or could not look the name up. A later try may pass.
     pub const LOOKUP_FAILED: Self = Self(24);
     /// The message says what happened.
     pub const OTHER: Self = Self(u16::MAX);

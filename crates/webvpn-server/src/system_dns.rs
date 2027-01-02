@@ -9,7 +9,6 @@ const NOERROR: u8 = 0;
 const FORMERR: u8 = 1;
 const NXDOMAIN: u8 = 3;
 const NOTIMP: u8 = 4;
-const REFUSED: u8 = 5;
 
 const A: u16 = 1;
 const AAAA: u16 = 28;
@@ -39,8 +38,9 @@ pub(crate) fn answer(query: &[u8], addresses: impl FnOnce(&str) -> io::Result<Ve
     if class != IN || (kind != A && kind != AAAA) {
         return reply(query, NOTIMP, Some(question), &[]);
     }
-    let Some(name) = name(question) else { return reply(query, REFUSED, Some(question), &[]) };
-    let Ok(found) = addresses(&name) else { return reply(query, NXDOMAIN, Some(question), &[]) };
+    let Some(found) = name(question).and_then(|name| addresses(&name).ok()) else {
+        return reply(query, NXDOMAIN, Some(question), &[]);
+    };
     let mut records = Vec::new();
     for address in found.into_iter().map(|address| address.to_canonical()) {
         if address.is_ipv4() == (kind == A) && !records.contains(&address) {
@@ -311,13 +311,13 @@ mod tests {
     }
 
     #[test]
-    fn a_name_the_system_cannot_be_asked_is_refused() {
+    fn a_name_no_host_can_have_is_nxdomain_and_never_asked() {
         let labels: [&[u8]; 7] = [b"a.b", b"a\0b", b"a b", b"a%b", b"a:b", b"a\\b", b"a\x80b"];
         let mut questions = labels.map(|label| labelled(&[label, b"example"], A, IN)).to_vec();
         questions.push(labelled(&[], A, IN));
         for asked in questions {
             let reply = answer(&query(4, RD, &asked), never);
-            assert_eq!(reply, [header(4, RD, REFUSED, 1, 0), asked.clone()].concat(), "{asked:?}");
+            assert_eq!(reply, [header(4, RD, NXDOMAIN, 1, 0), asked.clone()].concat(), "{asked:?}");
         }
     }
 

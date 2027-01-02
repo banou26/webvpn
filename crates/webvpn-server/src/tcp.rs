@@ -162,7 +162,11 @@ async fn resolve<T: Transport, S: Session>(
     };
     session.relay.metrics.count(if answer.is_some() { Counter::DnsAnswered } else { Counter::DnsFailed });
     let answer = answer.ok_or(Refusal::new(ErrorCode::LOOKUP_FAILED, "the resolver did not answer"))?;
-    let address = first_a_record(&answer).ok_or(Refusal::new(ErrorCode::NAME_NOT_FOUND, "the name has no address"))?;
+    let address = first_a_record(&answer).ok_or_else(|| match answer.get(3).map(|flags| flags & 0x0f) {
+        // NOERROR and NXDOMAIN
+        Some(0 | 3) => Refusal::new(ErrorCode::NAME_NOT_FOUND, "the name has no address"),
+        _ => Refusal::new(ErrorCode::LOOKUP_FAILED, "the resolver could not look the name up"),
+    })?;
     Ok(SocketAddr::from((address, port)))
 }
 
@@ -1485,7 +1489,7 @@ pub(crate) mod tests {
     }
 
     /// A DNS server's answer by the first letter of the name asked: `l` with an A record of 127.0.0.1, `e` with no
-    /// record, and any other cut short, which the server does not give over TCP.
+    /// record, `f` with SERVFAIL, and any other cut short, which the server does not give over TCP.
     fn by_name(_: usize, query: &[u8]) -> Vec<Vec<u8>> {
         let mut answer = query.to_vec();
         answer[2] |= 0x80;
@@ -1495,6 +1499,7 @@ pub(crate) mod tests {
                 answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
             }
             b'e' => {}
+            b'f' => answer[3] |= 2,
             _ => answer[2] |= 0x02,
         }
         vec![answer]
@@ -1516,11 +1521,13 @@ pub(crate) mod tests {
         within(listener.accept()).await.unwrap();
         let (no_address, ..) = start(&session, &mut replies, 2, name(2, "empty.example")).await;
         assert_eq!(code(&no_address), (2, ErrorCode::NAME_NOT_FOUND));
-        let (failed, ..) = start(&session, &mut replies, 3, name(3, "cut.example")).await;
-        assert_eq!(code(&failed), (3, ErrorCode::LOOKUP_FAILED));
+        for (id, asked) in [(3, "failed.example"), (4, "cut.example")] {
+            let (failed, ..) = start(&session, &mut replies, id.into(), name(id, asked)).await;
+            assert_eq!(code(&failed), (id.into(), ErrorCode::LOOKUP_FAILED), "{asked}");
+        }
         let metrics = &session.relay.metrics;
-        assert_eq!((metrics.get(Counter::DnsAnswered), metrics.get(Counter::DnsFailed)), (2, 1));
-        assert_eq!(server.queries().len(), 3);
+        assert_eq!((metrics.get(Counter::DnsAnswered), metrics.get(Counter::DnsFailed)), (3, 1));
+        assert_eq!(server.queries().len(), 4);
     }
 
     // A listener with no room left in its accept queue drops a further connection's handshake, which then waits.

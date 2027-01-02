@@ -48,7 +48,7 @@ export const ErrorCode = {
   ADDRESS_NOT_AVAILABLE: 22,
   /** The name has no address. */
   NAME_NOT_FOUND: 23,
-  /** The resolver did not answer. */
+  /** The resolver did not answer, or could not look the name up. A later try may pass. */
   LOOKUP_FAILED: 24,
   /** The message says what happened. */
   OTHER: 0xffff,

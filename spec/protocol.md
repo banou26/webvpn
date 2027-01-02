@@ -175,7 +175,7 @@ Any request may be answered by `Error` instead.
 | 21 | `ADDRESS_IN_USE` | the local address is taken |
 | 22 | `ADDRESS_NOT_AVAILABLE` | the relay cannot bind the local address |
 | 23 | `NAME_NOT_FOUND` | the name has no address |
-| 24 | `LOOKUP_FAILED` | the resolver did not answer |
+| 24 | `LOOKUP_FAILED` | the resolver did not answer, or could not look the name up; a later try may pass |
 | 65535 | `OTHER` | the message says what happened |
 
 A client keeps a code it does not know and treats it as `OTHER`.
