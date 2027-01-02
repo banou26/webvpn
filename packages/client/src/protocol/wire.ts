@@ -9,6 +9,12 @@ export class ProtocolError extends Error {
 /** A socket address. `ip` holds 4 bytes for IPv4 or 16 for IPv6. */
 export type Address = { ip: Uint8Array, port: number }
 
+/** `port`, where setUint16 keeps only the low 16 bits: port 65616 would reach port 80. */
+export const wholePort = (port: number) => {
+  if (!(port >= 0 && port < 65536)) throw new TypeError(`a port is a number from 0 to 65535, not ${port}`)
+  return port
+}
+
 export const addressFamily = (ip: Uint8Array) => {
   if (ip.byteLength === 4) return 0
   if (ip.byteLength === 16) return 1
@@ -116,7 +122,7 @@ export const writer = (): Writer => {
     },
     address: (address) => {
       if (!address) return self.u8(2)
-      return self.u8(addressFamily(address.ip)).put(address.ip).u16(address.port)
+      return self.u8(addressFamily(address.ip)).put(address.ip).u16(wholePort(address.port))
     },
     setU32: (at, value) => {
       view.setUint32(at, value)

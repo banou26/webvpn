@@ -36,10 +36,10 @@ export type UdpDatagram = { remote: Address, data: Uint8Array }
  * `readable` gives each datagram the relay received for the socket. Datagrams wait for the reader up to 4 MiB for
  * the socket and 32 MiB for the session, and past that are dropped. `writable` sends a datagram to `remote`, or to
  * the connected peer when `remote` is absent; it never waits, and drops a datagram the carrier cannot take now, as a
- * network would. A datagram over 65536 bytes fails its write with a `WebVpnError`, and since a failed write errors a
- * `WritableStream`, every later write fails too; the socket stays open to read and to close. The socket stops at its
- * own `close()`, at the relay's `Closed` notice, or when the session ends: `readable` ends then, and `closed` resolves
- * with which of the three it was. Cancelling `readable` closes the socket.
+ * network would. A datagram over 65536 bytes fails its write with a `WebVpnError`, and one to a port outside 0 to 65535
+ * with a `TypeError`. Since a failed write errors a `WritableStream`, every later write fails too; the socket stays open
+ * to read and to close. The socket stops at its own `close()`, at the relay's `Closed` notice, or when the session ends:
+ * `readable` ends then, and `closed` resolves with which of the three it was. Cancelling `readable` closes the socket.
  */
 export type UdpSocket = {
   /** The socket's id in its session. */

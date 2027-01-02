@@ -2,7 +2,7 @@ import type { TcpOption, UdpOption } from './options.js'
 import type { Address, Reader, Writer } from './wire.js'
 
 import { putTcpOption, putUdpOption, readTcpOption, readUdpOption } from './options.js'
-import { ProtocolError, reader, sized, writer } from './wire.js'
+import { ProtocolError, reader, sized, wholePort, writer } from './wire.js'
 
 /** The version this package speaks. While the major is 0, peers need the same minor. */
 export const VERSION = { major: 0, minor: 1 } as const
@@ -242,7 +242,7 @@ export const encodeClientPacket = (packet: ClientFrame) => {
       w.u32(packet.id).address(packet.remote)
       break
     case 'tcpConnectName':
-      w.u32(packet.id).u16(packet.port).put(packet.query)
+      w.u32(packet.id).u16(wholePort(packet.port)).put(packet.query)
       break
     case 'tcpClose':
       w.u32(packet.id).u32(packet.socket)

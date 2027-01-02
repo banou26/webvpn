@@ -1714,6 +1714,29 @@ describe('the relay\'s features', () => {
   })
 })
 
+describe('a port outside 0 to 65535', () => {
+  it.for([65616, -1, Number.NaN])('is refused, and not cut to another one (%i)', async (port) => {
+    const { relay, session } = await opened(Feature.DNS | Feature.LISTEN)
+    const attempts: Promise<unknown>[] = [
+      session.tcpConnect({ ...SITE, port }),
+      session.tcpConnect({ name: 'example.com', port }),
+      session.tcpListen({ ...ANY, port }),
+      session.udpBind({ ...ANY, port }),
+    ]
+    for (const attempt of attempts) expect(await outcome(attempt)).toBeInstanceOf(TypeError)
+    await settle()
+    expect(relay.packets).toHaveLength(1)
+  })
+
+  it('fails the write of a datagram to it', async () => {
+    const { relay, session } = await opened()
+    const udp = await bound(relay, session)
+    const writing = udp.writable.getWriter().write({ remote: { ...SITE, port: 65616 }, data: Uint8Array.of(1) })
+    expect(await outcome(writing)).toBeInstanceOf(TypeError)
+    expect(relay.sentDatagrams).toEqual([])
+  })
+})
+
 describe('two sessions', () => {
   it('share nothing', async () => {
     const one = await opened(Feature.AUTH)

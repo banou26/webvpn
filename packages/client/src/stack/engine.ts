@@ -5,6 +5,7 @@ import type { Address } from '../protocol/index.js'
 import { parseIp } from '../address.js'
 import { noop, WebVpnError } from '../context.js'
 import { ErrorCode } from '../protocol/index.js'
+import { wholePort } from '../protocol/wire.js'
 import wasm from './wasm.js'
 
 // the crate's shared buffer: a packet of up to 65535 bytes, or a UDP payload of 65536 behind its address
@@ -215,7 +216,7 @@ export const startEngine = async (tunnel: IpTunnel, connectTimeoutMs: number): P
       const bytes = buffer()
       bytes[offset] = ip.byteLength === 4 ? 0 : 1
       bytes.set(ip, offset + 1)
-      new DataView(bytes.buffer, at + offset + 1 + ip.byteLength, 2).setUint16(0, port)
+      new DataView(bytes.buffer, at + offset + 1 + ip.byteLength, 2).setUint16(0, wholePort(port))
       return offset + 3 + ip.byteLength
     },
     readAddress: (offset) => {

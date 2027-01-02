@@ -1,6 +1,6 @@
 import type { Address } from './wire.js'
 
-import { addressFamily, ProtocolError, reader } from './wire.js'
+import { addressFamily, ProtocolError, reader, wholePort } from './wire.js'
 
 /** The longest payload a `UdpPacket` carries. */
 export const MAX_UDP_PAYLOAD_BYTES = 64 * 1024
@@ -25,7 +25,7 @@ const put = (packet: UdpPacket, out: Uint8Array, from: number) => {
     const { ip, port } = packet.remote
     out[at] = addressFamily(ip)
     out.set(ip, at + 1)
-    view.setUint16(at + 1 + ip.byteLength, port)
+    view.setUint16(at + 1 + ip.byteLength, wholePort(port))
     at += 1 + ip.byteLength + 2
   } else {
     out[at] = 2

@@ -640,6 +640,17 @@ describe('UDP over a tunnel', () => {
     expect(named((await unreached.udpBind(at('0.0.0.0', 6881))).local)).toBe(`${CLIENT}:6881`)
   })
 
+  it('refuses a port outside 0 to 65535, and does not cut it to another one', async () => {
+    const { client } = await internet({ ports: 0 })
+    const socket = await client.udpBind(ANY)
+    const attempts: Promise<unknown>[] = [
+      client.tcpConnect(at(SITE, 65616)),
+      client.udpBind(at('0.0.0.0', 65616)),
+      socket.writable.getWriter().write({ remote: at(SITE, 65616), data: bytes('ping') }),
+    ]
+    for (const attempt of attempts) expect(await outcome(attempt)).toBeInstanceOf(TypeError)
+  })
+
   it('a connected socket sends to its peer and hears only it, until it disconnects', async () => {
     const { client, site } = await internet()
     await echo(site)

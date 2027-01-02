@@ -6,6 +6,7 @@ import type { Buffers } from './tcp.js'
 
 import { noop, WebVpnError } from '../context.js'
 import { ErrorCode } from '../protocol/index.js'
+import { wholePort } from '../protocol/wire.js'
 import { changes, stackError, unmapped } from './engine.js'
 
 const same = (one: Address, other: Address) =>
@@ -28,7 +29,7 @@ export const stackUdpBind = (engine: Engine, port: number, ip: Uint8Array, buffe
   const { calls, kick } = engine
   const error = engine.ended()
   if (error) throw error
-  const id = calls.udp_bind(port, buffers.receive, buffers.send)
+  const id = calls.udp_bind(wholePort(port), buffers.receive, buffers.send)
   if (id < 0) throw stackError(-id)
   const { next, wake } = changes()
   let peer: Address | undefined
@@ -79,7 +80,7 @@ export const stackUdpBind = (engine: Engine, port: number, ip: Uint8Array, buffe
   }, { highWaterMark: 0 })
 
   const writable = new WritableStream<{ remote?: Address, data: Uint8Array }>({
-    // a failed write would error the stream and so fail every later send, which one datagram must not do
+    // what the tunnel cannot carry is dropped: a failed write would error the stream and so fail every later send
     write: ({ remote = peer, data }) => {
       if (done) throw engine.ended() ?? new WebVpnError(ErrorCode.OTHER, 'the socket is closed')
       const max = remote && engine.maxPayload(remote)
