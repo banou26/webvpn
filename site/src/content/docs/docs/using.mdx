@@ -63,7 +63,7 @@ A relay may require a credential. Until the client presents one, the relay answe
 
 A relay may close, once the credential is given up, what the session could not open without it: a listener, a UDP socket or an IP tunnel. Each ends as when the relay closes it: its `closed` resolves with `{ by: 'relay', code: ErrorCode.AUTH_REQUIRED }`. `webvpnd` closes nothing. A relay built on the `webvpn-server` library closes only listeners and tunnels, and only those its rules keep from a session without a credential. They end after `clearAuth()` resolved. A connection the page already took from a listener's `connections` stays open; as at any end of a listener, the client closes those it had not handed out. A page that needs a listener or a tunnel again presents a credential and opens it again.
 
-`session.features` holds the bits of the relay's hello. They include `Feature.LISTEN`, `Feature.DNS`, `Feature.AUTH`, `Feature.AUTH_REQUIRED`, `Feature.IP`, `Feature.PACE`, `Feature.SOCKET_END` and `Feature.TCP_STOP`. A call that needs a feature the relay does not offer rejects with `UNSUPPORTED`, and the client sends nothing.
+`session.features` holds the bits of the relay's hello. They include `Feature.LISTEN`, `Feature.DNS`, `Feature.AUTH`, `Feature.AUTH_REQUIRED`, `Feature.IP`, `Feature.PACE`, `Feature.SOCKET_END`, `Feature.TCP_STOP` and `Feature.TCP_WINDOW`. A call that needs a feature the relay does not offer rejects with `UNSUPPORTED`, and the client sends nothing.
 
 Starting with `@webvpn/client` 0.5.10, the client automatically agrees to `SOCKET_END` over WebTransport when the relay offers it. This lets a browser free the streams of closed connections while the session stays open. It still reports a peer reset as `CONNECTION_RESET` after the last bytes it received. Earlier clients and relays keep their usual close behavior.
 
@@ -96,7 +96,7 @@ const session = await connect({ url, webSocketUrl, sockets: 500 })
 - Chrome 158 and Firefox 161, and later versions, honour it. Both are stable since November 2026. Chrome grants up to 65535 streams, and Firefox up to 10000. A `sockets` of 99 or less changes nothing.
 - Earlier versions, Chrome 157 and Firefox 160 and before, ignore it and throw nothing, so the session keeps its 99 sockets.
 - The check above tells that the browser knows the option, not how many streams it grants, and nothing tells the page how many it granted. A page that needs many sockets on one session tries it in each browser it supports.
-- It does not raise the browser's flow-control window. The connection's window stays as it was: 15 MiB in Chrome, with 6 MiB for each stream, and 24 MiB in Firefox, which raises it by itself under load. A page that reads slower than its sockets receive fills that window, and a new socket then cannot open until the page catches up. More sockets on one connection fill the same window sooner.
+- It does not raise the browser's flow-control window. The connection's window stays as it was: 15 MiB in Chrome, with 6 MiB for each stream, and 24 MiB in Firefox, which raises it by itself under load. On a relay without `Feature.TCP_WINDOW`, a page that [leaves sockets unread](#open-a-tcp-connection) fills that window, and a new socket then cannot open until the page catches up. More sockets on one connection fill the same window sooner.
 - Raise the number with care, and try it in each browser the page supports. It was measured with up to 4095 idle sockets on one session, in Chrome and in Firefox.
 - Safari 27.2 on macOS hands the two options on swapped: the number for bidirectional streams sets the limit for unidirectional ones, and the other way round. It is [WebKit bug 334734](https://bugs.webkit.org/show_bug.cgi?id=334734). `connect` sets both to the same number, so a session gets its sockets there all the same. Safari takes 4096 at most for each.
 - The relay has a ceiling of its own: `webvpnd` holds at most [`WEBVPN_MAX_SOCKETS_PER_SESSION`](/docs/running-a-relay/#limits) sockets for one session, and a relay built on the library at most [`max_sockets_per_session`](/docs/embedding/#config), 4096 by default in both.
@@ -113,7 +113,7 @@ Sockets one session held at once, measured with this version of the client and `
 
 In every run, a session that closed 10 of its sockets then opened 10 more.
 
-A request refused with `NO_STREAM` was not opened: the session holds as many streams as the browser allows it, 99 sockets by default. At that limit the relay answers within about half a second and four round trips. The page makes that request, and opens the next sockets, on another session, or asks for more streams with `sockets` when it opens a session, and keeps the first session for the sockets it holds. A connect that times out while the page's other sockets are busy means the same: the page is behind on reading, and new sockets wait for room in the browser's window.
+A request refused with `NO_STREAM` was not opened: the session holds as many streams as the browser allows it, 99 sockets by default. At that limit the relay answers within about half a second and four round trips. The page makes that request, and opens the next sockets, on another session, or asks for more streams with `sockets` when it opens a session, and keeps the first session for the sockets it holds. On a relay without `Feature.TCP_WINDOW`, a connect that times out while the page's other sockets are busy means the same: the page is behind on reading, and new sockets wait for room in the browser's window.
 
 ## Open a TCP connection
 
@@ -123,9 +123,22 @@ A request refused with `NO_STREAM` was not opened: the session holds as many str
 
 - `readable` carries the peer's bytes, and ends when the peer finished its side.
 - `writable` carries bytes to the peer. Closing it is a half close: the peer reads the end, and `readable` stays open.
-- `close()` ends the connection in order, and `reset()` ends it with a reset toward the peer. After either, `readable` ends. Over WebTransport `close()` asks the relay at once. Over the WebSocket mux it first waits up to 10 seconds for pending writes and a queued finish, and calling `reset()` during that wait sends the reset at once. Once `close()` has asked the relay, `reset()` does nothing more. `close()` does not stop a page that goes on writing: end the writer or abort the pipe first, or call `reset()` instead.
+- `close()` ends the connection in order, and `reset()` ends it with a reset toward the peer. After either, `readable` gives what the client had read ahead, then ends, and a reader's `closed` settles only then: cancel it to drop what is left. Over WebTransport `close()` asks the relay at once. Over the WebSocket mux it first waits up to 10 seconds for pending writes and a queued finish, and calling `reset()` during that wait sends the reset at once. Once `close()` has asked the relay, `reset()` does nothing more. `close()` does not stop a page that goes on writing: end the writer or abort the pipe first, or call `reset()` instead.
 - `setOption(option)` sets an option, such as `{ type: 'noDelay', value: true }`: `noDelay`, `ttl`, `keepAlive`, `sendBufferSize` or `recvBufferSize`.
 - `local` is the relay's end of the connection, and `remote` the peer's.
+
+From client 0.5.11 on, a page may leave a socket unread, as while a download is paused, and the session's other sockets
+go on. The client reads ahead of the page, and gives it what waits in pieces of some 256 KiB. Once 1 MiB waits on one
+socket, the client has the relay wait with the rest. What was on its way by then still comes, 5 to 6 MiB a socket in all
+for ten downloads on a line of 500 Mbit/s and 100 ms. Where the page took all of it before more could come, as on a long
+and fast line, twice as much may wait the next time, up to 8 MiB more over all sockets of a session. Each piece that
+came counts 256 bytes more than it holds, so many small ones reach the 1 MiB sooner. Behind a pause, a fast line takes a
+few round trips to fill again.
+
+Over WebTransport this needs a relay that offers `Feature.TCP_WINDOW`. On another one, or with an earlier client, what
+the page leaves unread fills the browser's window, which all sockets of the session share, and once that is full none of
+them gets anything more until the page reads on or closes some. Over the WebSocket any relay will do: each socket has a
+window of its own there.
 
 To end both directions, call `close()` or `reset()` directly. To keep uploading over WebTransport after you
 stop reading, cancel the reader. With client 0.5.10 and a relay that offers `TCP_STOP` and `SOCKET_END`,
@@ -143,16 +156,24 @@ acknowledgement before calling `socket.close()`. If you already cancelled the re
 reply. Finish the writer, do not call `close()`, and leave the session open, so the relay has time to pass on the
 last bytes.
 
-The relay gives bytes already in flight time to arrive. A gap of one second during that drain ends it, and the
-first bytes have a shorter wait on a fast link. Firefox takes a write from the page at once and sends it later,
-so such gaps are common there on a slow line, or on a long one that loses packets: of 1 MiB uploads closed right
-behind their writes, ten at a time over 1 MB/s, about one in three arrived whole in Firefox 157, and all of them in
-Chromium 156. After a close the relay also resets a peer that keeps it waiting for 5 seconds in all, so a peer that
-reads slowly can lose the end in every browser: over WebTransport, of 24 MiB closed right behind the writes, one that
-read 1 MB/s got about 5. Over the WebSocket, where `close()` first waits up to 10 seconds, it got about 15. If the
-peer is still sending when the socket closes, it can lose the end of the upload even when `close()` succeeds.
+From client 0.5.11 on, `close()` tells the relay how many bytes the page wrote before it, and the relay waits for the
+last of them, also when the browser sends them long after. When some never come, it resets the peer, which would else
+take a cut upload for a whole one: as soon as the page aborts the upload after `close()` resolved, or once nothing at
+all came from the page for 12 to 24 seconds. An abort before that reads as a clean end, as without a `close()`.
 
-A connection that does not open rejects with a `WebVpnError`, such as `CONNECTION_REFUSED`, `TIMED_OUT`, or `REFUSED` for a target the relay's policy refuses. A peer that resets the connection errors `readable` with `CONNECTION_RESET`. So does a reset from the relay itself: a relay short of room for the upload its clients sent and it could not pass on yet resets sockets of the sessions that hold more than their share of it, such as a socket whose peer stopped reading, and the peer gets a reset too. A write may still resolve after the peer's reset, although the relay drops what it wrote. Once the relay passed on the peer's last bytes and met the reset behind them, it resets the socket 250 ms plus two round trips later, at most 1 second, and 250 ms later over the WebSocket, where it measures no round trip. Over WebTransport that reset drops what `readable` has not given yet, so read `readable` within that time to get the peer's last bytes. Over the WebSocket, `readable` still gives them first. A relay that runs on Windows may not get them at all: Windows gives it none of the bytes it had not read yet when the peer reset, as [On Windows](/docs/embedding/#on-windows) says. While the peer's bytes wait for the page to read `readable`, the relay reads and drops at most 4 MiB more of the writes, which all resolve, so only `readable` tells of the reset. Past that the relay reads no more of the writes, and resets the socket once `readable` went unread for 250 ms plus two round trips, at most 1 second, or for 5 seconds over the WebSocket. Once the socket is reset, the writes fail with `CONNECTION_RESET`: at once over the WebSocket, and over WebTransport when the relay stops the upload, at most 5 seconds later.
+What the page writes after the `close()` the relay passes on until a gap of one second, and the first bytes have a
+shorter wait on a fast link. A relay that does not know that number, as `webvpnd` 0.7.0 or behind an earlier client,
+goes by those gaps from the start. Firefox takes a write from the page at once and sends it later, so they are common
+there on a slow line, or on a long one that loses packets: of 1 MiB uploads closed right behind their writes, ten at a
+time over 1 MB/s, most lost their end through such a relay in Firefox 157, and none in Chromium 156. A peer that still
+sends when the socket closes can lose the end of the upload there too.
+
+After a close every relay also resets a peer that kept it waiting for 5 seconds in all and did not take the rest. So a
+peer that reads slowly can lose the end in every browser: over WebTransport, of 24 MiB closed right behind the writes,
+one that read 1 MB/s got about 5. Over the WebSocket, where `close()` first waits up to 10 seconds, it got about 15. A
+peer that still sends has at most a second to read what its system took, and can lose what it did not read by then.
+
+A connection that does not open rejects with a `WebVpnError`, such as `CONNECTION_REFUSED`, `TIMED_OUT`, or `REFUSED` for a target the relay's policy refuses. A peer that resets the connection errors `readable` with `CONNECTION_RESET`, behind the bytes that had come. So does a reset from the relay itself: a relay short of room for the upload its clients sent and it could not pass on yet resets sockets of the sessions that hold more than their share of it, such as a socket whose peer stopped reading, and the peer gets a reset too. A write may still resolve after the peer's reset, although the relay drops what it wrote. Once the relay passed on the peer's last bytes and met the reset behind them, it resets the socket 250 ms plus two round trips later, at most 1 second, and 250 ms later over the WebSocket, where it measures no round trip. Over WebTransport that reset drops what the client has not read yet, so the peer's last bytes can be lost on a slow line, while the page's thread stands still, and past 1 MiB unread on a relay without `Feature.TCP_WINDOW`. Over the WebSocket, `readable` still gives them first. A relay that runs on Windows may not get them at all: Windows gives it none of the bytes it had not read yet when the peer reset, as [On Windows](/docs/embedding/#on-windows) says. While the relay waits with more of the peer's bytes, as for a page that left 1 MiB unread, it reads and drops at most 4 MiB more of the writes, which all resolve, so only `readable` tells of the reset. Past that it reads no more of the writes, and resets the socket once it could send nothing on it for 250 ms plus two round trips, at most 1 second, or for 5 seconds over the WebSocket. Once the socket is reset, the writes fail with `CONNECTION_RESET`: at once over the WebSocket, and over WebTransport when the relay stops the upload, at most 5 seconds later.
 
 An address's `ip` holds 4 bytes for IPv4 or 16 for IPv6. `parseIp(text)` reads an address's text into those bytes, and returns `undefined` for anything else, such as a name. `formatIp(ip)` writes the text back. A name needs the relay's `DNS` feature, which `webvpnd` has when `WEBVPN_DNS_UPSTREAM` is set.
 

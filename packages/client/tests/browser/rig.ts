@@ -153,18 +153,24 @@ const listening = (server: { once: (event: 'listening', listener: () => void) =>
 /**
  * Builds and starts two relays, a TCP and a UDP echo on loopback and a DNS over HTTPS resolver for the open relay,
  * and stops them all after the run. A TCP peer that sends `reset` is reset, one that sends `pause` is told `paused`
- * and read no more, and one that sends `flood` is read no more and sent zeros for as long as it takes them.
+ * and read no more, and one that sends `flood` is read no more and sent zeros for as long as it takes them. One that
+ * sends `flooded` is told how many bytes all of those were sent, and the end.
  */
 export default async ({ provide }: { provide: (key: string, value: unknown) => void }) => {
   execFileSync('cargo', ['build', '-p', 'webvpnd'], { cwd: ROOT, stdio: 'inherit' })
 
+  let flooded = 0
   const tcp = createServer((socket) => {
     socket.on('data', (data) => {
       if (data.toString() === 'reset') socket.resetAndDestroy()
       else if (data.toString() === 'pause') socket.pause().write('paused')
       else if (data.toString() === 'answer') socket.end(Buffer.alloc(256 * 1024))
+      else if (data.toString() === 'flooded') socket.end(String(flooded))
       else if (data.toString() === 'flood') {
-        const more = () => { while (socket.write(Buffer.alloc(64 * 1024))) {} }
+        const more = () => {
+          do flooded += 64 * 1024
+          while (socket.write(Buffer.alloc(64 * 1024)))
+        }
         socket.pause().on('drain', more)
         more()
       }

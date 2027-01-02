@@ -79,6 +79,8 @@ const relayStream = () => {
     start: (controller) => { up = controller },
     write: async (chunk) => {
       if (broken) throw broken
+      // as a browser's stream
+      if (!(chunk instanceof Uint8Array)) throw new TypeError('a chunk holds bytes')
       await held
       seen.received.push(chunk.slice())
     },

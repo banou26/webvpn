@@ -404,6 +404,7 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
   const context: Context = {
     carrier,
     canStopDownload: Boolean(agreed & Feature.SOCKET_END && features & Feature.TCP_STOP),
+    canBoundDownload: carrier.kind === 'webtransport' && Boolean(features & Feature.TCP_WINDOW),
     request,
     claim,
     retire,
@@ -416,14 +417,15 @@ export const openSession = async (carrier: Carrier, options: { agent?: string } 
       }
     },
     onPeerReset: (socket, told) => {
-      // The mux delivers the reset after the data. A watch here would hold every finished stream whose reader
-      // took the last byte without asking for the end.
+      // The mux delivers the reset after the data. A watch here would hold every socket that its page let go of
+      // with more unread than the client reads ahead.
       if (!(agreed & Feature.SOCKET_END)) return noop
       peerResets.set(socket, told)
       return () => { peerResets.delete(socket) }
     },
     ended: () => ended,
     unread: { bytes: 0 },
+    spareUnread: 8 * 1024 * 1024,
   }
 
   const offered = (bit: number, what: string) => {

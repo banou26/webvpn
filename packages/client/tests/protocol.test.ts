@@ -60,8 +60,12 @@ const clientPackets: Record<string, ClientFrame> = {
   'tcp-connect': { type: 'tcpConnect', id: 1, remote: SITE },
   'tcp-connect-name': { type: 'tcpConnectName', id: 9, port: 443, query: Uint8Array.of(1, 2) },
   'tcp-close': { type: 'tcpClose', id: 11, socket: 5 },
+  'tcp-close-after': { type: 'tcpClose', id: 11, socket: 5, bytes: 5_000_000_000 },
   'tcp-reset': { type: 'tcpReset', id: 12, socket: 5 },
   'tcp-stop': { type: 'tcpStop', id: 18, socket: 5 },
+  // over 2^31, which a signed number does not hold
+  'tcp-window': { type: 'tcpWindow', id: 19, socket: 5, bytes: 4_000_000_000 },
+  'tcp-window-none': { type: 'tcpWindow', id: 20, socket: 5 },
   'tcp-set-option': {
     type: 'tcpSetOption',
     id: 5,
@@ -123,15 +127,19 @@ const relayPackets: Record<string, RelayFrame> = {
 }
 
 it('client frames match the vectors both ways', () => {
+  const later: Record<string, ClientFrame> = {
+    'tcp-stop': { type: 'unknown', kind: 0x15, id: 18 },
+    'tcp-window': { type: 'unknown', kind: 0x16, id: 19 },
+    'tcp-window-none': { type: 'unknown', kind: 0x16, id: 20 },
+  }
   const group = vectors('client')
-  expect(group).toHaveLength(21)
+  expect(group).toHaveLength(24)
   for (const { name, bytes } of group) {
     const packet = clientPackets[name]
     expect(packet, name).toBeDefined()
     expect(hex(encodeClientPacket(packet!)), name).toBe(hex(bytes))
     expect(decodeClientFrame(bytes), name).toEqual({ packet, taken: bytes.byteLength })
-    const original = name === 'tcp-stop' ? { type: 'unknown', kind: 0x15, id: 18 } : packet
-    expect(decodeClientPacket(bytes), name).toEqual({ packet: original, taken: bytes.byteLength })
+    expect(decodeClientPacket(bytes), name).toEqual({ packet: later[name] ?? packet, taken: bytes.byteLength })
   }
 })
 

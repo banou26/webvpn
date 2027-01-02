@@ -588,11 +588,12 @@ describe('the WebSocket mux', () => {
     await closing
   })
 
-  it('sends a TCP socket\'s close after every write and the finish that were queued before it', async () => {
+  it.for(['before it', 'once the writer was ready'] as const)('sends a TCP socket\'s close after every write and the finish that were queued %s', async (when) => {
     const socket = new FakeSocket()
     const tcp = await tcpOver(socket, 0)
     const writer = tcp.writable.getWriter()
-    void Promise.all([writer.write(Uint8Array.of(1)), writer.write(Uint8Array.of(2)), writer.close()]).catch(noop)
+    const queue = () => Promise.all([writer.write(Uint8Array.of(1)), writer.write(Uint8Array.of(2)), writer.close()]).catch(noop)
+    void (when === 'before it' ? queue() : writer.ready.then(queue))
     void tcp.close().catch(noop)
     for (let sent = 0; sent < 2; sent++) {
       await settle()
@@ -638,6 +639,28 @@ describe('the WebSocket mux', () => {
     await resetting
     await settle()
     expect(socket.frames(MuxKind.RESET, 7)).toHaveLength(1)
+  })
+
+  it.for([0, 2])('ends both directions when the page cancels a TCP socket whose peer finished, with %i bytes unread', async (bytes) => {
+    const socket = new FakeSocket()
+    const tcp = await tcpOver(socket, 1 << 20)
+    if (bytes) socket.receive(MuxKind.DATA, 7, new Uint8Array(bytes))
+    socket.receive(MuxKind.FIN, 7)
+    await settle()
+    await tcp.readable.cancel()
+    expect(socket.frames(MuxKind.RESET, 7)).toHaveLength(1)
+  })
+
+  it('leaves the relay to pass on the upload when the page cancels a TCP socket it closed', async () => {
+    const socket = new FakeSocket()
+    const tcp = await tcpOver(socket, 1 << 20)
+    socket.receive(MuxKind.DATA, 7, Uint8Array.of(5, 6))
+    await settle()
+    void tcp.close().catch(noop)
+    await tcp.readable.cancel()
+    await settle()
+    expect(ahead(socket, 'tcpClose')).toBe(0)
+    expect(socket.frames(MuxKind.RESET, 7)).toEqual([])
   })
 
   it('stops a TCP socket\'s upload once the relay ended the stream of the closed socket', async () => {

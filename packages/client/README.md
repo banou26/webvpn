@@ -32,6 +32,10 @@ while (true) {
 }
 ```
 
+A page may leave a socket unread: past 1 MiB the client has the relay wait, and the session's other sockets go on. A
+`socket.close()` right behind the last write still delivers what was written. Both have limits, above all on a relay of
+an earlier version, and [Open a TCP connection](https://webvpn.dev/docs/using/#open-a-tcp-connection) names them.
+
 [Using it from an app](https://webvpn.dev/docs/using/) is the guide: listening ports, UDP sockets, name lookups,
 credentials, more than 99 sockets on one session (`sockets`), and how a session ends. `@webvpn/net` and
 `@webvpn/dgram` put Node's `net` and `dgram` modules on a session, for code written for Node.

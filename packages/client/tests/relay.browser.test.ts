@@ -202,6 +202,29 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
     expect(await readText(held.readable, 'still here')).toBe('still here')
   })
 
+  it('goes on with a session beside sockets whose peers send on and nobody reads', async () => {
+    const session = await opened()
+    const connected = () => limited(session.tcpConnect({ ip: LOOPBACK, port: echo.tcp }))
+    const held = await connected()
+    const writer = held.writable.getWriter()
+    const unread = await Promise.all(Array.from({ length: 30 }, connected))
+    for (const { writable } of unread) void outcome(writable.getWriter().write(encoder.encode('flood')))
+    // until the relay waits for all of them, or the browser's window is full, and five times more
+    let still = 0
+    for (let turn = 0, sent = 0; turn < 200 && still < 5; turn++) {
+      await limited(writer.write(encoder.encode('still here')))
+      expect(await readText(held.readable, 'still here')).toBe('still here')
+      const asking = await connected()
+      await limited(asking.writable.getWriter().write(encoder.encode('flooded')))
+      const now = Number(await readText(asking.readable))
+      await limited(asking.close())
+      still = now > sent ? 0 : still + 1
+      sent = now
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+    expect(still).toBe(5)
+  })
+
   // over the mux a socket's unread bytes hold nothing but its own credit
   it.runIf(transport === 'webtransport')('keeps a session moving when it closes sockets whose peers send on and read nothing', async () => {
     const session = await opened()
@@ -257,6 +280,24 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
     for (const word of ['one ', 'two ', 'three ', 'four']) writer.write(encoder.encode(word)).catch(() => {})
     await connection.close()
     expect(await limited(dialed)).toBe('one two three four')
+    await listener.close()
+  })
+
+  it('delivers four writes that nobody awaited before the close', async () => {
+    const session = await opened()
+    const listener = await session.tcpListen({ ip: LOOPBACK, port: 0 })
+    const connections = listener.connections.getReader()
+    const words = ['one ', 'two ', 'three ', 'four'].map((word) => word.repeat(20_000))
+    for (let turn = 0; turn < 5; turn++) {
+      const dialed = commands.dialTcp(listener.local.port, 'from node')
+      const { value: connection } = await limited(connections.read())
+      const writer = connection!.writable.getWriter()
+      for (const word of words) void outcome(writer.write(encoder.encode(word)))
+      await connection!.close()
+      const received = await limited(dialed)
+      expect(received.length).toBe(words.join('').length)
+      expect(received === words.join('')).toBe(true)
+    }
     await listener.close()
   })
 

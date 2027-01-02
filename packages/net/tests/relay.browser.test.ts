@@ -89,6 +89,17 @@ describe('net over a real relay', () => {
     await limited(new Promise((resolve) => server.close(resolve)))
   })
 
+  it('sends what was written right before a destroy', async () => {
+    const server = net.createServer((socket) => {
+      socket.write('last words')
+      socket.destroy()
+    }).listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const { port } = server.address() as { port: number }
+    expect(await limited(commands.dialTcp(port, 'from node'))).toBe('last words')
+    await limited(new Promise((resolve) => server.close(resolve)))
+  })
+
   it('listens again on its port right behind a close', async () => {
     const server = net.createServer().listen(0, '127.0.0.1')
     await once(server, 'listening')

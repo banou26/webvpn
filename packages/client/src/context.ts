@@ -113,6 +113,8 @@ export type Context = {
   carrier: Carrier,
   /** The relay offers TcpStop and the client agreed to read each stream to the end. */
   canStopDownload: boolean,
+  /** The relay offers TcpWindow, and the session's streams share one window. Over the mux each has its own. */
+  canBoundDownload: boolean,
   /**
    * Sends `packet` under a fresh id. Its reply goes to `take` as it is read, ahead of the next frame, and the promise
    * resolves with what `take` returns. An `error` reply rejects with a `WebVpnError`.
@@ -140,6 +142,8 @@ export type Context = {
   ended: () => WebVpnError | undefined,
   /** The bytes of UDP packets the session holds unread, across its sockets. */
   unread: { bytes: number },
+  /** The bytes that its TCP sockets may still let wait for the page, beside the 1 MiB that each may. */
+  spareUnread: number,
 }
 
 export const EMPTY: Uint8Array = new Uint8Array(0)

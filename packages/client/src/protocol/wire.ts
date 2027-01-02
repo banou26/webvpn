@@ -35,6 +35,7 @@ export const reader = (bytes: Uint8Array) => {
   }
   const u8 = () => view.getUint8(advance(1))
   const u16 = () => view.getUint16(advance(2))
+  const u32 = () => view.getUint32(advance(4))
   const optionalAddress = (): Address | undefined => {
     const family = u8()
     if (family === 2) return undefined
@@ -44,7 +45,9 @@ export const reader = (bytes: Uint8Array) => {
   return {
     u8,
     u16,
-    u32: () => view.getUint32(advance(4)),
+    u32,
+    optionalU32: () => bytes.byteLength - at >= 4 ? u32() : undefined,
+    optionalU64: () => bytes.byteLength - at >= 8 ? u32() * 2 ** 32 + u32() : undefined,
     bool: () => u8() !== 0,
     take,
     rest: () => take(bytes.byteLength - at),
@@ -65,6 +68,7 @@ export type Writer = {
   bool(value: boolean): Writer
   u16(value: number): Writer
   u32(value: number): Writer
+  u64(value: number): Writer
   put(bytes: Uint8Array): Writer
   address(address: Address | undefined): Writer
   setU32(at: number, value: number): Writer
@@ -104,6 +108,7 @@ export const writer = (): Writer => {
       view.setUint32(at, value)
       return self
     },
+    u64: (value) => self.u32(value / 2 ** 32).u32(value),
     put: (source) => {
       const at = advance(source.byteLength)
       bytes.set(source, at)

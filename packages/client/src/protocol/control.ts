@@ -36,7 +36,7 @@ export const hello = (features: number, agent: string): Hello => ({ type: 'hello
 export const compatible = (peer: Hello) =>
   peer.major === VERSION.major && (peer.major !== 0 || peer.minor === VERSION.minor)
 
-/** The client packets `decodeClientPacket` names. `tcpStop`, which came later, decodes as `unknown` here. */
+/** The client packets `decodeClientPacket` names. Requests that came later, as `tcpStop`, decode as `unknown` here. */
 export type ClientPacket =
   | Hello
   /** Presents a credential, whose bytes the relay's operator defines. Answered `ok`. */
@@ -52,8 +52,11 @@ export type ClientPacket =
   | { type: 'tcpConnect', id: number, remote: Address }
   /** Connects to the first A record the relay's resolver answers for `query`, a whole DNS message. Answered `socket`. */
   | { type: 'tcpConnectName', id: number, port: number, query: Uint8Array }
-  /** Ends the socket in order. Answered `ok`, also for a socket that is gone. */
-  | { type: 'tcpClose', id: number, socket: number }
+  /**
+   * Ends the socket in order. Answered `ok`, also for a socket that is gone. `bytes` counts what the client wrote on
+   * the socket's stream before, so that the relay waits for the last of it, however late it comes.
+   */
+  | { type: 'tcpClose', id: number, socket: number, bytes?: number }
   /** Ends the socket with a reset toward its peer. Answered `ok`, also for a socket that is gone. */
   | { type: 'tcpReset', id: number, socket: number }
   | { type: 'tcpSetOption', id: number, socket: number, option: TcpOption }
@@ -80,6 +83,11 @@ export type ClientFrame =
   | ClientPacket
   /** Stop forwarding the TCP peer's bytes and keep the upload open. Answered `ok`. */
   | { type: 'tcpStop', id: number, socket: number }
+  /**
+   * Write the socket's stream up to byte `bytes`, counted after the socket id, modulo 2^32, and wait there until the
+   * client names another. Without `bytes`, write on. Answered `ok`, also for a socket that is gone.
+   */
+  | { type: 'tcpWindow', id: number, socket: number, bytes?: number }
 
 /** The original set of relay packets. Optional notices added later decode as `unknown` here. */
 export type RelayPacket =
@@ -144,6 +152,7 @@ const CLIENT = {
   tcpReset: 0x13,
   tcpSetOption: 0x14,
   tcpStop: 0x15,
+  tcpWindow: 0x16,
   tcpListen: 0x20,
   tcpUnlisten: 0x21,
   udpBind: 0x30,
@@ -236,6 +245,13 @@ export const encodeClientPacket = (packet: ClientFrame) => {
       w.u32(packet.id).u16(packet.port).put(packet.query)
       break
     case 'tcpClose':
+      w.u32(packet.id).u32(packet.socket)
+      if (packet.bytes !== undefined) w.u64(packet.bytes)
+      break
+    case 'tcpWindow':
+      w.u32(packet.id).u32(packet.socket)
+      if (packet.bytes !== undefined) w.u32(packet.bytes)
+      break
     case 'tcpReset':
     case 'tcpStop':
     case 'tcpUnlisten':
@@ -282,7 +298,7 @@ const readClientPacket = (kind: number, r: Reader): ClientPacket => {
     case CLIENT.tcpConnect: return { type: 'tcpConnect', id: r.u32(), remote: r.address() }
     case CLIENT.tcpConnectName:
       return { type: 'tcpConnectName', id: r.u32(), port: r.u16(), query: r.rest().slice() }
-    case CLIENT.tcpClose: return { type: 'tcpClose', id: r.u32(), socket: r.u32() }
+    case CLIENT.tcpClose: return { type: 'tcpClose', id: r.u32(), socket: r.u32(), bytes: r.optionalU64() }
     case CLIENT.tcpReset: return { type: 'tcpReset', id: r.u32(), socket: r.u32() }
     case CLIENT.tcpSetOption:
       return { type: 'tcpSetOption', id: r.u32(), socket: r.u32(), option: readTcpOption(r) }
@@ -298,7 +314,7 @@ const readClientPacket = (kind: number, r: Reader): ClientPacket => {
     case CLIENT.dnsQuery: return { type: 'dnsQuery', id: r.u32(), query: r.rest().slice() }
     case CLIENT.ipOpen: return { type: 'ipOpen', id: r.u32() }
     case CLIENT.ipClose: return { type: 'ipClose', id: r.u32(), socket: r.u32() }
-    default: return { type: 'unknown', kind, id: r.left() >= 4 ? r.u32() : undefined }
+    default: return { type: 'unknown', kind, id: r.optionalU32() }
   }
 }
 
@@ -313,11 +329,13 @@ export const decodeClientPacket = (bytes: Uint8Array) => {
 
 /** Like `decodeClientPacket`, with optional requests such as `tcpStop` decoded as well. */
 export const decodeClientFrame = (bytes: Uint8Array): { packet: ClientFrame, taken: number } | undefined => {
-  if (bytes[0] !== CLIENT.tcpStop) return decodeClientPacket(bytes)
+  if (bytes[0] !== CLIENT.tcpStop && bytes[0] !== CLIENT.tcpWindow) return decodeClientPacket(bytes)
   const frame = split(bytes, MAX_CLIENT_FRAME_BYTES)
   if (!frame) return
-  const { body, taken } = frame
-  return { packet: { type: 'tcpStop', id: body.u32(), socket: body.u32() }, taken }
+  const { kind, body, taken } = frame
+  const named = { id: body.u32(), socket: body.u32() }
+  if (kind === CLIENT.tcpStop) return { packet: { type: 'tcpStop', ...named }, taken }
+  return { packet: { type: 'tcpWindow', ...named, bytes: body.optionalU32() }, taken }
 }
 
 /** The packet as one frame. */

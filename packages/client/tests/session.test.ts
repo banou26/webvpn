@@ -1,7 +1,9 @@
 import type { IpTunnel, Session, UdpSocket } from '../src'
 import type { ClientFrame, RelayPacket } from '../src/protocol'
-import type { FakeRelay } from './relay'
+import type { FakeRelay, RelayStream } from './relay'
 
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test'
 
 import { WebVpnError } from '../src'
@@ -31,6 +33,9 @@ const idOf = (packet: ClientFrame) => (packet as { id: number }).id
 
 /** What a promise settled with, a value or an error, so a rejection is never left unhandled. */
 const outcome = <T>(promise: Promise<T>) => promise.then((value) => value, (error: unknown) => error)
+
+/** Lets every callback already due run, however long the chain of promises is. */
+const turn = () => new Promise((resolve) => setTimeout(resolve))
 
 const isPending = async (promise: Promise<unknown>) => {
   let pending = true
@@ -412,6 +417,29 @@ describe('socket streams', () => {
 })
 
 describe('a TCP socket', () => {
+  const PIECE = new Uint8Array(64 * 1024)
+  const MIB = 1024 * 1024
+
+  const send = async (stream: RelayStream, pieces: number, piece = PIECE) => {
+    for (let at = 0; at < pieces; at++) stream.write(piece)
+    await turn()
+  }
+
+  /** Reads exactly `bytes`, in as many pieces as they come. */
+  const take = async (reader: ReadableStreamDefaultReader<Uint8Array>, bytes: number) => {
+    for (let left = bytes; left > 0;) {
+      const { done, value } = await reader.read()
+      expect(done, `${left} of ${bytes} bytes missing`).toBe(false)
+      left -= value!.byteLength
+      expect(left).toBeGreaterThanOrEqual(0)
+    }
+    await turn()
+  }
+
+  // the bytes the client named to the relay so far, undefined where it took the last one away
+  const named = (relay: FakeRelay) =>
+    relay.packets.flatMap((packet) => packet.type === 'tcpWindow' ? [packet.bytes] : [])
+
   it('errors its readable with CONNECTION_RESET when the peer reset the connection', async () => {
     const { relay, session } = await opened()
     const { socket, stream } = await connected(relay, session)
@@ -438,6 +466,22 @@ describe('a TCP socket', () => {
     expect(await outcome(reader.read())).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
     stream.breakWrites(new Error('error writing data'))
     expect(await outcome(socket.writable.getWriter().write(Uint8Array.of(1)))).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+  })
+
+  it('knows the last byte before a peer\'s reset past 4 GiB too, where the relay\'s count begins again', async () => {
+    const { relay, session } = await opened(Feature.SOCKET_END)
+    const { socket, stream } = await connected(relay, session)
+    const reader = socket.readable.getReader()
+    // only its length is read of a piece that the page waits for
+    for (const piece of [{ byteLength: 2 ** 32 } as Uint8Array, Uint8Array.of(1)]) {
+      const reading = reader.read()
+      stream.write(piece)
+      expect((await reading).value).toBe(piece)
+    }
+    relay.send({ type: 'peerReset', socket: 5, bytes: 1 })
+    await settle()
+    expect(stream.seen.cancelled).toBe(true)
+    expect(await outcome(reader.read())).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
   })
 
   it('tells of a peer\'s reset that came ahead of its stream, behind the bytes that came with the id', async () => {
@@ -467,6 +511,8 @@ describe('a TCP socket', () => {
   it('fails a write with CONNECTION_RESET at once when the peer reset a socket nobody reads', async () => {
     const { relay, session } = await opened()
     const { socket, stream } = await connected(relay, session)
+    // more than the client reads ahead
+    await send(stream, 20)
     stream.reset(ResetCode.PEER_RESET)
     stream.breakWrites(new Error('error writing data'))
     const started = Date.now()
@@ -492,8 +538,10 @@ describe('a TCP socket', () => {
     const { socket, stream } = await connected(relay, session)
     const reader = socket.readable.getReader()
     const closing = socket.close()
+    // told to an app that waits for it and reads nothing, too
+    expect(await isPending(reader.closed)).toBe(false)
     const request = await relay.next()
-    expect(request).toEqual({ type: 'tcpClose', id: idOf(request), socket: 5 })
+    expect(request).toEqual({ type: 'tcpClose', id: idOf(request), socket: 5, bytes: 0 })
     expect(await isPending(closing)).toBe(true)
     expect(stream.seen.cancelled).toBe(false)
     stream.write(new Uint8Array(64 * 1024))
@@ -576,7 +624,7 @@ describe('a TCP socket', () => {
     expect(stream.received()).toEqual(Uint8Array.of(1, 2))
     expect(stream.seen.finished).toBe(true)
     const request = await answer(relay, (id) => ({ type: 'ok', id }))
-    expect(request.type).toBe('tcpClose')
+    expect(request).toMatchObject({ type: 'tcpClose', bytes: 2 })
     stream.finish()
     await close
     expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpStop', 'tcpClose'])
@@ -593,7 +641,7 @@ describe('a TCP socket', () => {
     await vi.advanceTimersByTimeAsync(5000)
     expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpStop'])
     relay.send({ type: 'ok', id: idOf(stop) })
-    expect((await answer(relay, (id) => ({ type: 'ok', id }))).type).toBe('tcpClose')
+    expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ type: 'tcpClose', bytes: 1 })
     expect(await write).toBeUndefined()
     expect(stream.received()).toEqual(Uint8Array.of(1))
     stream.finish()
@@ -705,18 +753,346 @@ describe('a TCP socket', () => {
     await resetting
   })
 
-  it('holds back only its own stream when nobody reads it', async () => {
-    const { relay, session } = await opened(Feature.AUTH)
-    const { stream } = await connected(relay, session)
-    for (let chunk = 0; chunk < 16; chunk++) stream.write(new Uint8Array(64 * 1024))
-    const other = await connected(relay, session, 6)
-    other.stream.write(Uint8Array.of(9))
-    expect((await other.socket.readable.getReader().read()).value).toEqual(Uint8Array.of(9))
-    const cleared = session.clearAuth()
-    await answer(relay, (id) => ({ type: 'ok', id }))
-    await cleared
-    // what nobody read stays on the relay's side of the stream
-    expect(stream.desiredSize()).toBeLessThan(-14)
+  it('closes where a close and a reset of the same turn come in that order', async () => {
+    const { relay, session } = await opened()
+    const { socket } = await connected(relay, session)
+    const both = [socket.close(), socket.reset()]
+    expect((await answer(relay, (id) => ({ type: 'ok', id }))).type).toBe('tcpClose')
+    await Promise.all(both)
+    expect(relay.packets.map(({ type }) => type)).toEqual(['hello', 'tcpConnect', 'tcpClose'])
+  })
+
+  it('tells the relay how far to send as the page stops, reads on and catches up, and nothing while it reads at once', async () => {
+    const { relay, session } = await opened(Feature.TCP_WINDOW)
+    const { socket, stream } = await connected(relay, session)
+    const reader = socket.readable.getReader()
+    for (let at = 0; at < 64; at++) {
+      const reading = take(reader, PIECE.byteLength)
+      stream.write(PIECE)
+      await reading
+    }
+    expect(named(relay)).toEqual([])
+
+    await send(stream, 16)
+    expect(named(relay)).toEqual([5 * MIB])
+    // what was on its way does not stay in the browser
+    await send(stream, 4)
+    expect(stream.desiredSize()).toBe(1)
+    await take(reader, 8 * PIECE.byteLength)
+    expect(named(relay)).toEqual([5 * MIB])
+    // a quarter of 1 MiB more may come than did: 1 MiB from what the page took, 76 pieces, less 256 bytes for each that waits
+    await take(reader, 4 * PIECE.byteLength)
+    const first = 76 * PIECE.byteLength + MIB - 8 * 256
+    expect(named(relay)).toEqual([5 * MIB, first])
+    await send(stream, 7)
+    await take(reader, 4 * PIECE.byteLength)
+    expect(named(relay)).toEqual([5 * MIB, first])
+    await take(reader, 4 * PIECE.byteLength)
+    const second = 84 * PIECE.byteLength + MIB - 7 * 256
+    expect(named(relay)).toEqual([5 * MIB, first, second])
+    // the last of them, and then the page waits for more
+    await take(reader, 7 * PIECE.byteLength)
+    const last = 88 * PIECE.byteLength + MIB - 3 * 256
+    expect(named(relay)).toEqual([5 * MIB, first, second, last])
+    const reading = take(reader, PIECE.byteLength)
+    await turn()
+    expect(named(relay)).toEqual([5 * MIB, first, second, last, undefined])
+    await send(stream, 1)
+    await reading
+  })
+
+  it('lets more wait each time that the page has to wait for the relay, up to 8 MiB more in a session', async () => {
+    const { relay, session } = await opened(Feature.TCP_WINDOW)
+    const half = new Uint8Array(MIB / 2)
+    const sockets: Awaited<ReturnType<typeof connected>>[] = []
+    for (let socket = 5; socket < 13; socket++) sockets.push(await connected(relay, session, socket))
+    // how many pieces of half a MiB waited on the next socket each time that its relay was told to wait
+    const waited = async (rounds: number) => {
+      const { socket, stream } = sockets.shift()!
+      const reader = socket.readable.getReader()
+      const counts: number[] = []
+      for (let round = 0; round < rounds; round++) {
+        const before = named(relay).length
+        let count = 0
+        for (; named(relay).length === before && count < 40; count++) await send(stream, 1, half)
+        counts.push(count)
+        await take(reader, count * half.byteLength)
+        // and then the page waits for the next one
+        const reading = take(reader, half.byteLength)
+        await send(stream, 1, half)
+        await reading
+      }
+      reader.releaseLock()
+      return { counts, socket, stream }
+    }
+    let first = await waited(5)
+    expect(first.counts).toEqual([2, 4, 8, 16, 16])
+    expect((await waited(3)).counts).toEqual([2, 4, 4])
+    expect((await waited(2)).counts).toEqual([2, 2])
+    // the next one may have what it had, however it ends
+    for (const way of ['finish', 'fail', 'cancel', 'close', 'reset'] as const) {
+      const { socket, stream } = first
+      if (way === 'cancel') void socket.readable.cancel()
+      if (way === 'close' || way === 'reset') void socket[way]()
+      await turn()
+      if (way === 'fail') stream.fail(new Error('broken'))
+      else if (way !== 'cancel') stream.finish()
+      await turn()
+      await turn()
+      first = await waited(5)
+      expect(first.counts, way).toEqual([2, 4, 8, 16, 16])
+    }
+  })
+
+  // a wait for the end would take from the spare of the session what nothing gives back
+  it('asks nothing more of the relay once the peer finished, also as the page catches up', async () => {
+    const { relay, session } = await opened(Feature.TCP_WINDOW)
+    const { socket, stream } = await connected(relay, session)
+    await send(stream, 16)
+    expect(named(relay)).toEqual([MIB])
+    stream.finish()
+    const reader = socket.readable.getReader()
+    await take(reader, 16 * PIECE.byteLength)
+    expect(await reader.read()).toEqual({ done: true, value: undefined })
+    await turn()
+    expect(named(relay)).toEqual([MIB])
+  })
+
+  it('keeps nothing in memory of what the page has read', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    const reader = socket.readable.getReader()
+    const passed = async () => {
+      const piece = new Uint8Array(1024)
+      stream.write(piece)
+      expect((await reader.read()).value).toBe(piece)
+      return new WeakRef(piece)
+    }
+    const piece = await passed()
+    await turn()
+    setFlagsFromString('--expose-gc')
+    runInNewContext('gc')()
+    expect(piece.deref()).toBeUndefined()
+  })
+
+  it('gives what waits in pieces of 256 KiB or a little more, and a piece alone as it came', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    const reader = socket.readable.getReader()
+    const alone = [Uint8Array.of(0), Uint8Array.of(0)]
+    const reads = alone.map(() => reader.read())
+    for (const piece of alone) await send(stream, 1, piece)
+    for (const [at, read] of reads.entries()) expect((await read).value).toBe(alone[at])
+    const joined = [1, 2, 3, 4, 5].map((bytes) => Array<number>(bytes).fill(bytes))
+    for (const piece of joined) stream.write(Uint8Array.from(piece))
+    await turn()
+    expect((await reader.read()).value).toEqual(Uint8Array.from(joined.flat()))
+    await send(stream, 5)
+    await send(stream, 1, new Uint8Array(300 * 1024))
+    await send(stream, 1)
+    const lengths: number[] = []
+    while (lengths.length < 3) lengths.push((await reader.read()).value!.byteLength / 1024)
+    expect(lengths).toEqual([256, 364, 64])
+  })
+
+  it.for([
+    ['a relay without TCP_WINDOW', Feature.SOCKET_END | Feature.TCP_STOP, 'webtransport'],
+    ['the WebSocket mux', Feature.TCP_WINDOW, 'websocket'],
+  ] as const)('reads 1 MiB ahead over %s, and on once the page reads, cancels or closes', async ([, features, kind]) => {
+    for (const way of ['read', 'cancel', 'close', 'reset'] as const) {
+      const { relay, session } = await opened(features, kind)
+      const { socket, stream } = await connected(relay, session)
+      await send(stream, 40)
+      // the rest stays on the relay's side of the stream
+      expect(stream.desiredSize()).toBe(1 - 24)
+      const other = await connected(relay, session, 6)
+      other.stream.write(Uint8Array.of(9))
+      expect((await other.socket.readable.getReader().read()).value).toEqual(Uint8Array.of(9))
+
+      if (way === 'read') {
+        await take(socket.readable.getReader(), 4 * PIECE.byteLength)
+        expect(stream.desiredSize()).toBe(1 - 20)
+      } else {
+        void (way === 'cancel' ? socket.readable.cancel() : socket[way]())
+        await turn()
+        if (way === 'cancel' && kind === 'websocket') expect(stream.seen.cancelled).toBe(true)
+        else expect(stream.desiredSize(), way).toBe(1)
+      }
+      expect(named(relay)).toEqual([])
+    }
+  })
+
+  it('counts 256 bytes beside each piece in what waits for the page', async () => {
+    const byte = Uint8Array.of(1)
+    const old = await opened()
+    const unbounded = await connected(old.relay, old.session)
+    await send(unbounded.stream, 5000, byte)
+    // 4081 times 257 bytes
+    expect(unbounded.stream.desiredSize()).toBe(1 - 919)
+
+    const { relay, session } = await opened(Feature.TCP_WINDOW)
+    const { socket, stream } = await connected(relay, session)
+    await send(stream, 4081, byte)
+    expect(named(relay)).toEqual([4081])
+    await take(socket.readable.getReader(), 4081)
+    const ahead = 4081 + MIB
+    expect(named(relay)).toEqual([4081, ahead])
+    // far from that byte, and again as many pieces wait
+    await send(stream, 4081, byte)
+    expect(named(relay)).toEqual([4081, ahead, 2 * 4081])
+  })
+
+  it.for(['notice', 'reset', 'session', 'failure'] as const)('gives a page that reads late all that came, then the error (%s)', async (end) => {
+    const { relay, session } = await opened(Feature.SOCKET_END | Feature.TCP_WINDOW)
+    const { socket, stream } = await connected(relay, session)
+    await send(stream, 20)
+    const broken = new Error('broken')
+    if (end === 'notice') relay.send({ type: 'peerReset', socket: 5, bytes: 20 * PIECE.byteLength })
+    if (end === 'reset') stream.reset(ResetCode.PEER_RESET)
+    if (end === 'session') relay.close(CloseCode.RESTARTING, 'the relay is stopping')
+    if (end === 'failure') stream.fail(broken)
+    await turn()
+    await turn()
+    const reader = socket.readable.getReader()
+    await take(reader, 20 * PIECE.byteLength)
+    const error = await outcome(reader.read())
+    if (end === 'failure') expect(error).toBe(broken)
+    else if (end === 'session') expect(error).toMatchObject({ closeCode: CloseCode.RESTARTING })
+    else expect(error).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+    expect(await outcome(reader.closed)).toBe(error)
+  })
+
+  it('gives a piece that came once the page had let go of its reader, and the error behind it', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    const gone = socket.readable.getReader()
+    const reading = outcome(gone.read())
+    gone.releaseLock()
+    expect(await reading).toBeInstanceOf(TypeError)
+    stream.write(Uint8Array.of(1))
+    stream.reset(ResetCode.PEER_RESET)
+    await turn()
+    const reader = socket.readable.getReader()
+    expect((await reader.read()).value).toEqual(Uint8Array.of(1))
+    expect(await outcome(reader.read())).toMatchObject({ code: ErrorCode.CONNECTION_RESET })
+  })
+
+  it.for(['notice', 'reset'] as const)('ends without an error behind a close, also where the peer had reset before (%s)', async (told) => {
+    const { relay, session } = await opened(Feature.SOCKET_END)
+    const { socket, stream } = await connected(relay, session)
+    await send(stream, 1)
+    if (told === 'notice') relay.send({ type: 'peerReset', socket: 5, bytes: PIECE.byteLength })
+    else stream.reset(ResetCode.PEER_RESET)
+    await settle()
+    const closing = socket.close()
+    expect((await answer(relay, (id) => ({ type: 'ok', id }))).type).toBe('tcpClose')
+    await closing
+    const reader = socket.readable.getReader()
+    await take(reader, PIECE.byteLength)
+    expect(await reader.read()).toEqual({ done: true, value: undefined })
+    await reader.cancel()
+  })
+
+  it('gives what had come after a close, then the end, and leaves the relay waiting at its byte', async () => {
+    const { relay, session } = await opened(Feature.SOCKET_END | Feature.TCP_WINDOW)
+    const { socket, stream } = await connected(relay, session)
+    await send(stream, 16)
+    expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ type: 'tcpWindow', bytes: MIB })
+    const closing = socket.close()
+    expect((await answer(relay, (id) => ({ type: 'ok', id }))).type).toBe('tcpClose')
+    await closing
+    await send(stream, 1)
+    stream.finish()
+    const reader = socket.readable.getReader()
+    await take(reader, 16 * PIECE.byteLength)
+    expect(await reader.read()).toEqual({ done: true, value: undefined })
+    // what the relay sent past it would reach nobody
+    expect(named(relay)).toEqual([MIB])
+  })
+
+  it('counts in its close all that the page wrote before it, also what still waits behind another write', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    const resume = stream.holdWrites()
+    const writer = socket.writable.getWriter()
+    const writes = [1, 2, 3, 4].map((byte) => writer.write(Uint8Array.of(byte, byte)))
+    const closing = socket.close()
+    expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ type: 'tcpClose', bytes: 8 })
+    await closing
+    resume()
+    await Promise.all(writes)
+    expect(stream.received()).toEqual(Uint8Array.of(1, 1, 2, 2, 3, 3, 4, 4))
+  })
+
+  it('counts a write that waited for the writer to be ready when the close was asked', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    const writer = socket.writable.getWriter()
+    const writing = (async () => {
+      await writer.ready
+      await writer.write(Uint8Array.of(1, 2))
+    })()
+    const closing = socket.close()
+    expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ type: 'tcpClose', bytes: 2 })
+    await Promise.all([writing, closing])
+    expect(stream.received()).toEqual(Uint8Array.of(1, 2))
+  })
+
+  it('counts nothing in its close once the page aborted its side, whose end the relay then passes on', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    stream.holdWrites()
+    const writer = socket.writable.getWriter()
+    const dropped = outcome(writer.write(Uint8Array.of(1, 2)))
+    const aborted = writer.abort()
+    const closing = socket.close()
+    const request = await answer(relay, (id) => ({ type: 'ok', id }))
+    expect(request).toEqual({ type: 'tcpClose', id: idOf(request), socket: 5, bytes: undefined })
+    await Promise.all([aborted, closing, dropped])
+  })
+
+  it('counts nothing in its close once a write failed, since the relay would wait for it', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    stream.breakWrites(new TypeError('the browser takes no such chunk'))
+    const refused = outcome(socket.writable.getWriter().write(Uint8Array.of(1, 2)))
+    await settle()
+    const closing = socket.close()
+    const request = await answer(relay, (id) => ({ type: 'ok', id }))
+    expect(request).toEqual({ type: 'tcpClose', id: idOf(request), socket: 5, bytes: undefined })
+    stream.finish()
+    await closing
+    expect(await refused).toBeInstanceOf(TypeError)
+  })
+
+  it('counts more than 4 GiB in full', async () => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    stream.holdWrites()
+    const writer = socket.writable.getWriter()
+    for (let chunk = 0; chunk < 5; chunk++) void outcome(writer.write({ byteLength: 1024 ** 3 } as Uint8Array))
+    const closing = socket.close()
+    expect(await answer(relay, (id) => ({ type: 'ok', id }))).toMatchObject({ type: 'tcpClose', bytes: 5 * 1024 ** 3 })
+    await closing
+  })
+
+  it.for([undefined, null, 'text'])('sends what was written ahead of a chunk that is no bytes (%s), and counts nothing', async (chunk) => {
+    const { relay, session } = await opened()
+    const { socket, stream } = await connected(relay, session)
+    const writer = socket.writable.getWriter()
+    const writes = [1, 2].map((byte) => writer.write(Uint8Array.of(byte)))
+    const failed = outcome(writer.write(chunk as never))
+    // it goes the way of the chunk ahead of it, and no count may have it
+    const dropped = outcome(writer.write(Uint8Array.of(3)))
+    const closing = socket.close()
+    const request = await answer(relay, (id) => ({ type: 'ok', id }))
+    expect(request).toEqual({ type: 'tcpClose', id: idOf(request), socket: 5, bytes: undefined })
+    await closing
+    await Promise.all(writes)
+    expect(stream.received()).toEqual(Uint8Array.of(1, 2))
+    stream.finish()
+    expect(await failed).toBeInstanceOf(TypeError)
+    await dropped
   })
 
   it('keeps the session\'s error on the readable even if the socket is closed afterwards', async () => {
@@ -728,6 +1104,16 @@ describe('a TCP socket', () => {
     expect(await session.closed).toEqual({ code: CloseCode.RESTARTING, reason: 'the relay is stopping' })
     await other.socket.close()
     expect(await outcome(other.socket.readable.getReader().read())).toMatchObject({ closeCode: CloseCode.RESTARTING })
+  })
+
+  it('ends a read that waits without an error where the page closes its session and then the socket', async () => {
+    const { relay, session } = await opened()
+    const { socket } = await connected(relay, session)
+    const read = socket.readable.getReader().read()
+    session.close()
+    const closing = socket.close()
+    expect(await read).toEqual({ done: true, value: undefined })
+    await closing
   })
 
   it('fails the write in flight and later ones with the session\'s error, though the browser never settles them', async () => {

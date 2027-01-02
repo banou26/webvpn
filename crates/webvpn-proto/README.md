@@ -16,5 +16,9 @@ With `SOCKET_END` agreed and `features::TCP_STOP` offered, `ClientFrame::TcpStop
 Keep reading through the end of the stream and discard the remaining bytes. Use `ClientFrame::decode` on the relay
 to read the request. The original `ClientPacket::decode` still returns `Unknown` with the request id.
 
+With `features::TCP_WINDOW` offered, `ClientFrame::TcpWindow` names the byte a TCP download may reach before it waits.
+`ClientFrame::TcpCloseAfter` needs no feature: it closes a socket, and says how many bytes the client wrote on it
+before. A relay that does not use that number takes `ClientFrame::into_packet`, which gives the plain `TcpClose`.
+
 Version 0 of the protocol is not stable: a new minor version of this crate may change the wire, apart from
 [what every version keeps](https://webvpn.dev/docs/protocol/#what-every-version-keeps).
