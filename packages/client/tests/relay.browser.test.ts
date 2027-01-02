@@ -377,3 +377,9 @@ describe.for(['webtransport', 'websocket'] as const)('over %s', (transport) => {
     }
   })
 })
+
+// no engine finds the same in every one of them
+it.for(['a％41.example', 'a＊.example', 'a\u3000b.example'])('asks for the name as given where a URL would hold another (%s)', (name) => {
+  expect(new TextDecoder().decode(dnsQuery(name))).toContain(name.split('.')[0])
+  expect(dnsQuery('München.example')).toEqual(dnsQuery('xn--mnchen-3ya.example'))
+})

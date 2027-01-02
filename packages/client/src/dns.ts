@@ -1,16 +1,29 @@
+import { parseIp } from './address.js'
+
 const TYPES = { A: 1, AAAA: 28 } as const
 
 const encoder = new TextEncoder()
 
+// The host of a URL has it in ASCII. What ends that host, or comes before it, would leave another name, as would the
+// percent sign that Chromium 156 finds in a fullwidth one, so a name that holds such goes as written: none has it. And
+// a URL reads digits of any form as an IPv4 address.
+const inAscii = (name: string) => {
+  const url = `http://${name}`
+  const whole = /[^\0-\x7f]/.test(name) && !/[^\w.\x80-\uffff-]/.test(name.normalize('NFKC')) && URL.canParse(url)
+  const host = whole ? new URL(url).hostname : name
+  return parseIp(host) ? name : host
+}
+
 /**
  * A whole DNS message asking for the `A` or `AAAA` records of `name`, with recursion desired, as `Session.lookup`
  * and a connect by name send it. The message id is 0, as RFC 8484 asks of a query that may reach a DNS over HTTPS
- * resolver. The name goes as written, so a name outside ASCII must be given in its `xn--` form. Throws `TypeError`
- * for a name DNS cannot carry: an empty label, a label over 63 bytes or a name over 253.
+ * resolver. A name outside ASCII goes in its `xn--` form, and as written where it has none, as any other does. Throws
+ * `TypeError` for a name DNS cannot carry: an empty label, a label over 63 bytes or a name over 253.
  */
 export const dnsQuery = (name: string, type: keyof typeof TYPES = 'A'): Uint8Array => {
-  const labels = name.replace(/\.$/, '').split('.').map((label) => encoder.encode(label))
-  if (labels.some((label) => !label.byteLength || label.byteLength > 63) || name.replace(/\.$/, '').length > 253) {
+  const ascii = inAscii(name).replace(/\.$/, '')
+  const labels = ascii.split('.').map((label) => encoder.encode(label))
+  if (labels.some((label) => !label.byteLength || label.byteLength > 63) || ascii.length > 253) {
     throw new TypeError('the name is not one DNS can carry')
   }
   const length = labels.reduce((total, label) => total + 1 + label.byteLength, 1)

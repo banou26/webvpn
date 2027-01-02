@@ -39,6 +39,21 @@ describe('DNS messages', () => {
     expect(dnsQuery('example.com', 'AAAA').subarray(-4)).toEqual(Uint8Array.of(0, 28, 0, 1))
     expect(() => dnsQuery('a..b')).toThrow(TypeError)
     expect(() => dnsQuery('a'.repeat(64))).toThrow(TypeError)
+    expect(dnsQuery('München.example.')).toEqual(dnsQuery('xn--mnchen-3ya.example'))
+    expect(() => dnsQuery(Array(50).fill('äöüß').join('.'))).toThrow(TypeError)
+  })
+
+  it('ask for the name as given where a URL would hold another, or none', () => {
+    const names = [
+      'ü@example.com', 'example.com/ü', 'example.com?ü', 'example.com#ü', 'example.com\\ü', 'ü.example:8080',
+      'ü%2eexample', 'ü.exam\nple', ' ü.example', '[ü]', 'example.com／ü', 'ü＠example.com', 'a％41.example', 'ü\u200e.example',
+      'Example.com', '0x7f.1', '１２７．１',
+    ]
+    for (const name of names) {
+      const asked = new TextDecoder().decode(dnsQuery(name))
+      for (const label of name.split('.')) expect(asked, name).toContain(label)
+    }
+    expect(dnsQuery('_sip.ü-1.example')).toEqual(dnsQuery('_sip.xn---1-wka.example'))
   })
 
   it('give the A and AAAA records of an answer, past its question and a CNAME', () => {
